@@ -26,7 +26,7 @@ In short:
 - **Unsafe:** only where there is no safe way, inside a safe abstraction, with a `# Safety` doc section and a `// SAFETY:` comment on every `unsafe` block.
 - **Panics:** a panic is a bug. Outside tests, use `expect("why it can't fail")`, not `unwrap()`; document `# Panics`.
 - **APIs:** borrow rather than clone; an `enum` instead of an unclear `bool` parameter; standard traits (`Default`, `From`, `FromStr`) instead of look-alike methods; `#[must_use]` where a result must be used; `#[non_exhaustive]` on public enums and option structs that may grow.
-- **Names:** `new`, `try_new`, `from_*` constructors; `foo`/`foo_mut`/`set_foo`/`with_foo` accessors; no abbreviations a newcomer wouldn't know.
+- **Names:** `new`, `try_new`, `from_*` constructors; `foo`/`foo_mut`/`set_foo`/`take_foo` accessors, builder setters without a prefix; no abbreviations a newcomer wouldn't know. The full rules are in [style/api.md](style/api.md).
 - **Module files:** `lib.rs` and `mod.rs` hold declarations only.
 - **Tests:** large test blocks go in `foo/tests.rs` (`mod tests;`), not an inline `mod tests { .. }`.
 - **Comments:** detailed docs on public items; internal code needs few comments.
