@@ -1,0 +1,595 @@
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::path::Path;
+use std::task::Poll;
+
+use fanwal_codec::v1::Step as V1Step;
+
+use super::*;
+use crate::Log;
+use crate::testing::{
+    CHUNK, SEGMENT, append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
+    v1_path, v2_path,
+};
+
+/// The batches in the V2 segment with `base`: each one's start and its
+/// entries.
+async fn v2_batches(log: &Log, base: u64) -> Vec<(IndexPoint, u64, Vec<Vec<u8>>)> {
+    let shared = shared(log);
+    let reader = SegmentReader::open(&v2_path(&shared.dir, base), shared.direct)
+        .await
+        .expect("the segment opens");
+    let mut scanner = Scanner::new(reader, base, CHUNK, SEGMENT, IndexPoint::start(base), 0);
+    let mut batches = Vec::new();
+    while let Some(record) = scanner.next_record().await.expect("reading succeeds") {
+        let batch = decode_batch(&record.payload).expect("a record holds a batch");
+        let entries = batch
+            .entries
+            .iter()
+            .map(|range| record.payload[range.clone()].to_vec())
+            .collect();
+        batches.push((record.start, batch.first_offset, entries));
+    }
+    batches
+}
+
+/// The V1 records in `bytes`: each one's position, previous CRC, CRC and
+/// payload.
+fn v1_records(bytes: &[u8]) -> Vec<(usize, u32, u32, Vec<u8>)> {
+    let mut records = Vec::new();
+    let mut at = 0;
+    while let V1Step::Record(record) = v1::next_record(&bytes[at..]) {
+        records.push((at, record.previous, record.crc, record.payload.to_vec()));
+        at += record.size;
+    }
+    records
+}
+
+/// The bases of the log's segments.
+fn bases(log: &Log) -> Vec<u64> {
+    shared(log)
+        .state
+        .borrow()
+        .segments
+        .keys()
+        .copied()
+        .collect()
+}
+
+/// Returns `Pending` once, waking the task at once: lets every other ready
+/// task run.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+#[compio::test]
+async fn each_batch_is_one_record_with_its_entries() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    for start in (0..60).step_by(12) {
+        append_all(&log, start..start + 12).await;
+    }
+    let batches = v2_batches(&log, 0).await;
+    assert_eq!(batches.len(), 5, "five batches of twelve, a record each");
+    for (number, (_, first, entries)) in (0_u64..).zip(&batches) {
+        assert_eq!(*first, number * 12, "each record starts its batch");
+        for (offset, bytes) in (*first..).zip(entries) {
+            assert!(*bytes == entry(offset), "entry {offset} is framed whole");
+        }
+    }
+    let shared = shared(&log);
+    let state = shared.state.borrow();
+    assert_eq!((state.head, state.next_offset), (60, 60), "all durable");
+    let info = &state.segments[&0];
+    assert_eq!(
+        info.index.first().copied(),
+        Some(IndexPoint::start(0)),
+        "the first record is indexed at the segment's start"
+    );
+    assert!(
+        info.index.iter().all(|point| batches
+            .iter()
+            .any(|(start, first, _)| start.position == point.position
+                && start.crc == point.crc
+                && *first == point.first_offset)),
+        "every index point is the start of a record"
+    );
+}
+
+#[compio::test]
+async fn the_cache_holds_the_bytes_written() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..250).await;
+    let shared = shared(&log);
+    let written = shared.state.borrow().segments[&0].written;
+    let file = std::fs::read(v2_path(dir.path(), 0)).expect("the segment reads");
+    let chunks = written.div_ceil(CHUNK as u64);
+    assert!(chunks >= 3, "the entries span chunks");
+    for index in 0..chunks {
+        let chunk = shared
+            .cache
+            .borrow()
+            .get(ChunkKey::new(0, index))
+            .expect("the writer cached every chunk it wrote");
+        let start = usize::try_from(index).expect("small") * CHUNK;
+        assert!(
+            chunk.bytes() == &file[start..start + chunk.len()],
+            "chunk {index} holds the bytes on disk"
+        );
+    }
+    let last = shared
+        .cache
+        .borrow()
+        .get(ChunkKey::new(0, chunks - 1))
+        .expect("the tail chunk");
+    assert_eq!(
+        last.len() as u64,
+        written - (chunks - 1) * CHUNK as u64,
+        "the tail chunk ends where the writing does"
+    );
+}
+
+#[compio::test]
+async fn a_batch_that_doesnt_fit_rolls_over_to_the_next_segment() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    // One batch, larger than a segment.
+    append_all(&log, 0..800).await;
+    let bases = bases(&log);
+    assert!(bases.len() >= 3, "800 entries fill segments: {bases:?}");
+    let mut next = 0;
+    for base in &bases {
+        assert_eq!(*base, next, "each segment starts after the one before");
+        for (_, first, entries) in v2_batches(&log, *base).await {
+            assert_eq!(first, next, "no entry is lost or repeated");
+            next += entries.len() as u64;
+        }
+    }
+    assert_eq!(next, 800, "every entry is in a segment");
+    let active: Vec<bool> = shared(&log)
+        .state
+        .borrow()
+        .segments
+        .values()
+        .map(|info| info.active)
+        .collect();
+    let (last, sealed) = active.split_last().expect("segments");
+    assert!(*last, "the last segment is being written");
+    assert!(
+        !sealed.iter().any(|active| *active),
+        "the others are sealed"
+    );
+    read_all(&log, 0, 800).await;
+}
+
+#[compio::test]
+async fn v1_writes_a_record_per_entry_chained_across_segments() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..300).await;
+    append_all(&log, 300..700).await;
+    let bases = bases(&log);
+    assert!(bases.len() >= 2, "the log rolled over: {bases:?}");
+    log.close().await.expect("closes");
+
+    let mut previous = 0;
+    let mut offset = 0;
+    for base in bases {
+        assert_eq!(base, offset, "each segment starts at the next offset");
+        let bytes = std::fs::read(v1_path(dir.path(), base)).expect("reads");
+        assert_eq!(bytes.len() as u64, SEGMENT + 1, "a V1 file's length");
+        for (_, stored, crc, payload) in v1_records(&bytes) {
+            assert!(payload == entry(offset), "entry {offset}, one per record");
+            assert_eq!(
+                stored, previous,
+                "record {offset} chains from the one before, across segments"
+            );
+            assert_eq!(crc, v1::checksum(previous, &payload), "its own CRC");
+            previous = crc;
+            offset += 1;
+        }
+    }
+    assert_eq!(offset, 700, "every entry has a record");
+}
+
+#[compio::test]
+async fn v1_chain_resumes_after_reopening() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..50).await;
+    drop(log);
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    append_all(&log, 50..60).await;
+    log.close().await.expect("closes");
+    let bytes = std::fs::read(v1_path(dir.path(), 0)).expect("reads");
+    let records = v1_records(&bytes);
+    assert_eq!(records.len(), 60, "both lives' records");
+    assert_eq!(
+        records[50].1, records[49].2,
+        "the first record after reopening chains from the last before"
+    );
+}
+
+#[compio::test]
+async fn trim_moves_the_first_offset_with_each_segment_it_removes() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .recycle_segments(1)
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..2500).await;
+    let before = bases(&log);
+    assert!(before.len() >= 5, "several segments to trim: {before:?}");
+
+    // Between every two steps of the trim, the first offset is the first
+    // segment's base: a cursor told to go there finds it.
+    let shared = shared(&log);
+    let done = Rc::new(Cell::new(false));
+    let watcher = {
+        let shared = shared.clone();
+        let done = done.clone();
+        compio::runtime::spawn(async move {
+            let mut seen = Vec::new();
+            while !done.get() {
+                {
+                    let state = shared.state.borrow();
+                    let lowest = *state.segments.keys().next().expect("a segment");
+                    assert_eq!(
+                        state.first_offset, lowest,
+                        "the first offset is never below the first segment"
+                    );
+                    if seen.last() != Some(&lowest) {
+                        seen.push(lowest);
+                    }
+                }
+                yield_now().await;
+            }
+            seen
+        })
+    };
+    let cut = before[before.len() - 2] + 1;
+    log.trim(cut).await.expect("trims");
+    done.set(true);
+    let seen = watcher.await.expect("the watcher finishes");
+
+    let after = bases(&log);
+    assert_eq!(
+        after,
+        before[before.len() - 2..],
+        "the whole segments below go"
+    );
+    assert_eq!(
+        log.first_offset(),
+        after[0],
+        "the first offset is the first base"
+    );
+    assert!(
+        seen.windows(2).all(|pair| pair[0] < pair[1]),
+        "the first offset only moves forward: {seen:?}"
+    );
+    assert_eq!(
+        shared.state.borrow().spares.len(),
+        1,
+        "one trimmed file kept as a spare"
+    );
+    let names = file_names(dir.path());
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("free-"))
+            .count(),
+        1,
+        "the spare is on disk: {names:?}"
+    );
+    read_all(&log, after[0], 2500).await;
+}
+
+#[compio::test]
+async fn trim_never_removes_the_segment_being_written() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    log.trim(u64::MAX).await.expect("trims");
+    assert_eq!(bases(&log), [0], "the only segment is being written");
+    assert_eq!(log.first_offset(), 0, "nothing was trimmed");
+
+    append_all(&log, 40..900).await;
+    let before = bases(&log);
+    log.trim(before[1] - 1).await.expect("trims");
+    assert_eq!(bases(&log), before, "a segment with an entry kept stays");
+    log.trim(u64::MAX).await.expect("trims");
+    assert_eq!(
+        bases(&log),
+        before[before.len() - 1..],
+        "all but the segment being written"
+    );
+    read_all(&log, log.first_offset(), 900).await;
+}
+
+#[compio::test]
+async fn v1_trim_removes_files_and_keeps_no_spare() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path())
+        .recycle_segments(3)
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..1500).await;
+    let before = bases(&log);
+    log.trim(before[2]).await.expect("trims");
+    assert_eq!(bases(&log), before[2..], "the first two segments go");
+    let names = file_names(dir.path());
+    for base in &before[..2] {
+        assert!(
+            !names.contains(&format!("{base}.txnx")) && !names.contains(&format!("{base}.idxx")),
+            "segment {base} and its index are gone: {names:?}"
+        );
+    }
+    assert!(
+        !names.iter().any(|name| name.starts_with("free-")),
+        "V1 files are never spares: {names:?}"
+    );
+    assert!(
+        shared(&log).state.borrow().spares.is_empty(),
+        "no spare kept"
+    );
+}
+
+#[compio::test]
+async fn new_segments_reuse_spares_unless_the_log_number_matches() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..800).await;
+    let target = bases(&log)[1];
+    drop(log);
+    // A spare whose log number is the target's, and one that differs.
+    let same = target + (1 << 32);
+    for base in [7, same] {
+        std::fs::write(spare_path(dir.path(), base), vec![0; SEGMENT as usize])
+            .expect("the spare writes");
+    }
+    let log = builder(dir.path())
+        .recycle_segments(2)
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!(
+        shared(&log).state.borrow().spares,
+        [7, same],
+        "both spares are kept"
+    );
+    // Truncating to the target's base starts a new segment there.
+    log.truncate(target).await.expect("truncates");
+    assert!(
+        shared(&log).state.borrow().spares.is_empty(),
+        "both spares were taken"
+    );
+    let names = file_names(dir.path());
+    assert!(
+        !names.iter().any(|name| name.starts_with("free-")),
+        "one was renamed into the segment, the other removed: {names:?}"
+    );
+    append_all(&log, target..target + 100).await;
+    read_all(&log, 0, target + 100).await;
+}
+
+#[compio::test]
+async fn truncate_inside_a_record_writes_back_the_entries_before() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    append_all(&log, 10..50).await;
+    log.truncate(25).await.expect("truncates");
+    let shared = shared(&log);
+    {
+        let state = shared.state.borrow();
+        assert_eq!((state.head, state.next_offset), (25, 25), "the new head");
+        assert_eq!(state.generation, 1, "a truncate starts a generation");
+        assert_eq!(state.ended_heads, [50], "the old head, for older appends");
+        assert!(!state.truncating, "the truncate is over");
+    }
+    let batches = v2_batches(&log, 0).await;
+    let firsts: Vec<u64> = batches.iter().map(|(_, first, _)| *first).collect();
+    assert_eq!(firsts, [0, 10], "the cut record was written again, shorter");
+    assert_eq!(
+        batches[1].2.len(),
+        15,
+        "with the entries before the new head"
+    );
+    let written = shared.state.borrow().segments[&0].written;
+    assert!(
+        shared.state.borrow().segments[&0]
+            .index
+            .iter()
+            .all(|point| point.position < written),
+        "no index point past the cut"
+    );
+    read_all(&log, 0, 25).await;
+}
+
+#[compio::test]
+async fn truncate_to_a_segment_base_starts_that_segment_over() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..800).await;
+    let before = bases(&log);
+    let target = before[1];
+    log.truncate(target).await.expect("truncates");
+    assert_eq!(bases(&log), [0, target], "the later segments go");
+    let shared = shared(&log);
+    {
+        let state = shared.state.borrow();
+        let info = &state.segments[&target];
+        assert!(
+            info.active && info.written == 0,
+            "a fresh segment at {target}"
+        );
+        assert!(!state.segments[&0].active, "the one before stays sealed");
+    }
+    assert!(
+        v2_batches(&log, target).await.is_empty(),
+        "the new segment holds nothing yet"
+    );
+    append_all(&log, target..target + 5).await;
+    read_all(&log, 0, target + 5).await;
+}
+
+#[compio::test]
+async fn truncate_at_the_head_does_nothing_and_past_it_is_refused() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..30).await;
+    log.truncate(30).await.expect("truncates");
+    assert_eq!(
+        shared(&log).state.borrow().generation,
+        0,
+        "nothing changed, no new generation"
+    );
+    assert!(
+        matches!(log.truncate(31).await, Err(Error::OutOfRange { head: 30 })),
+        "a head past the head is refused"
+    );
+    assert_eq!(
+        shared(&log).state.borrow().status,
+        Status::Open,
+        "a refused truncate doesn't stop the log"
+    );
+    append_all(&log, 30..35).await;
+}
+
+#[compio::test]
+async fn truncate_at_or_below_the_first_offset_empties_the_log() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..1200).await;
+    let first = bases(&log)[2];
+    log.trim(first).await.expect("trims");
+    assert_eq!(log.first_offset(), first, "trimmed to a segment base");
+    log.truncate(first - 10).await.expect("truncates");
+    assert_eq!(
+        (log.first_offset(), log.head()),
+        (first - 10, first - 10),
+        "the log starts over at the new head"
+    );
+    assert_eq!(bases(&log), [first - 10], "one fresh segment");
+    append_all(&log, first - 10..first + 10).await;
+    read_all(&log, first - 10, first + 10).await;
+}
+
+#[compio::test]
+async fn reset_starts_the_log_at_any_offset() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    log.reset(5000, 0xdead_beef).await.expect("resets");
+    assert_eq!(
+        (log.first_offset(), log.head()),
+        (5000, 5000),
+        "past the head"
+    );
+    assert_eq!(bases(&log), [5000], "one segment at the new head");
+    assert_eq!(
+        file_names(dir.path())
+            .iter()
+            .filter(|name| name.ends_with(".seg") && !name.starts_with("free-"))
+            .count(),
+        1,
+        "the old segment is gone from disk"
+    );
+    append_all(&log, 5000..5010).await;
+    log.reset(3, 0).await.expect("resets");
+    assert_eq!((log.first_offset(), log.head()), (3, 3), "or before it");
+    assert_eq!(shared(&log).state.borrow().generation, 2, "two generations");
+}
+
+#[compio::test]
+async fn v1_reset_chains_from_the_checksum_given() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    log.reset(100, 0x0102_0304).await.expect("resets");
+    append_all(&log, 100..103).await;
+    log.close().await.expect("closes");
+    let bytes = std::fs::read(v1_path(dir.path(), 100)).expect("reads");
+    let records = v1_records(&bytes);
+    assert_eq!(records.len(), 3, "the entries after the reset");
+    assert_eq!(records[0].1, 0x0102_0304, "the first chains from the seed");
+}
+
+#[compio::test]
+async fn v1_truncate_in_the_segment_being_written_keeps_its_index_in_step() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    log.truncate(25).await.expect("truncates");
+    append_all(&log, 25..30).await;
+    log.close().await.expect("closes");
+    let segment = std::fs::read(v1_path(dir.path(), 0)).expect("reads");
+    let records = v1_records(&segment);
+    assert_eq!(records.len(), 30, "the kept records and the new ones");
+    let index = std::fs::read(v1_index_path(dir.path(), 0)).expect("the index reads");
+    let positions = v1::decode_index(&index).expect("a valid index");
+    let expected: Vec<u8> = records
+        .iter()
+        .flat_map(|(at, ..)| u32::try_from(*at).expect("small").to_be_bytes())
+        .collect();
+    assert_eq!(positions, expected, "an index position per record, no more");
+    assert_eq!(
+        records[25].1, records[24].2,
+        "the chain goes on from the last kept record"
+    );
+}
+
+#[compio::test]
+async fn close_writes_the_open_batch_first() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let appends: Vec<_> = (0..20).map(|offset| log.append(&entry(offset))).collect();
+    let trim = {
+        let log = log.clone();
+        compio::runtime::spawn(async move { log.trim(0).await })
+    };
+    log.clone().close().await.expect("closes");
+    for (offset, append) in (0..).zip(appends) {
+        assert_eq!(
+            append
+                .await
+                .expect("an append made before close is written"),
+            offset,
+            "in order"
+        );
+    }
+    let trimmed = trim.await.expect("the task finishes");
+    assert!(
+        matches!(trimmed, Ok(()) | Err(Error::Closed)),
+        "a command queued with close runs first or is told the log closed: {trimmed:?}"
+    );
+    assert!(
+        matches!(log.trim(0).await, Err(Error::Closed)),
+        "a command after close is refused"
+    );
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 20, "the batch is on disk");
+}
+
+#[compio::test]
+async fn delete_removes_the_directory() {
+    let dir = temp_dir();
+    let path = dir.path().join("log");
+    let log = builder(&path).open().await.expect("opens");
+    append_all(&log, 0..800).await;
+    log.delete().await.expect("deletes");
+    assert!(!Path::new(&path).exists(), "the directory is gone");
+}
