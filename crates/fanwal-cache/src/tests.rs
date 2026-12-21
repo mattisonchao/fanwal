@@ -58,9 +58,13 @@ fn evicts_the_earliest_unreferenced_chunk() {
     cache.insert(chunk(2, 1), now);
     // (1, 0) is pinned, so (1, 1) went.
     assert_eq!(keys(&cache), vec![(1, 0), (2, 0), (2, 1)]);
+    assert_eq!(cache.evictions(), 1);
     drop(pinned);
     cache.insert(chunk(3, 0), now);
     assert_eq!(keys(&cache), vec![(2, 0), (2, 1), (3, 0)]);
+    assert_eq!(cache.evictions(), 2);
+    cache.remove(ChunkKey::new(3, 0));
+    assert_eq!(cache.evictions(), 2, "a removal is not an eviction");
 }
 
 #[test]

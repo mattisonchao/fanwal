@@ -18,6 +18,7 @@ pub struct Cache<P> {
     limit: usize,
     ttl: Duration,
     used: usize,
+    evictions: u64,
     chunks: BTreeMap<ChunkKey, Rc<Chunk>>,
     slots: Vec<Weak<CursorSlot<P>>>,
 }
@@ -30,6 +31,7 @@ impl<P> Cache<P> {
             limit,
             ttl,
             used: 0,
+            evictions: 0,
             chunks: BTreeMap::new(),
             slots: Vec::new(),
         }
@@ -45,6 +47,14 @@ impl<P> Cache<P> {
     #[must_use]
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// How many chunks were evicted to make room, since the cache was made.
+    /// Chunks removed by [`remove`](Cache::remove) and the like are not
+    /// counted.
+    #[must_use]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// The number of cached chunks.
@@ -145,6 +155,7 @@ impl<P> Cache<P> {
                 freed += chunk.capacity();
             }
         }
+        self.evictions += victims.len() as u64;
         for key in victims {
             self.remove(key);
         }
