@@ -122,7 +122,7 @@ jobs:
   # fanwal-integration on compio-sim (Linux only): lint under the cfg, then
   # the simulated tests, each seed run twice to check that it replays.
   sim:
-    name: compio-sim, 128 seeds
+    name: compio-sim, 512 seeds
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -136,7 +136,7 @@ jobs:
           tool: just@1.40.0
       - uses: Swatinem/rust-cache@v2
       - run: just sim-lint
-      - run: just sim-test 128
+      - run: COMPIO_SIM_JOBS=0 just sim-test 512
 
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
