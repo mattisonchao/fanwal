@@ -7,6 +7,8 @@
 # the Go WAL can't wait for new entries, so its readers poll every 20 us.
 #
 # Usage: scripts/interop/perf-tail.sh <clone> <dir on the disk to measure> [rounds] [seconds]
+#
+# VALUES, BATCHES and READERS (space-separated) pick part of the matrix.
 set -euo pipefail
 
 clone=$(realpath "${1:?usage: perf-tail.sh CLONE DIR [ROUNDS] [SECONDS]}")
@@ -24,9 +26,9 @@ out=${PERF_OUT:-$work/perf-tail.csv}
 echo "round,case,value_bytes,batch,readers,entry_bytes,entries,bytes,seconds,delivered,p50_us,p99_us,p999_us" | tee "$out"
 
 for round in $(seq 1 "$rounds"); do
-    for value in 100 1000 16000; do
-        for batch in 1 32 256; do
-            for readers in 1 8 32; do
+    for value in ${VALUES:-100 1000 16000}; do
+        for batch in ${BATCHES:-1 32 256}; do
+            for readers in ${READERS:-1 8 32}; do
                 for case in go v1 v2; do
                     rm -rf "$disk/perf-tail"
                     mkdir -p "$disk/perf-tail"
