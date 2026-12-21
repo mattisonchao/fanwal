@@ -6,6 +6,7 @@ members = [
     "crates/fanwal-cache",
     "crates/fanwal-codec",
     "crates/fanwal-segment",
+    "skills/getting-started",
 ]
 
 [workspace.package]

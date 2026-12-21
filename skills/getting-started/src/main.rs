@@ -1,0 +1,61 @@
+//! fanwal's getting-started example: one writer, two cursors, a trim and a
+//! truncate, then a reopen. Run it with `cargo run -p skill-getting-started`.
+
+use std::time::Duration;
+
+use fanwal::{Error, Log};
+
+#[compio::main]
+async fn main() -> Result<(), Error> {
+    let dir = std::env::temp_dir().join(format!("fanwal-getting-started-{}", std::process::id()));
+    let log = Log::builder(&dir).memory_limit(16 << 20).open().await?;
+
+    // A cursor at the head waits for appends.
+    let mut tail = log.cursor(log.head())?;
+    let reader = compio::runtime::spawn(async move {
+        let mut seen = 0;
+        while let Some(entry) = tail.next().await? {
+            println!(
+                "tail: entry {} = {:?}",
+                entry.offset(),
+                String::from_utf8_lossy(&entry)
+            );
+            seen += 1;
+            if seen == 3 {
+                break;
+            }
+        }
+        Ok::<_, Error>(())
+    });
+
+    // Appends are copied at once and resolve when durable. Started together,
+    // they share one write.
+    let first = log.append(b"first");
+    let second = log.append(b"second");
+    let third = log.append(b"third");
+    println!(
+        "durable at {}, {}, {}",
+        first.await?,
+        second.await?,
+        third.await?
+    );
+    reader.await.expect("the reader task")?;
+
+    // Any number of cursors, at any offset.
+    let mut from_start = log.cursor(log.first_offset())?;
+    let entry = from_start.next().await?.expect("an entry");
+    println!("from the start: {:?}", String::from_utf8_lossy(&entry));
+
+    // Drop the last entry, then close and reopen: everything durable is back.
+    log.truncate(2).await?;
+    compio::time::sleep(Duration::from_millis(1)).await;
+    log.close().await?;
+    let log = Log::builder(&dir).open().await?;
+    println!(
+        "reopened: first {}, head {}",
+        log.first_offset(),
+        log.head()
+    );
+
+    log.delete().await
+}

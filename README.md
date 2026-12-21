@@ -7,7 +7,7 @@
 
 <h2 align="center">fanwal</h2>
 
-A fan-out append-only log for [compio]'s thread-per-core runtime (io_uring on Linux): one writer, many readers, direct I/O, and one shared read buffer with a memory limit.
+A fan-out append-only log for [compio]'s thread-per-core runtime (io_uring on Linux): one writer, many cursors, direct I/O, and one shared cache with a memory limit.
 
 <p align="center">
   <a href="https://github.com/mattisonchao/fanwal/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-white.svg" alt="License"></a>
@@ -18,14 +18,14 @@ A fan-out append-only log for [compio]'s thread-per-core runtime (io_uring on Li
 A write-ahead log or a message-queue log is written once and read by many readers at different positions. Most logs leave the read side to the page cache, so memory is hard to bound and one slow reader can push out the data every other reader needs.
 
 - **Direct I/O.** Log files bypass the page cache. fanwal buffers what it writes and reads itself, so its memory use is what you configure.
-- **One shared buffer, many readers.** Readers near the head read the same in-memory entries; nothing is copied per reader. Readers join and leave at any time, at any offset.
-- **A slow reader never hurts the others.** When memory is short, the slowest reader's entries are dropped and it reads from disk on its own small budget. The writer is never blocked by readers.
+- **One shared cache, many cursors.** Cursors read the same in-memory chunks; nothing is copied per cursor. Cursors open and close at any time, at any offset.
+- **A slow cursor never hurts the others.** When memory is short, the cache drops the earliest chunks no cursor holds, so a slow cursor reads from disk while the fast ones keep theirs. The writer is never blocked by cursors.
 - **Single thread, no locks.** A log and its readers live on one compio thread, with `Rc` and `RefCell` instead of atomics.
 - **Generic.** Records are opaque bytes with offsets, for a WAL, a message queue, or anything else that appends.
 
 ### Status
 
-Early development. There is no release yet.
+Early development: 0.1.0 is being prepared. Linux and macOS, on compio 0.19. See [getting started](skills/getting-started/SKILL.md) and the [architecture](skills/architecture/SKILL.md).
 
 ### Contributing
 

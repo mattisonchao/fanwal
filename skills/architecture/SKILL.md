@@ -1,0 +1,51 @@
+---
+name: architecture
+description: How fanwal writes, caches and reads - the writer coroutine, batches, segment files, the shared cache and its eviction, cursors - and which settings to tune. Use when sizing a fanwal log or debugging its memory or latency.
+---
+
+# Architecture
+
+```mermaid
+flowchart LR
+  A[append] -->|copy| B[Open batch]
+  B --> W[Writer coroutine]
+  W -->|one write, O_DSYNC| S[(Segment files)]
+  W -->|written bytes| C[Cache]
+  S -->|load + prefetch| C
+  C --> C1[Cursor]
+  C --> C2[Cursor]
+  C --> C3[Cursor]
+```
+
+## Writes
+
+- One writer coroutine per log owns the files. Appends copy into the open batch; the writer takes the whole batch, frames it as one record and writes it. Whatever arrives meanwhile is the next batch, so batches grow with load and there is no batch size to set.
+- A write is durable when it completes: files are opened with `O_DSYNC` on Linux (`F_FULLFSYNC` follows each write on macOS). With `sync(false)` appends resolve once written.
+- With direct I/O (`O_DIRECT`, chosen by `IoMode::Auto` where the file system supports it) the last partial 4 KiB page stays in memory and each write rewrites it, followed by the new bytes, in one aligned write. Elsewhere (tmpfs, some overlay file systems, macOS) the buffered fallback writes only the new bytes.
+- A failed write stops the log: later appends fail with `Error::Failed`. Reopen it to recover.
+
+## Segment files
+
+- The log is a sequence of segment files, each named by the offset of its first entry (`00000000000000001024.seg`), `segment_size` bytes (64 MiB).
+- A segment is 32 KiB blocks of fragments. Each fragment's CRC continues the chain from the one before, so a torn, missing or stale fragment ends the data. On open the last segment is scanned to where the chain ends; a sealed segment that breaks elsewhere is `Error::Corrupt`.
+- `trim` keeps up to `recycle_segments` (2) deleted files as `free-*.seg` and reuses them for new segments: overwriting already-written blocks needs no file-system metadata update, so each durable write is cheaper.
+- There is no index file: names give each segment's offsets, and each segment builds a small index in memory as it is read.
+
+## The cache
+
+- One cache per log, of `chunk_size` (256 KiB) chunks, up to `memory_limit` (64 MiB). Written bytes go into it; a cursor that misses loads the chunk from disk and prefetches `prefetch` (1) more while there is room. Every cursor reads the same copy.
+- Each cursor holds a ref on the chunk with its next entry. While there is room the cache keeps everything; when it is full it evicts the unreferenced chunk with the earliest offset. So cursors at the head share memory and never touch the disk, and a slow cursor reads from disk without pushing out what the fast ones need.
+- A cursor idle for longer than `cursor_ttl` (30 s) gives up its ref when the cache needs room; its next read goes to disk if its chunk was evicted.
+- Referenced chunks are never evicted, so held `Entry` values and idle cursors can take the cache over its limit. Drop entries promptly.
+
+## Sizing
+
+| Setting | Default | Raise it when |
+|---|---|---|
+| `memory_limit` | 64 MiB | cursors behind the head read from disk too often |
+| `segment_size` | 64 MiB | there are very many segments; lower it to trim in smaller steps |
+| `chunk_size` | 256 KiB | cold reads are small and many |
+| `prefetch` | 1 | catch-up cursors wait on disk reads |
+| `max_entry_size` | 1 MiB | entries are larger (framed, at most a quarter of a segment) |
+
+A process with many logs on one thread (one per shard, say) gives each a small `memory_limit`: each log's cache fills up to its own limit.

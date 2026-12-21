@@ -53,3 +53,12 @@ check: fmt-check module-files lint style test test-buffered doc
 # Check that relative links in the Markdown files point at files that exist.
 doc-links:
     python3 scripts/doc-links.py
+
+# Run the benchmark matrix (appenders x entry sizes x I/O modes, then fan-out)
+# in DIR, which should be on the disk being measured.
+bench dir *args:
+    cargo run --release -p fanwal-bench -- matrix --dir {{dir}} {{args}}
+
+# Run the kill -9 crash test in DIR: `just crash /mnt/disk --rounds 20 --mode direct`.
+crash dir *args:
+    cargo run --release -p fanwal-bench -- crash --dir {{dir}} {{args}}
