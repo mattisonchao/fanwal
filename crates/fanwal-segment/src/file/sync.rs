@@ -50,3 +50,6 @@ fn full_fsync(file: &File) -> io::Result<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -25,6 +25,9 @@ mod io_mode;
 mod reader;
 mod segment;
 
+#[cfg(test)]
+mod test_support;
+
 pub use any::AnySegment;
 pub use buffered::BufferedSegment;
 pub use direct::{AlignedBuf, DirectSegment, PAGE_SIZE};

@@ -158,3 +158,6 @@ impl IoBufMut for AlignedBuf {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

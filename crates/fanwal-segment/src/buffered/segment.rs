@@ -108,3 +108,6 @@ impl Segment for BufferedSegment {
         Ok(self.file.close().await?)
     }
 }
+
+#[cfg(test)]
+mod tests;

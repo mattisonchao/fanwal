@@ -162,3 +162,6 @@ impl Segment for AnySegment {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

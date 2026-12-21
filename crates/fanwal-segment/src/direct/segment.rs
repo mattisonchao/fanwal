@@ -152,3 +152,6 @@ impl Segment for DirectSegment {
         Ok(self.file.close().await?)
     }
 }
+
+#[cfg(test)]
+mod tests;

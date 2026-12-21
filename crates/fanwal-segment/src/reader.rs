@@ -110,3 +110,6 @@ impl SegmentReader {
         Ok(buffer)
     }
 }
+
+#[cfg(test)]
+mod tests;

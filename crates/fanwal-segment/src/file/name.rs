@@ -79,3 +79,6 @@ fn decimal(digits: &str) -> Option<u64> {
     }
     digits.parse().ok()
 }
+
+#[cfg(test)]
+mod tests;

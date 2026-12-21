@@ -38,3 +38,6 @@ pub async fn resolve_io_mode(dir: &Path, mode: IoMode) -> Result<bool, SegmentEr
         IoMode::Auto => probe(dir).await,
     }
 }
+
+#[cfg(test)]
+mod tests;

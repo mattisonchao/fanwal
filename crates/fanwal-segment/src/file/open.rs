@@ -41,3 +41,6 @@ pub(crate) async fn open_read_only(path: &Path, direct: bool) -> io::Result<File
     let _ = direct;
     options.open(path).await
 }
+
+#[cfg(test)]
+mod tests;

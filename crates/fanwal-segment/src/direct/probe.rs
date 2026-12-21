@@ -51,3 +51,6 @@ pub(crate) async fn probe(dir: &Path) -> Result<bool, SegmentError> {
 pub(crate) async fn probe(_dir: &Path) -> Result<bool, SegmentError> {
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests;

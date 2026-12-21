@@ -89,3 +89,6 @@ pub async fn create_dir_durable(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -86,3 +86,6 @@ pub fn end_marker_len(position: u64) -> usize {
         fanwal_codec::HEADER_SIZE
     }
 }
+
+#[cfg(test)]
+mod tests;
