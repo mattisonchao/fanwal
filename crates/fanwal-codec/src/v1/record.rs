@@ -86,3 +86,6 @@ pub fn next_record(bytes: &[u8]) -> Step<'_> {
         crc,
     })
 }
+
+#[cfg(test)]
+mod tests;

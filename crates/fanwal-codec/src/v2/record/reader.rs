@@ -88,3 +88,6 @@ pub fn next_fragment(bytes: &[u8], position: u64, crc: u32, log_number: u32) -> 
         crc: actual,
     })
 }
+
+#[cfg(test)]
+mod tests;

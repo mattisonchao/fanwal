@@ -7,6 +7,9 @@ mod block;
 mod reader;
 mod writer;
 
+#[cfg(test)]
+mod test_support;
+
 pub use assembler::RecordAssembler;
 pub use block::{
     BLOCK_SIZE, FragmentKind, HEADER_SIZE, block_remaining, chain_seed, fragment_crc, log_number,

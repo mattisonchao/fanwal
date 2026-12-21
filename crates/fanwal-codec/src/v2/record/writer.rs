@@ -121,3 +121,6 @@ impl RecordWriter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

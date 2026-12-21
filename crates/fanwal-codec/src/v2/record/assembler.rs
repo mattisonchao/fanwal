@@ -70,3 +70,6 @@ impl RecordAssembler {
         self.partial = false;
     }
 }
+
+#[cfg(test)]
+mod tests;

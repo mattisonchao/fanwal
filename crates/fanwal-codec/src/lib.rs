@@ -20,9 +20,6 @@ mod error;
 pub mod v1;
 mod v2;
 
-#[cfg(test)]
-mod tests;
-
 pub use error::CodecError;
 pub use v2::batch::{
     BATCH_HEADER_SIZE, BatchBuilder, DecodedBatch, decode_batch, decode_varint, encode_varint,

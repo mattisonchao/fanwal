@@ -98,3 +98,6 @@ pub fn block_remaining(position: u64) -> usize {
         .expect("a position within a block fits in usize");
     BLOCK_SIZE - in_block
 }
+
+#[cfg(test)]
+mod tests;

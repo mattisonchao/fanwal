@@ -181,3 +181,6 @@ pub fn decode_batch(payload: &[u8]) -> Result<DecodedBatch, CodecError> {
         entries,
     })
 }
+
+#[cfg(test)]
+mod tests;

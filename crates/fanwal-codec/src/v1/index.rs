@@ -57,3 +57,6 @@ pub fn index_position(positions: &[u8], entry: usize) -> Option<u32> {
     let bytes = positions.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes(bytes.try_into().expect("four bytes")))
 }
+
+#[cfg(test)]
+mod tests;
