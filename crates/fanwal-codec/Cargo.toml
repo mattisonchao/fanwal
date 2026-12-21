@@ -2,7 +2,6 @@
 name = "fanwal-codec"
 description = "fanwal's record format: blocks, fragments, the chained CRC and batches (internal)"
 readme = "README.md"
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

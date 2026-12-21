@@ -2,7 +2,6 @@
 name = "fanwal-segment"
 description = "fanwal's segment files, with direct I/O or the buffered fallback (internal)"
 readme = "README.md"
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

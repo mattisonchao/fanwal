@@ -2,7 +2,6 @@
 name = "fanwal-cache"
 description = "fanwal's per-log cache of chunks, shared by every cursor (internal)"
 readme = "README.md"
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,7 +2,6 @@
 name = "fanwal"
 description = "A fan-out append-only log for compio: one writer, many cursors, direct I/O"
 readme = "README.md"
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

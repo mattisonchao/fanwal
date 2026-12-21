@@ -22,7 +22,7 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
   - `fanwal-cache`: the per-log cache. Memory only, no I/O.
   - `fanwal-bench`: benchmarks and crash tests.
 
-  The inner crates are internal: their APIs may change in any release. No crate is published to crates.io.
+  The inner crates are internal: their APIs may change in any release. `fanwal` and its three inner crates are published to crates.io; `fanwal-bench` is not.
 
 ## Style
 
