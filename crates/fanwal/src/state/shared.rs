@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use compio::runtime::JoinHandle;
-use fanwal_cache::{Cache, Chunk, ChunkKey};
+use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
 use crate::log::Options;
+use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
 use crate::state::{Reply, Signal};
 
@@ -21,7 +22,8 @@ pub(crate) struct Shared {
     pub(crate) options: Options,
     pub(crate) direct: bool,
     pub(crate) state: RefCell<State>,
-    pub(crate) cache: RefCell<Cache<Pending>>,
+    pub(crate) cache: RefCell<LogCache>,
+    pub(crate) metrics: LogMetrics,
     /// The head moved, or the log's status, segments or generation changed.
     pub(crate) head: Rc<Signal>,
     /// Wakes the writer coroutine.
@@ -168,5 +170,17 @@ impl Storage {
             Storage::Chunk(chunk) => chunk.bytes(),
             Storage::Owned(bytes) => bytes,
         }
+    }
+}
+
+impl Shared {
+    /// Restates the segment files the log holds in its metrics.
+    pub(crate) fn files_changed(&self) {
+        let state = self.state.borrow();
+        self.metrics.files(
+            state.segments.len(),
+            state.spares.len(),
+            self.options.segment_size,
+        );
     }
 }

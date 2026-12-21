@@ -117,6 +117,8 @@ impl Cursor {
                     }
                     if let Some(entry) = self.take_entry() {
                         self.budget += 1;
+                        let lag = state.head - entry.offset() - 1;
+                        self.shared.metrics.cursor_read(entry.len(), lag);
                         return Poll::Ready(Ok(Some(entry)));
                     }
                 } else {
@@ -364,7 +366,9 @@ impl Cursor {
     /// next ones prefetched.
     fn chunk(&mut self, key: ChunkKey, cx: &mut Context<'_>) -> Poll<Result<Rc<Chunk>, Error>> {
         if let Some(chunk) = self.shared.cache.borrow().get(key) {
-            self.waiting = None;
+            if self.waiting.take().is_none_or(|waiting| waiting.key != key) {
+                self.shared.metrics.cache_hit();
+            }
             return Poll::Ready(Ok(chunk));
         }
         if let Some(waiting) = &self.waiting
@@ -377,6 +381,7 @@ impl Cursor {
             waiting.signal.register(cx.waker());
             return Poll::Pending;
         }
+        self.shared.metrics.cache_miss();
         let load = start_load(&self.shared, key);
         load.signal.register(cx.waker());
         self.waiting = Some(load);
@@ -395,6 +400,12 @@ impl futures_core::Stream for Cursor {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.get_mut().poll_entry(cx).map(Result::transpose)
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        self.shared.metrics.cursor_dropped();
     }
 }
 

@@ -19,6 +19,12 @@ pub(crate) struct Options {
     pub(crate) recycle_segments: usize,
     pub(crate) io_mode: IoMode,
     pub(crate) sync: bool,
+    /// Where the log's metrics go; none are recorded without it.
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) meter: Option<nanometer::Meter>,
+    /// Attributes every series of the log carries, after `fanwal.log`.
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) metric_attributes: Vec<opentelemetry::KeyValue>,
 }
 
 impl Default for Options {
@@ -33,6 +39,10 @@ impl Default for Options {
             recycle_segments: 2,
             io_mode: IoMode::Auto,
             sync: true,
+            #[cfg(feature = "opentelemetry")]
+            meter: None,
+            #[cfg(feature = "opentelemetry")]
+            metric_attributes: Vec::new(),
         }
     }
 }
@@ -176,6 +186,48 @@ impl LogBuilder {
     /// `true`; with `false`, once it is written.
     pub fn sync(mut self, sync: bool) -> LogBuilder {
         self.options.sync = sync;
+        self
+    }
+
+    /// Records the log's metrics through `provider`, under the
+    /// instrumentation scope `fanwal`. Without a provider the log records
+    /// nothing. The provider must come from `opentelemetry` 0.33.1, the
+    /// version fanwal uses.
+    ///
+    /// Counters and up-down counters export through any reader;
+    /// histograms (the durations, `fanwal.append.batch.entries` and
+    /// `fanwal.cursor.lag`) only through nanometer's `Producer`, which the
+    /// application registers with its reader. The metrics and their
+    /// attributes are listed in the `metrics` skill.
+    ///
+    /// ```no_run
+    /// # async fn example(provider: &opentelemetry_sdk::metrics::SdkMeterProvider) -> Result<(), fanwal::Error> {
+    /// use opentelemetry::KeyValue;
+    ///
+    /// let log = fanwal::Log::builder("/data/wal")
+    ///     .meter_provider(provider)
+    ///     .metric_attributes(&[KeyValue::new("shard", "7")])
+    ///     .open()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "opentelemetry")]
+    pub fn meter_provider<P>(mut self, provider: &P) -> LogBuilder
+    where
+        P: opentelemetry::metrics::MeterProvider + ?Sized,
+    {
+        self.options.meter = Some(nanometer::Meter::new(provider, crate::metrics::SCOPE));
+        self
+    }
+
+    /// Attributes every series of the log carries, after `fanwal.log` (the
+    /// log's directory). Of a key given twice the last value wins, so
+    /// `fanwal.log` here names the log instead of its directory. Replaces
+    /// the attributes given before.
+    #[cfg(feature = "opentelemetry")]
+    pub fn metric_attributes(mut self, attributes: &[opentelemetry::KeyValue]) -> LogBuilder {
+        self.options.metric_attributes = attributes.to_vec();
         self
     }
 

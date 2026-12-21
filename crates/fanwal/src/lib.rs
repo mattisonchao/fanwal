@@ -34,14 +34,23 @@
 //! # }
 //! ```
 //!
+//! A log exports metrics through OpenTelemetry once its builder is given a
+//! meter provider ([`LogBuilder::meter_provider`]). That is the
+//! `opentelemetry` feature, on by default; with `default-features = false`
+//! the builder has no such method and fanwal depends on neither
+//! `opentelemetry` nor `nanometer`. The metrics are listed in the `metrics`
+//! skill of the repository.
+//!
 //! The code is laid out by path: `log/` (the handle, builder and opening),
 //! `write/` (the writer coroutine), `read/` (cursors, entries and chunk
-//! loads) and `state/` (what they share).
+//! loads), `state/` (what they share) and `metrics/` (the handles they
+//! record with).
 //!
 //! [compio]: https://github.com/compio-rs/compio
 
 mod error;
 mod log;
+mod metrics;
 mod read;
 mod state;
 mod write;

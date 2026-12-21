@@ -24,6 +24,8 @@ pub(crate) struct Scanner {
     /// The last chunks read, kept to warm the cache.
     kept: VecDeque<(u64, Vec<u8>)>,
     keep: usize,
+    /// Reads made from disk, and their bytes.
+    reads: (u64, u64),
 }
 
 /// A record the scanner read.
@@ -59,12 +61,18 @@ impl Scanner {
             end: (from.position, from.crc),
             kept: VecDeque::new(),
             keep,
+            reads: (0, 0),
         }
     }
 
     /// Where the last complete record ends, and the chain value there.
     pub(crate) fn end(&self) -> (u64, u32) {
         self.end
+    }
+
+    /// How many reads the scanner made from disk, and their bytes.
+    pub(crate) fn reads(&self) -> (u64, u64) {
+        self.reads
     }
 
     /// The chunks kept, oldest first, by index.
@@ -118,6 +126,8 @@ impl Scanner {
     async fn load(&mut self, index: u64) -> Result<(), Error> {
         let start = index * self.chunk_size as u64;
         let bytes = self.reader.read(start, self.chunk_size).await?;
+        self.reads.0 += 1;
+        self.reads.1 += bytes.len() as u64;
         if self.keep > 0 {
             if self.kept.len() == self.keep {
                 self.kept.pop_front();

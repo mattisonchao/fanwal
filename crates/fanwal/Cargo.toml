@@ -13,15 +13,31 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["opentelemetry"]
+# Metrics through OpenTelemetry: `LogBuilder::meter_provider` and
+# `metric_attributes`. Without it neither crate is in the dependency tree and
+# a log records nothing.
+opentelemetry = ["dep:nanometer", "dep:opentelemetry"]
+
 [dependencies]
 fanwal-cache.workspace = true
 fanwal-codec.workspace = true
 fanwal-segment.workspace = true
 futures-core.workspace = true
+nanometer = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 tempfile.workspace = true
+
+# Reads the metrics back through an OpenTelemetry reader.
+[[test]]
+name = "metrics"
+required-features = ["opentelemetry"]
 
 [target.'cfg(not(compio_sim))'.dependencies]
 compio.workspace = true

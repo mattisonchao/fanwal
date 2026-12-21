@@ -13,7 +13,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+# nanometer, behind fanwal's default `opentelemetry` feature, needs 1.99.
+# fanwal without it (`--no-default-features`) still builds on 1.95.
+rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/mattisonchao/fanwal"
 keywords = ["wal", "log", "compio", "io-uring", "direct-io"]
@@ -41,6 +43,12 @@ compio-sim = "0.4.0"
 crc32c = "0.6"
 futures-core = "0.3"
 libc = "0.2"
+# Metric handles, behind fanwal's `opentelemetry` feature. nanometer pins
+# opentelemetry to an exact version, so ours is that pin too.
+nanometer = { version = "0.2.0", default-features = false }
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics"] }
+# Tests only: collects the metrics through a reader the tests hold.
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "experimental_metrics_custom_reader"] }
 tempfile = "3"
 thiserror = "2"
 

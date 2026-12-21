@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use fanwal_cache::{Cache, Chunk, ChunkKey};
+use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::{RecordWriter, decode_batch, log_number};
 use fanwal_segment::{
     AnySegment, FileName, Segment, list_dir, parse_file_name, resolve_io_mode, spare_path,
@@ -13,6 +13,7 @@ use fanwal_segment::{
 use crate::error::Error;
 use crate::log::Log;
 use crate::log::Options;
+use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::read::Scanner;
 use crate::state::Signal;
 use crate::state::{IndexPoint, SegmentInfo, Shared, State, Status};
@@ -26,6 +27,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         return Err(Error::NoRuntime);
     }
     options.validate()?;
+    let meter = Meter::new(&dir, &options);
+    let metrics = LogMetrics::new(&meter, options.memory_limit);
+    let started = metrics.recovery_duration.start();
     compio::fs::create_dir_all(&dir).await?;
     let direct = resolve_io_mode(&dir, options.io_mode).await?;
 
@@ -101,6 +105,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         }
         end = scanner.end();
         kept = scanner.take_kept();
+        let (reads, bytes) = scanner.reads();
+        metrics.disk_read(reads, bytes);
     }
     let written = end.0;
     segment.restore(written, last_offset).await?;
@@ -113,7 +119,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     }
     segments.insert(base, info);
 
-    let mut cache = Cache::new(options.memory_limit, options.cursor_ttl);
+    let mut cache = LogCache::new(&meter, options.memory_limit, options.cursor_ttl);
     let now = Instant::now();
     let mut tail = None;
     let tail_index = written / chunk_size_u64;
@@ -138,6 +144,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     if tail_partial && tail.is_none() {
         let start = tail_index * chunk_size_u64;
         let mut bytes = segment.reader().read(start, chunk_size).await?;
+        metrics.disk_read(1, bytes.len() as u64);
         bytes.truncate(usize::try_from(written - start).expect("inside a chunk"));
         let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, tail_index), bytes));
         tail = Some(cache.insert(chunk, now));
@@ -163,12 +170,15 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             loading: HashMap::new(),
         }),
         cache: RefCell::new(cache),
+        metrics,
         head: Rc::new(Signal::new()),
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
     });
+    shared.files_changed();
     let writer = Writer::new(&shared, segment, record, tail);
     let task = compio::runtime::spawn(writer.run());
     *shared.task.borrow_mut() = Some(task);
+    shared.metrics.recovery_duration.finish(started);
     Ok(Log::new(shared))
 }

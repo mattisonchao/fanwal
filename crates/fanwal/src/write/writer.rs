@@ -93,6 +93,7 @@ impl Writer {
                     }
                 }
                 shared.cache.borrow_mut().clear();
+                shared.metrics.closed();
                 shared.head.notify();
                 if delete && result.is_ok() {
                     result = fanwal_segment::remove_dir_all(&shared.dir)
@@ -120,6 +121,10 @@ impl Writer {
                             self.fail(shared, error);
                         }
                         shared.head.notify();
+                        shared.files_changed();
+                        if result.is_ok() {
+                            shared.metrics.truncated();
+                        }
                         result
                     }
                 };
@@ -134,7 +139,14 @@ impl Writer {
                 };
                 let result = match result {
                     Some(result) => result,
-                    None => self.trim(shared, before).await,
+                    None => {
+                        let result = self.trim(shared, before).await;
+                        shared.files_changed();
+                        if result.is_ok() {
+                            shared.metrics.trimmed();
+                        }
+                        result
+                    }
                 };
                 reply.send(result);
                 false
@@ -160,6 +172,14 @@ impl Writer {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    /// Syncs the log's directory, timed for `fanwal.disk.sync.duration`.
+    async fn sync_dir(&self, shared: &Rc<Shared>) -> Result<(), Error> {
+        let started = shared.metrics.disk_sync_duration.start();
+        sync_dir(&shared.dir).await?;
+        shared.metrics.disk_sync_duration.finish(started);
         Ok(())
     }
 
@@ -204,7 +224,9 @@ impl Writer {
             let rest = batch.split_off(count);
             shared.state.borrow_mut().open_batch = Some(rest);
         }
-        self.write_batch(shared, &mut batch).await
+        self.write_batch(shared, &mut batch).await?;
+        shared.metrics.appended(batch.len(), batch.entry_bytes());
+        Ok(())
     }
 
     /// Frames `batch` as one record and writes it at the end of the segment.
@@ -225,8 +247,11 @@ impl Writer {
         let mut framed = std::mem::take(&mut self.framed);
         framed.clear();
         self.record.write(batch.finish(), &mut framed);
+        let started = shared.metrics.disk_write_duration.start();
         let result = self.active().append(&framed, last).await;
         if result.is_ok() {
+            shared.metrics.disk_write_duration.finish(started);
+            shared.metrics.disk_written(framed.len());
             let base = self.active().base_offset();
             let written = self.active().written();
             self.cache_bytes(shared, base, start.position, &framed);
@@ -318,7 +343,9 @@ impl Writer {
         // Readers share the file; dropping our handle closes it once they
         // are done.
         drop(old);
-        self.start_segment(shared, base).await
+        let result = self.start_segment(shared, base).await;
+        shared.files_changed();
+        result
     }
 
     /// Creates the segment being written at `base`, reusing a spare file
@@ -391,7 +418,7 @@ impl Writer {
             compio::fs::remove_file(segment_path(&shared.dir, *base)).await?;
         }
         if !bases.is_empty() {
-            sync_dir(&shared.dir).await?;
+            self.sync_dir(shared).await?;
         }
         Ok(())
     }
@@ -495,6 +522,8 @@ impl Writer {
                 break (cut, kept);
             }
         };
+        let (reads, bytes) = scanner.reads();
+        shared.metrics.disk_read(reads, bytes);
 
         self.remove_segments(shared, base, false).await?;
         let mut segment = match self.active.take() {
@@ -540,6 +569,7 @@ impl Writer {
                 .reader()
                 .read(index * chunk_size, options.chunk_size)
                 .await?;
+            shared.metrics.disk_read(1, bytes.len() as u64);
             bytes.truncate(in_chunk);
             let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes));
             let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
@@ -590,7 +620,7 @@ impl Writer {
                 compio::fs::remove_file(&path).await?;
             }
         }
-        sync_dir(&shared.dir).await?;
+        self.sync_dir(shared).await?;
         let mut state = shared.state.borrow_mut();
         state.first_offset = *state
             .segments

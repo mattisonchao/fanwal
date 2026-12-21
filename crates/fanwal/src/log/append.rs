@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::error::Error;
+use crate::metrics::Started;
 use crate::state::{Shared, Status};
 
 /// The future [`Log::append`](crate::Log::append) returns: the entry's
@@ -21,17 +22,25 @@ enum Inner {
         shared: Rc<Shared>,
         offset: u64,
         generation: u64,
+        /// When `append` was called, for `fanwal.append.duration`.
+        started: Started,
     },
     Failed(Option<Error>),
 }
 
 impl Append {
-    pub(crate) fn waiting(shared: Rc<Shared>, offset: u64, generation: u64) -> Append {
+    pub(crate) fn waiting(
+        shared: Rc<Shared>,
+        offset: u64,
+        generation: u64,
+        started: Started,
+    ) -> Append {
         Append {
             inner: Inner::Waiting {
                 shared,
                 offset,
                 generation,
+                started,
             },
         }
     }
@@ -47,7 +56,7 @@ impl Future for Append {
     type Output = Result<u64, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (shared, offset, generation) = match &mut self.get_mut().inner {
+        let (shared, offset, generation, started) = match &mut self.get_mut().inner {
             Inner::Failed(error) => {
                 return Poll::Ready(Err(error
                     .take()
@@ -57,31 +66,39 @@ impl Future for Append {
                 shared,
                 offset,
                 generation,
-            } => (shared, *offset, *generation),
+                started,
+            } => (shared, *offset, *generation, started),
         };
-        let state = shared.state.borrow();
-        let durable = if generation == state.generation {
-            offset < state.head
-        } else {
-            usize::try_from(generation)
-                .ok()
-                .and_then(|generation| state.ended_heads.get(generation))
-                .is_some_and(|head| offset < *head)
-        };
-        if durable {
-            return Poll::Ready(Ok(offset));
-        }
-        if generation != state.generation {
-            // A truncate dropped the entry before it was written.
-            return Poll::Ready(Err(Error::OutOfRange { head: state.head }));
-        }
-        match state.status {
-            Status::Failed => Poll::Ready(Err(Error::Failed)),
-            Status::Closed => Poll::Ready(Err(Error::Closed)),
-            Status::Open => {
-                shared.head.register(cx.waker());
-                Poll::Pending
+        let result = {
+            let state = shared.state.borrow();
+            let durable = if generation == state.generation {
+                offset < state.head
+            } else {
+                usize::try_from(generation)
+                    .ok()
+                    .and_then(|generation| state.ended_heads.get(generation))
+                    .is_some_and(|head| offset < *head)
+            };
+            if durable {
+                Ok(offset)
+            } else if generation != state.generation {
+                // A truncate dropped the entry before it was written.
+                Err(Error::OutOfRange { head: state.head })
+            } else {
+                match state.status {
+                    Status::Failed => Err(Error::Failed),
+                    Status::Closed => Err(Error::Closed),
+                    Status::Open => {
+                        shared.head.register(cx.waker());
+                        return Poll::Pending;
+                    }
+                }
             }
+        };
+        match &result {
+            Ok(_) => shared.metrics.append_duration.finish(started.take()),
+            Err(error) => shared.metrics.append_failed(error),
         }
+        Poll::Ready(result)
     }
 }

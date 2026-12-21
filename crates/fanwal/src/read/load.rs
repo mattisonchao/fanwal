@@ -79,6 +79,7 @@ pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
             return;
         }
     }
+    shared.metrics.prefetched();
     start_load(shared, key);
 }
 
@@ -126,6 +127,7 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
         .read(start, chunk_size)
         .await
         .map_err(|error| io_error(error.into()))?;
+    let read = bytes.len() as u64;
     // In the segment being written, keep only what was durable before the
     // read: the bytes after it may still change.
     if let Some(written) = written {
@@ -134,6 +136,7 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
     }
     let chunk = Rc::new(Chunk::from_vec(key, bytes));
     let shared = shared.upgrade().ok_or(LoadError::Gone)?;
+    shared.metrics.disk_read(1, read);
     if !shared.state.borrow().segments.contains_key(&key.segment()) {
         return Ok(chunk);
     }

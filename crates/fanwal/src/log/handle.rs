@@ -43,16 +43,17 @@ impl Log {
     pub fn append(&self, entry: &[u8]) -> Append {
         let max = self.shared.options.max_entry_size;
         if entry.len() > max {
-            return Append::failed(Error::EntryTooLarge {
+            return self.failed(Error::EntryTooLarge {
                 size: entry.len(),
                 max,
             });
         }
+        let started = self.shared.metrics.append_duration.start();
         let mut state = self.shared.state.borrow_mut();
         match state.status {
             Status::Open => {}
-            Status::Failed => return Append::failed(Error::Failed),
-            Status::Closed => return Append::failed(Error::Closed),
+            Status::Failed => return self.failed(Error::Failed),
+            Status::Closed => return self.failed(Error::Closed),
         }
         let offset = state.next_offset;
         state.next_offset += 1;
@@ -63,7 +64,13 @@ impl Log {
         let generation = state.generation;
         drop(state);
         self.shared.work.notify();
-        Append::waiting(self.shared.clone(), offset, generation)
+        Append::waiting(self.shared.clone(), offset, generation, started)
+    }
+
+    /// An append that failed with `error` before it was taken, counted.
+    fn failed(&self, error: Error) -> Append {
+        self.shared.metrics.append_failed(&error);
+        Append::failed(error)
     }
 
     /// Opens a cursor at `from`. At the head it waits for appends.
@@ -89,6 +96,7 @@ impl Log {
         drop(state);
         let slot = Rc::new(CursorSlot::new(Instant::now()));
         self.shared.cache.borrow_mut().register(&slot);
+        self.shared.metrics.cursor_opened();
         Ok(Cursor::new(self.shared.clone(), from, slot, generation))
     }
 
