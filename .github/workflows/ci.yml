@@ -1,13 +1,18 @@
 name: CI
 
-# Every step runs a recipe of the root justfile, so CI and a local
-# `just check` do the same thing. Branch protection requires one check,
-# `ci-result`, which passes when every job passed.
+# Pull requests run a fast set on Linux; a pull request that changes only
+# documentation runs only the docs check. Pushes to main run everything:
+# Linux x86_64, arm64 and macOS.
+#
+# Branch protection requires one check, `ci-result`, which passes when every
+# job passed or was skipped on purpose.
 on:
   pull_request:
   push:
     branches: [main]
 
+# One run per ref. On pull requests a new push cancels the run in progress;
+# on main a run in progress always finishes.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -16,14 +21,50 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Every step runs a recipe of the root justfile, so CI and a local
+# `just check` do the same thing.
 jobs:
+  # Decides whether the code jobs run: on pushes always; on a pull request
+  # unless every changed file is documentation (*.md, assets/, LICENSE).
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The checkout is the merge commit; its first parent is the base.
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          echo "${changed}"
+          code=$(echo "${changed}" | grep -Ev '(\.md$|^assets/|^LICENSE$)' | grep -q . && echo true || echo false)
+          echo "code=${code}" | tee -a "$GITHUB_OUTPUT"
+
+  docs:
+    name: docs links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/doc-links.py
+
   check:
     name: check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # Pull requests: Linux x86_64. Pushes: also arm64 and macOS.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -35,15 +76,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: just fmt-check
       - run: just module-files
+        if: runner.os == 'Linux'
       - run: just lint
+      - run: just style
+        if: runner.os == 'Linux'
       - run: just doc
       - run: just test
       - run: just test-buffered
 
   # The MSRV, as Cargo.toml's rust-version. RUSTUP_TOOLCHAIN overrides
-  # rust-toolchain.toml, which would otherwise build with the newest stable.
+  # rust-toolchain.toml (channel = stable), which would otherwise build this
+  # job with the newest stable and hide an MSRV break.
   msrv:
     name: msrv (1.95)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: "1.95"
@@ -54,13 +101,21 @@ jobs:
       - run: cargo check --workspace --all-targets
       - run: rustc --version && rustc --version | grep -q "^rustc 1\.95\."
 
+  # The one required check. A job skipped on purpose (a docs-only pull
+  # request) counts as passed; a failed or cancelled one fails this check.
   ci-result:
     name: ci-result
     if: always()
-    needs: [check, msrv]
+    needs: [changes, docs, check, msrv]
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          for result in ${{ join(needs.*.result, ' ') }}; do
-            [ "$result" = success ] || { echo "a job ended with: $result"; exit 1; }
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: ${RESULTS}"
+          for result in ${RESULTS}; do
+            case "${result}" in
+              success|skipped) ;;
+              *) echo "a job ended '${result}'" >&2; exit 1 ;;
+            esac
           done

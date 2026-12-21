@@ -1,6 +1,7 @@
 [package]
 name = "fanwal-bench"
 description = "fanwal's benchmarks and crash tests (not a library)"
+readme = "README.md"
 publish = false
 version.workspace = true
 edition.workspace = true

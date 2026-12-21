@@ -26,32 +26,37 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 
 ## Style
 
-We follow [Google's Rust style guide](https://google.github.io/styleguide/rustguide.html), on top of rustfmt (stable) and clippy.
+We follow [Google's Rust style guide](https://google.github.io/styleguide/rustguide.html), on top of rustfmt and clippy. `just style` checks what tools can check (the clippy settings are in [style/clippy.toml](style/clippy.toml), the nightly-only rustfmt options in [style/rustfmt.toml](style/rustfmt.toml)), and `just check` runs it.
 
 In short:
-- **Imports:** one module per `use` line; no glob imports, except `use super::*` in test modules.
-- **Unsafe:** only where there is no safe way, inside a safe abstraction, with a `# Safety` doc section and a `// SAFETY:` comment on every `unsafe` block.
-- **Panics:** a panic is a bug. Outside tests, use `expect("why it can't fail")`, not `unwrap()`; document `# Panics`.
-- **APIs:** borrow rather than clone; an `enum` instead of an unclear `bool` parameter; standard traits (`Default`, `From`, `FromStr`) instead of look-alike methods; `#[must_use]` where a result must be used; `#[non_exhaustive]` on public enums and option structs that may grow.
-- **Names:** `new`, `try_new`, `from_*` constructors; `foo`/`foo_mut`/`set_foo`/`take_foo` accessors, builder setters without a prefix; no abbreviations a newcomer wouldn't know. The full rules are in [style/api.md](style/api.md).
-- **Module files:** `lib.rs` and `mod.rs` hold declarations only.
+- **Imports:** one module per `use` line (no `::` inside `{}`); no glob imports, except `use super::*` in test modules and `use Enum::*` inside a function about that enum. Import traits in the function that uses them.
+- **Unsafe:** only where there is no safe way, inside a safe abstraction, with a `# Safety` doc section and a `// SAFETY:` comment on every `unsafe` block and impl.
+- **Panics:** a panic is a bug. Outside tests, use `expect("why it can't fail")`, not `unwrap()`; document `# Panics`; give `assert!` a message that says more than the condition. Never `catch_unwind`.
+- **APIs:** borrow (`&str`, `&[T]`, `Option<&T>`), don't clone to dodge the borrow checker; return iterators rather than `Vec` in library code; an `enum` instead of a `bool` parameter whose meaning isn't obvious; implement standard traits (`FromStr`, `Default`, `From`) instead of look-alike methods; `#[must_use]` on error types and on functions whose result must be used; `#[non_exhaustive]` on public enums and option structs that may grow.
+- **Names:** `new`, `try_new`, `from_*` constructors; `foo`/`foo_mut`/`set_foo`/`take_foo`/`with_foo` accessors; builder setters without a prefix; extension traits end in `Ext`; no abbreviations a newcomer wouldn't know. The full getter, setter, builder and field rules are in [style/api.md](style/api.md).
+- **Module files:** `lib.rs` and `mod.rs` hold declarations only: docs, `mod` and `pub use` lines, public trait definitions and type aliases. No `impl` blocks, functions or types with behavior; those live in files named after the module or type ([style/api.md](style/api.md#module-files)). `just module-files` checks it.
+- **Code:** write out the type for `.into()`, `.parse()` and long iterator chains; prefer `if let`/`let else` over check-then-unwrap; no `Iterator::for_each`; macros only when a function can't do it.
 - **Tests:** large test blocks go in `foo/tests.rs` (`mod tests;`), not an inline `mod tests { .. }`.
 - **Comments:** detailed docs on public items; internal code needs few comments.
 
 Exceptions for fanwal, where its model needs them:
-- **`Rc` and `RefCell` are the norm** (the guide says avoid them): everything lives on one thread.
-- **Cargo's layout** (`src/`, `tests/`), not the guide's flat layout.
+- **`Rc` and `RefCell` are the norm** (the guide says avoid them): a log, its cache and its cursors live on one thread, which is what keeps atomics and locks off the write and read paths.
+- **No locks or atomics**, and no `std::thread::spawn` or `std::thread::sleep`: work runs in compio coroutines on the log's thread.
+- **Cargo's layout** (`src/`, `tests/`), not the guide's flat Chromium layout.
+- **Tests use `#[test]` and `#[compio::test]`**, not a codebase-specific framework.
+
+Our own rules, on top of the guide, are in [Code](#code): single thread and `!Send`, one owner per piece of state, the writer first, and every I/O path tested with direct I/O and the buffered fallback.
 
 ## Commits
 
-- Small commits, one logical change each, with a message that says what changed (`log: ...`, `reader: ...`, `docs: ...`).
+- Small commits, one logical change each, with a message that says what changed (`log: ...`, `cursor: ...`, `codec: ...`, `docs: ...`).
 - Sign off every commit (`git commit -s`).
 - No `Co-Authored-By` trailers and no "generated with" lines.
 - Main always builds and passes every check above.
 
 ## Docs
 
-- User-facing documentation and examples live in `skills/`: one folder per topic with a `SKILL.md` and its example code. Prefer a small diagram (Mermaid) over long prose.
+- User-facing documentation and examples live in `skills/`: one folder per topic with a `SKILL.md` (frontmatter `name` and `description`, then a short guide) and its example code. Prefer a small diagram (Mermaid) over long prose.
 - The README stays short: why, status, contributing, license.
 - There is no changelog file; each release has a written release page on GitHub Releases.
 

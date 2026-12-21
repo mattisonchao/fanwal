@@ -1,0 +1,19 @@
+# Clippy settings for `just style`: the Google Rust style guide plus
+# fanwal's single-thread rules.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks the thread and every log on it; use compio's sleep" },
+    { path = "std::thread::spawn", reason = "a log lives on one compio thread; use compio::runtime::spawn" },
+    # Style guide: no catch_unwind in first-party code.
+    { path = "std::panic::catch_unwind", reason = "panics are bugs; don't catch them (style guide)" },
+]
+
+disallowed-types = [
+    # A log, its cache and its cursors are Rc/RefCell on one thread.
+    { path = "std::sync::Mutex", reason = "no locks: a log lives on one thread; use RefCell" },
+    { path = "std::sync::RwLock", reason = "no locks: a log lives on one thread; use RefCell" },
+]

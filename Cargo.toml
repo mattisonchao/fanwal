@@ -29,6 +29,3 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
-unwrap_used = "warn"
-wildcard_imports = "warn"
-undocumented_unsafe_blocks = "warn"

@@ -15,9 +15,21 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
+# Report style-guide findings (Google's Rust style guide plus our single-thread
+# rules; see AGENTS.md), warnings as errors. The nightly-only rustfmt options
+# are checked when a nightly toolchain is installed.
+style:
+    CLIPPY_CONF_DIR=style cargo clippy --workspace --all-targets -- -D warnings \
+        -W clippy::undocumented_unsafe_blocks -W clippy::wildcard_imports \
+        -W clippy::unwrap_used -W clippy::exhaustive_enums -W clippy::needless_for_each \
+        -W clippy::disallowed_methods -W clippy::disallowed_types
+    @if rustup toolchain list 2>/dev/null | grep -q nightly; then \
+        cargo +nightly fmt --all --check -- --config-path style/rustfmt.toml; \
+    else echo "style: install a nightly toolchain to check the nightly-only rustfmt options"; fi
+
 # Check that lib.rs and mod.rs hold declarations only (style/api.md); no build.
 module-files:
-    scripts/module-files.sh
+    scripts/dev/module-files.sh
 
 # Lint with clippy, warnings as errors.
 lint:
@@ -36,4 +48,8 @@ doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Everything a change must pass before it lands.
-check: fmt-check module-files lint test test-buffered doc
+check: fmt-check module-files lint style test test-buffered doc
+
+# Check that relative links in the Markdown files point at files that exist.
+doc-links:
+    python3 scripts/doc-links.py
