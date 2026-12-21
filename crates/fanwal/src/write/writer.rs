@@ -893,9 +893,17 @@ impl Writer {
             return Ok(());
         }
         for (base, format) in &victims {
+            // The segment and the first offset change together, before any
+            // await: a cursor that reads in between must never be told to
+            // go back to an offset whose segment is already gone.
             let keep = {
                 let mut state = shared.state.borrow_mut();
                 state.segments.remove(base);
+                state.first_offset = *state
+                    .segments
+                    .keys()
+                    .next()
+                    .expect("the segment being written is never trimmed");
                 *format == Format::V2 && state.spares.len() < shared.options.recycle_segments
             };
             shared.cache.borrow_mut().remove_segment(*base);
@@ -911,13 +919,6 @@ impl Writer {
             }
         }
         self.sync_dir(shared).await?;
-        let mut state = shared.state.borrow_mut();
-        state.first_offset = *state
-            .segments
-            .keys()
-            .next()
-            .expect("the segment being written is never trimmed");
-        drop(state);
         shared.head.notify();
         Ok(())
     }
