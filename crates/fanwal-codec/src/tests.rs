@@ -220,7 +220,10 @@ fn split_batches_keep_their_offsets() {
     for i in 0..6u8 {
         batch.push(&[i; 3]);
     }
+    assert_eq!(batch.entry_bytes(), 18);
     let mut rest = batch.split_off(2);
+    assert_eq!(batch.entry_bytes(), 6);
+    assert_eq!(rest.entry_bytes(), 12);
     assert_eq!(batch.len(), 2);
     assert_eq!(rest.first_offset(), 12);
     assert_eq!(rest.len(), 4);

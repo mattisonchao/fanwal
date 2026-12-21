@@ -14,6 +14,8 @@ pub struct BatchBuilder {
     first_offset: u64,
     buffer: Vec<u8>,
     ends: Vec<usize>,
+    /// The entries' own bytes, without their size prefixes.
+    entry_bytes: usize,
 }
 
 impl BatchBuilder {
@@ -24,7 +26,15 @@ impl BatchBuilder {
             first_offset,
             buffer: vec![0; BATCH_HEADER_SIZE],
             ends: Vec::new(),
+            entry_bytes: 0,
         }
+    }
+
+    /// The bytes of the entries themselves: what was pushed, without the
+    /// header and the size before each entry.
+    #[must_use]
+    pub fn entry_bytes(&self) -> usize {
+        self.entry_bytes
     }
 
     /// The first entry's offset.
@@ -65,6 +75,7 @@ impl BatchBuilder {
         encode_varint(entry.len() as u64, &mut self.buffer);
         self.buffer.extend_from_slice(entry);
         self.ends.push(self.buffer.len());
+        self.entry_bytes += entry.len();
     }
 
     /// Keeps the first `count` entries and returns a batch with the rest.
@@ -81,6 +92,19 @@ impl BatchBuilder {
         );
         let mut rest = BatchBuilder::new(self.first_offset + count as u64);
         let cut = self.payload_len(count);
+        let mut start = cut;
+        for end in &self.ends[count..] {
+            let (size, prefix) =
+                decode_varint(&self.buffer[start..*end]).expect("each entry starts with its size");
+            debug_assert_eq!(
+                start + prefix + size as usize,
+                *end,
+                "an entry's size and end"
+            );
+            rest.entry_bytes += *end - start - prefix;
+            start = *end;
+        }
+        self.entry_bytes -= rest.entry_bytes;
         rest.buffer.extend_from_slice(&self.buffer[cut..]);
         let shift = cut - BATCH_HEADER_SIZE;
         rest.ends = self.ends[count..].iter().map(|end| end - shift).collect();
