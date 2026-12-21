@@ -23,4 +23,11 @@ compio = { workspace = true, features = ["macros"] }
 [target.'cfg(compio_sim)'.dev-dependencies]
 compio-dst = { workspace = true, features = ["macros"] }
 compio-sim.workspace = true
+# The V1 tests check records and index files against the codec.
+fanwal-codec.workspace = true
 libc.workspace = true
+# The metrics tests read the metrics back through an OpenTelemetry reader,
+# and set nanometer's clock up outside the simulation.
+nanometer.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true

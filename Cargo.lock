@@ -490,7 +490,11 @@ dependencies = [
  "compio-dst",
  "compio-sim",
  "fanwal",
+ "fanwal-codec",
  "libc",
+ "nanometer",
+ "opentelemetry",
+ "opentelemetry_sdk",
 ]
 
 [[package]]

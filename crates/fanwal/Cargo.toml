@@ -34,11 +34,6 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 tempfile.workspace = true
 
-# Reads the metrics back through an OpenTelemetry reader.
-[[test]]
-name = "metrics"
-required-features = ["opentelemetry"]
-
 [target.'cfg(not(compio_sim))'.dependencies]
 compio.workspace = true
 
