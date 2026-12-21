@@ -48,3 +48,44 @@ pub async fn remove_dir_all(dir: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(dir)
     }
 }
+
+/// Creates `dir` and any missing parents, and makes their names durable:
+/// each directory that is created is synced into its parent, so a power
+/// loss can't take the log's directory away with everything in it. An
+/// existing `dir` is synced into its parent too, in case an earlier open
+/// created it and crashed before the sync.
+///
+/// # Errors
+///
+/// When a directory can't be created or synced.
+pub async fn create_dir_durable(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut next = Some(dir);
+    while let Some(path) = next {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        match compio::fs::metadata(path).await {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(path);
+                next = path.parent();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if missing.is_empty() {
+        missing.push(dir);
+    } else {
+        compio::fs::create_dir_all(dir).await?;
+    }
+    // Outermost first, so each name is durable before the one inside it.
+    for created in missing.iter().rev() {
+        let parent = created
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        super::sync_dir(parent).await?;
+    }
+    Ok(())
+}

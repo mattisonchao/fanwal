@@ -40,7 +40,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let meter = Meter::new(&dir, &options);
     let metrics = LogMetrics::new(&meter, options.memory_limit);
     let started = metrics.recovery_duration.start();
-    compio::fs::create_dir_all(&dir).await?;
+    fanwal_segment::create_dir_durable(&dir).await?;
     let direct = resolve_io_mode(&dir, options.io_mode).await?;
 
     let mut listing = Listing::default();

@@ -8,7 +8,7 @@ mod name;
 mod open;
 mod sync;
 
-pub use dir::{list_dir, remove_dir_all};
+pub use dir::{create_dir_durable, list_dir, remove_dir_all};
 pub use index::{read_index_file, remove_file_if_exists, write_index_file};
 pub use name::{
     FileName, parse_file_name, segment_path, spare_path, v1_index_path, v1_segment_path,
