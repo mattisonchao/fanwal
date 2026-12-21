@@ -17,39 +17,10 @@ set -euo pipefail
 clone=$(realpath "${1:?usage: run.sh CLONE [SEGMENT_SIZE] [IO_MODE]}")
 size=${2:-262144}
 mode=${3:-auto}
-here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# The import path of the package in the clone's directory $1.
-import_path() {
-    local dir=$1 root=$1
-    while [[ ! -f $root/go.mod ]]; do root=$(dirname "$root"); done
-    local module
-    module=$(awk '$1 == "module" { print $2; exit }' "$root/go.mod")
-    echo "$module${dir#"$root"}"
-}
-
-wal_dir=$(dirname "$(find "$clone" -path '*/dataserver/wal/wal_impl.go' -print -quit)")
-proto_dir=$(dirname "$(grep -rl --include='*.pb.go' '^type LogEntry struct' "$clone" | head -n 1)")
-[[ -d $wal_dir && -d $proto_dir ]] || { echo "run.sh: no Go WAL found in $clone" >&2; exit 1; }
-
-echo "== building the Go harness against $clone"
-mkdir -p "$work/go"
-sed -e "s#@WAL@#$(import_path "$wal_dir")#" -e "s#@PROTO@#$(import_path "$proto_dir")#" \
-    "$here/go/main.go.in" > "$work/go/main.go"
-go_version=$(awk '$1 == "go" { print $2; exit }' "$clone/go.work")
-printf 'module walgo\n\ngo %s\n' "$go_version" > "$work/go/go.mod"
-use_lines='/^use [(]/ { inside = 1; next } inside && /^[)]/ { inside = 0 } inside { print $1 }'
-uses=$(awk "$use_lines" "$clone/go.work")
-modules=()
-for use in $uses; do modules+=("$clone/$use"); done
-(cd "$work/go" && go work init . "${modules[@]}" && go build -o "$work/walgo" .)
-
-echo "== building fanwal-bench"
-cargo build --quiet --release -p fanwal-bench --manifest-path "$repo/Cargo.toml"
-bench=$repo/target/release/fanwal-bench
+source "$(dirname "$0")/common.sh"
+build_tools
 
 "$work/walgo" plan "$work/plan.txt"
 echo "== plan: $(grep -c '^append' "$work/plan.txt") appends, $(grep -vc '^append' "$work/plan.txt") other operations; segment size $size; fanwal io mode $mode"

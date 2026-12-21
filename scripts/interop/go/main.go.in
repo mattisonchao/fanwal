@@ -3,6 +3,10 @@
 //	walgo plan  <file>                  write the plan both sides run
 //	walgo write <root> <size> <plan>    run the plan on the Go WAL in <root>
 //	walgo dump  <root> <size>           print every entry: offset, CRC, bytes
+//	walgo range <file> <from> <to> <round>
+//	                                    write a plan of appends for [from, to)
+//	walgo bench <root> <size> <value> <batch> <seconds>
+//	                                    append batches, each made durable
 //
 // The WAL lives in <root>/default/shard-0. A plan is one operation per line:
 // "append <hex>", "truncate <head>" (keep the offsets below head), "trim
@@ -15,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +50,18 @@ func run(args []string) error {
 			return err
 		}
 		return write(args[1], int32(size), args[3])
+	case len(args) == 5 && args[0] == "range":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return writeRange(args[1], int64(n[0]), int64(n[1]), n[2])
+	case len(args) == 6 && args[0] == "bench":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return bench(args[1], int32(n[0]), n[1], n[2], n[3])
 	case len(args) == 3 && args[0] == "dump":
 		size, err := strconv.Atoi(args[2])
 		if err != nil {
@@ -52,7 +69,7 @@ func run(args []string) error {
 		}
 		return dump(args[1], int32(size))
 	}
-	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE")
+	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE | range FILE FROM TO ROUND | bench ROOT SIZE VALUE BATCH SECONDS")
 }
 
 // entry is the marshaled log entry at offset in the given round: its size
@@ -201,5 +218,81 @@ func dump(root string, size int32) error {
 		}
 		fmt.Fprintf(out, "%d %08x %s\n", e.Offset, crc, hex.EncodeToString(b))
 	}
+	return nil
+}
+
+func ints(args []string) ([]int, error) {
+	n := make([]int, len(args))
+	for i, a := range args {
+		v, err := strconv.Atoi(a)
+		if err != nil {
+			return nil, err
+		}
+		n[i] = v
+	}
+	return n, nil
+}
+
+// writeRange writes a plan that only appends the entries [from, to) of the
+// given round, for handing one directory back and forth.
+func writeRange(path string, from, to int64, round int) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(f)
+	for o := from; o < to; o++ {
+		fmt.Fprintf(w, "append %s\n", hex.EncodeToString(entry(o, round)))
+	}
+	fmt.Fprintln(w, "close")
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// bench appends batches of entries with values of the given size, making
+// each batch durable before the next, for the given number of seconds, and
+// prints one line: the entry size on disk, the entries and bytes written,
+// the elapsed time, and the batch latency percentiles in microseconds.
+func bench(root string, size int32, valueSize, batch, seconds int) error {
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	value := make([]byte, valueSize)
+	for i := range value {
+		value[i] = byte(i % 251)
+	}
+	var latencies []time.Duration
+	next := int64(0)
+	entryBytes := 0
+	start := time.Now()
+	deadline := start.Add(time.Duration(seconds) * time.Second)
+	for time.Now().Before(deadline) {
+		began := time.Now()
+		for i := 0; i < batch; i++ {
+			e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: uint64(next)}
+			entryBytes = e.SizeVT()
+			if err := w.AppendAsync(e); err != nil {
+				return err
+			}
+			next++
+		}
+		if err := w.Sync(context.Background()); err != nil {
+			return err
+		}
+		latencies = append(latencies, time.Since(began))
+	}
+	elapsed := time.Since(start)
+	if err := w.Close(); err != nil {
+		return err
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	pct := func(p float64) int64 {
+		return latencies[int(p*float64(len(latencies)-1))].Microseconds()
+	}
+	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f p50_us=%d p99_us=%d p999_us=%d\n",
+		entryBytes, next, next*int64(entryBytes), elapsed.Seconds(), pct(0.5), pct(0.99), pct(0.999))
 	return nil
 }
