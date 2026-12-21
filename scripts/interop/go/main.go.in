@@ -7,6 +7,10 @@
 //	                                    write a plan of appends for [from, to)
 //	walgo bench <root> <size> <value> <batch> <seconds>
 //	                                    append batches, each made durable
+//	walgo fill  <root> <size> <value> <mb>   write about <mb> MB in batches of 256
+//	walgo read  <root> <size> <readers>     read the whole log with N readers at once
+//	walgo tail  <root> <size> <value> <batch> <seconds> <readers>
+//	                                    append while N readers follow the head
 //
 // The WAL lives in <root>/default/shard-0. A plan is one operation per line:
 // "append <hex>", "truncate <head>" (keep the offsets below head), "trim
@@ -20,6 +24,8 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +68,24 @@ func run(args []string) error {
 			return err
 		}
 		return bench(args[1], int32(n[0]), n[1], n[2], n[3])
+	case len(args) == 5 && args[0] == "fill":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return fill(args[1], int32(n[0]), n[1], n[2])
+	case len(args) == 4 && args[0] == "read":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return read(args[1], int32(n[0]), n[1])
+	case len(args) == 7 && args[0] == "tail":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return tail(args[1], int32(n[0]), n[1], n[2], n[3], n[4])
 	case len(args) == 3 && args[0] == "dump":
 		size, err := strconv.Atoi(args[2])
 		if err != nil {
@@ -69,7 +93,7 @@ func run(args []string) error {
 		}
 		return dump(args[1], int32(size))
 	}
-	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE | range FILE FROM TO ROUND | bench ROOT SIZE VALUE BATCH SECONDS")
+	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE | range FILE FROM TO ROUND | bench ROOT SIZE VALUE BATCH SECONDS | fill ROOT SIZE VALUE MB | read ROOT SIZE READERS | tail ROOT SIZE VALUE BATCH SECONDS READERS")
 }
 
 // entry is the marshaled log entry at offset in the given round: its size
@@ -295,4 +319,182 @@ func bench(root string, size int32, valueSize, batch, seconds int) error {
 	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f p50_us=%d p99_us=%d p999_us=%d\n",
 		entryBytes, next, next*int64(entryBytes), elapsed.Seconds(), pct(0.5), pct(0.99), pct(0.999))
 	return nil
+}
+
+func percentiles(latencies []time.Duration) (int64, int64, int64) {
+	if len(latencies) == 0 {
+		return 0, 0, 0
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	pct := func(p float64) int64 {
+		return latencies[int(p*float64(len(latencies)-1))].Microseconds()
+	}
+	return pct(0.5), pct(0.99), pct(0.999)
+}
+
+// fill writes about mb megabytes of entries with values of the given size,
+// in durable batches of 256, and closes the log.
+func fill(root string, size int32, valueSize, mb int) error {
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	value := make([]byte, valueSize)
+	for i := range value {
+		value[i] = byte(i % 251)
+	}
+	total := int64(mb) << 20
+	written := int64(0)
+	next := int64(0)
+	for written < total {
+		for i := 0; i < 256; i++ {
+			e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: uint64(next)}
+			if err := w.AppendAsync(e); err != nil {
+				return err
+			}
+			written += int64(e.SizeVT())
+			next++
+		}
+		if err := w.Sync(context.Background()); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("entry_bytes=%d entries=%d bytes=%d\n", (written+next-1)/next, next, written)
+	return w.Close()
+}
+
+// read opens the log and reads it whole with the given number of readers
+// at once, each from the first entry, and prints the entries and bytes all
+// of them read and the time it took.
+func read(root string, size int32, readers int) error {
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	var wg sync.WaitGroup
+	counts := make([]int64, readers)
+	sizes := make([]int64, readers)
+	errs := make([]error, readers)
+	start := time.Now()
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r, err := w.NewReader(w.FirstOffset() - 1)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			for r.HasNext() {
+				e, _, _, err := r.ReadNext()
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				counts[i]++
+				sizes[i] += int64(e.SizeVT())
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	entries, bytes := int64(0), int64(0)
+	for i := range counts {
+		if errs[i] != nil {
+			return errs[i]
+		}
+		entries += counts[i]
+		bytes += sizes[i]
+	}
+	fmt.Printf("entries=%d bytes=%d seconds=%.3f\n", entries, bytes, elapsed.Seconds())
+	return nil
+}
+
+// tail appends durable batches for the given time while readers follow
+// the head, and prints the writer's throughput and how long an entry took
+// from its append to each reader (percentiles over every delivery). The Go
+// WAL has no wait for new entries, so a reader at the head polls every
+// 20 microseconds.
+func tail(root string, size int32, valueSize, batch, seconds, readers int) error {
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	value := make([]byte, valueSize)
+	start := time.Now()
+	var done sync.WaitGroup
+	stop := make(chan struct{})
+	delays := make([][]time.Duration, readers)
+	seen := make([]atomic.Int64, readers)
+	for i := 0; i < readers; i++ {
+		done.Add(1)
+		go func(i int) {
+			defer done.Done()
+			r, err := w.NewReader(-1)
+			if err != nil {
+				panic(err)
+			}
+			for {
+				if !r.HasNext() {
+					select {
+					case <-stop:
+						return
+					default:
+						time.Sleep(20 * time.Microsecond)
+						continue
+					}
+				}
+				e, _, _, err := r.ReadNext()
+				if err != nil {
+					panic(err)
+				}
+				appended := start.Add(time.Duration(e.Timestamp))
+				delays[i] = append(delays[i], time.Since(appended))
+				seen[i].Add(1)
+			}
+		}(i)
+	}
+	next := int64(0)
+	entryBytes := 0
+	deadline := start.Add(time.Duration(seconds) * time.Second)
+	for time.Now().Before(deadline) {
+		for i := 0; i < batch; i++ {
+			e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: uint64(time.Since(start))}
+			entryBytes = e.SizeVT()
+			if err := w.AppendAsync(e); err != nil {
+				return err
+			}
+			next++
+		}
+		if err := w.Sync(context.Background()); err != nil {
+			return err
+		}
+	}
+	elapsed := time.Since(start)
+	// Let the readers reach the head, then stop them.
+	for {
+		behind := false
+		for i := range seen {
+			if seen[i].Load() < next {
+				behind = true
+			}
+		}
+		if !behind || time.Since(start) > elapsed+10*time.Second {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	done.Wait()
+	var all []time.Duration
+	delivered := int64(0)
+	for i := range delays {
+		all = append(all, delays[i]...)
+		delivered += int64(len(delays[i]))
+	}
+	p50, p99, p999 := percentiles(all)
+	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f delivered=%d p50_us=%d p99_us=%d p999_us=%d\n",
+		entryBytes, next, next*int64(entryBytes), elapsed.Seconds(), delivered, p50, p99, p999)
+	return w.Close()
 }

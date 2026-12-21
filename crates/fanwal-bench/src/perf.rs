@@ -70,3 +70,188 @@ pub(crate) fn perf_command(args: &Args) -> Result<(), String> {
             Ok(())
         })
 }
+
+/// The log options the read workloads share.
+fn perf_args(args: &Args) -> Result<(std::path::PathBuf, fanwal::IoMode, Format, u64), String> {
+    let format = match args.get("format", "v2".to_owned())?.as_str() {
+        "v1" => Format::V1,
+        "v2" => Format::V2,
+        other => return Err(format!("--format: {other:?} is not v1 or v2")),
+    };
+    Ok((
+        args.dir()?,
+        args.mode()?,
+        format,
+        args.get("segment-size", 64 << 20)?,
+    ))
+}
+
+async fn open_log(
+    dir: &std::path::Path,
+    mode: fanwal::IoMode,
+    format: Format,
+    segment_size: u64,
+    max_entry: usize,
+) -> Result<Log, String> {
+    Log::builder(dir)
+        .format(format)
+        .io_mode(mode)
+        .segment_size(segment_size)
+        .max_entry_size(max_entry.max(1024))
+        .open()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `perf-fill --dir D --format F --entry-bytes N --total-mb M`: writes about
+/// M MB in durable batches of 256 and closes the log.
+pub(crate) fn fill_command(args: &Args) -> Result<(), String> {
+    let (dir, mode, format, segment_size) = perf_args(args)?;
+    let entry_bytes: usize = args.get("entry-bytes", 1024)?;
+    let total = args.get::<u64>("total-mb", 256)? << 20;
+    let entry: Vec<u8> = (0..entry_bytes)
+        .map(|i| u8::try_from(i % 251).expect("below 251"))
+        .collect();
+    Runtime::new()
+        .map_err(|error| error.to_string())?
+        .block_on(async move {
+            let log = open_log(&dir, mode, format, segment_size, entry_bytes).await?;
+            let mut written = 0u64;
+            while written < total {
+                let pending: Vec<_> = (0..256).map(|_| log.append(&entry)).collect();
+                for append in pending {
+                    append.await.map_err(|error| error.to_string())?;
+                }
+                written += 256 * entry_bytes as u64;
+            }
+            log.close().await.map_err(|error| error.to_string())
+        })
+}
+
+/// `perf-read --dir D --format F --readers R`: opens the log and reads it
+/// whole with R cursors at once, each from the first entry; prints the
+/// entries and bytes all of them read and the time it took.
+pub(crate) fn read_command(args: &Args) -> Result<(), String> {
+    let (dir, mode, format, segment_size) = perf_args(args)?;
+    let readers: usize = args.get("readers", 1)?;
+    Runtime::new()
+        .map_err(|error| error.to_string())?
+        .block_on(async move {
+            let log = open_log(&dir, mode, format, segment_size, 1 << 20).await?;
+            let (first, head) = (log.first_offset(), log.head());
+            let start = Instant::now();
+            let tasks: Vec<_> = (0..readers)
+                .map(|_| {
+                    let log = log.clone();
+                    compio::runtime::spawn(async move {
+                        let mut cursor = log.cursor(first).map_err(|error| error.to_string())?;
+                        let mut bytes = 0u64;
+                        for _ in first..head {
+                            let entry = cursor
+                                .next()
+                                .await
+                                .map_err(|error| error.to_string())?
+                                .ok_or("the log closed")?;
+                            bytes += entry.len() as u64;
+                        }
+                        Ok::<u64, String>(bytes)
+                    })
+                })
+                .collect();
+            let mut bytes = 0u64;
+            for task in tasks {
+                bytes += task.await.map_err(|_| "a reader panicked".to_owned())??;
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "entries={} bytes={bytes} seconds={:.3}",
+                (head - first) * readers as u64,
+                elapsed.as_secs_f64()
+            );
+            log.close().await.map_err(|error| error.to_string())
+        })
+}
+
+/// `perf-tail --dir D --format F --entry-bytes N --batch B --seconds S
+/// --readers R`: appends durable batches for S seconds while R cursors
+/// follow the head, and prints the writer's throughput and how long an
+/// entry took from its append to each cursor.
+pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
+    let (dir, mode, format, segment_size) = perf_args(args)?;
+    let entry_bytes: usize = args.get::<usize>("entry-bytes", 1024)?.max(8);
+    let batch: usize = args.get("batch", 32)?;
+    let seconds: u64 = args.get("seconds", 5)?;
+    let readers: usize = args.get("readers", 1)?;
+    Runtime::new()
+        .map_err(|error| error.to_string())?
+        .block_on(async move {
+            let log = open_log(&dir, mode, format, segment_size, entry_bytes).await?;
+            let start = Instant::now();
+            let seen: Vec<std::rc::Rc<std::cell::Cell<u64>>> = (0..readers)
+                .map(|_| std::rc::Rc::new(std::cell::Cell::new(0)))
+                .collect();
+            let tasks: Vec<_> = seen
+                .iter()
+                .map(|seen| {
+                    let log = log.clone();
+                    let seen = seen.clone();
+                    compio::runtime::spawn(async move {
+                        let mut cursor = log.cursor(0).map_err(|error| error.to_string())?;
+                        let mut delays = Vec::new();
+                        // Ends when the log closes.
+                        while let Some(entry) =
+                            cursor.next().await.map_err(|error| error.to_string())?
+                        {
+                            let mut stamp = [0u8; 8];
+                            stamp.copy_from_slice(&entry[..8]);
+                            let appended = Duration::from_nanos(u64::from_le_bytes(stamp));
+                            delays.push(start.elapsed().saturating_sub(appended));
+                            seen.set(seen.get() + 1);
+                        }
+                        Ok::<Vec<Duration>, String>(delays)
+                    })
+                })
+                .collect();
+            let mut entry = vec![0u8; entry_bytes];
+            let mut next = 0u64;
+            let deadline = start + Duration::from_secs(seconds);
+            while Instant::now() < deadline {
+                let mut pending = Vec::with_capacity(batch);
+                for _ in 0..batch {
+                    let nanos = u64::try_from(start.elapsed().as_nanos()).expect("short run");
+                    entry[..8].copy_from_slice(&nanos.to_le_bytes());
+                    pending.push(log.append(&entry));
+                }
+                for append in pending {
+                    append.await.map_err(|error| error.to_string())?;
+                }
+                next += batch as u64;
+            }
+            let elapsed = start.elapsed();
+            // Let the cursors reach the head, then close: waiting cursors end.
+            let wait_until = Instant::now() + Duration::from_secs(10);
+            while seen.iter().any(|seen| seen.get() < next) && Instant::now() < wait_until {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            log.close().await.map_err(|error| error.to_string())?;
+            let mut all = Vec::new();
+            for task in tasks {
+                all.extend(task.await.map_err(|_| "a reader panicked".to_owned())??);
+            }
+            all.sort_unstable();
+            let percentile = |p: f64| {
+                all.get((p * (all.len().saturating_sub(1)) as f64) as usize)
+                    .map_or(0, Duration::as_micros)
+            };
+            println!(
+                "entry_bytes={entry_bytes} entries={next} bytes={} seconds={:.3} delivered={} p50_us={} p99_us={} p999_us={}",
+                next * entry_bytes as u64,
+                elapsed.as_secs_f64(),
+                all.len(),
+                percentile(0.5),
+                percentile(0.99),
+                percentile(0.999),
+            );
+            Ok(())
+        })
+}
