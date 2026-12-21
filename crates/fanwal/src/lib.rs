@@ -53,6 +53,8 @@ mod log;
 mod metrics;
 mod read;
 mod state;
+#[cfg(test)]
+mod testing;
 mod write;
 
 pub use error::Error;

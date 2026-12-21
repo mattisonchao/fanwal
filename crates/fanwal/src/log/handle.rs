@@ -27,6 +27,12 @@ impl Log {
         Log { shared }
     }
 
+    /// The state every handle shares, for unit tests to look into.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Rc<Shared> {
+        &self.shared
+    }
+
     /// Starts building the log in `dir`; [`LogBuilder::open`] opens or
     /// creates it.
     pub fn builder(dir: impl Into<PathBuf>) -> LogBuilder {
@@ -220,3 +226,6 @@ impl fmt::Debug for Log {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;
