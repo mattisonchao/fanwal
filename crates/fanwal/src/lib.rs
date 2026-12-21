@@ -1,7 +1,58 @@
-//! A fan-out append-only log for [compio]: one writer, many cursors, direct I/O.
+//! A fan-out append-only log for [compio]: one writer, many cursors, direct
+//! I/O.
 //!
-//! A log lives on one compio thread. The writer appends encoded entries and
-//! gets each one's offset back once it is durable; any number of cursors read
-//! from one cache shared by the whole log. Nothing is implemented yet.
+//! A [`Log`] lives on one compio thread. The writer appends encoded entries;
+//! each [`append`](Log::append) copies its bytes into the open batch at once
+//! and resolves to the entry's offset once it is durable. The log batches by
+//! itself: one coroutine writes whatever arrived while the previous write was
+//! in flight, with direct I/O where the file system supports it.
+//!
+//! Any number of [`Cursor`]s, opened and dropped at any time, read from one
+//! cache shared by the whole log. Every cursor holds a ref on the chunk with
+//! its next entry; when the cache is full it evicts the unreferenced chunk
+//! with the earliest offset, so a slow cursor reads from disk and the writer
+//! is never blocked.
+//!
+//! ```no_run
+//! # async fn example(encoded: &[u8], from: u64) -> Result<(), fanwal::Error> {
+//! use fanwal::Log;
+//!
+//! let log = Log::builder("/data/wal").memory_limit(64 << 20).open().await?;
+//!
+//! // Copied now; resolves once durable.
+//! let offset = log.append(encoded).await?;
+//!
+//! let mut cursor = log.cursor(from)?;
+//! while let Some(entry) = cursor.next().await? {
+//!     println!("{}: {} bytes", entry.offset(), entry.len());
+//! #   break;
+//! }
+//!
+//! // Only the caller deletes.
+//! log.trim(offset).await?;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! [compio]: https://github.com/compio-rs/compio
+
+mod append;
+mod builder;
+mod cursor;
+mod entry;
+mod error;
+mod load;
+mod log;
+mod recovery;
+mod scanner;
+mod shared;
+mod signal;
+mod writer;
+
+pub use append::Append;
+pub use builder::LogBuilder;
+pub use cursor::Cursor;
+pub use entry::Entry;
+pub use error::Error;
+pub use fanwal_segment::IoMode;
+pub use log::Log;

@@ -1,0 +1,142 @@
+use std::cell::RefCell;
+use std::io;
+use std::rc::{Rc, Weak};
+use std::time::Instant;
+
+use fanwal_cache::{Chunk, ChunkKey};
+use fanwal_segment::{SegmentReader, segment_path};
+
+use crate::error::Error;
+use crate::shared::Shared;
+use crate::signal::Signal;
+
+/// A chunk being read from disk. Every cursor that needs it waits on the
+/// same load.
+pub(crate) struct LoadSlot {
+    pub(crate) key: ChunkKey,
+    result: RefCell<Option<Result<Rc<Chunk>, LoadError>>>,
+    pub(crate) signal: Signal,
+}
+
+#[derive(Clone, Debug)]
+enum LoadError {
+    Gone,
+    Io(io::ErrorKind, String),
+}
+
+impl LoadSlot {
+    /// The result, once the load has finished.
+    pub(crate) fn result(&self) -> Option<Result<Rc<Chunk>, Error>> {
+        let result = self.result.borrow();
+        let result = result.as_ref()?;
+        Some(match result {
+            Ok(chunk) => Ok(chunk.clone()),
+            Err(LoadError::Gone) => Err(Error::Closed),
+            Err(LoadError::Io(kind, message)) => {
+                Err(Error::Io(io::Error::new(*kind, message.clone())))
+            }
+        })
+    }
+}
+
+/// Starts loading the chunk with `key`, or joins the load in progress.
+pub(crate) fn start_load(shared: &Rc<Shared>, key: ChunkKey) -> Rc<LoadSlot> {
+    let mut state = shared.state.borrow_mut();
+    if let Some(slot) = state.loading.get(&key) {
+        return slot.clone();
+    }
+    let slot = Rc::new(LoadSlot {
+        key,
+        result: RefCell::new(None),
+        signal: Signal::new(),
+    });
+    state.loading.insert(key, slot.clone());
+    drop(state);
+    compio::runtime::spawn(load(Rc::downgrade(shared), slot.clone())).detach();
+    slot
+}
+
+/// Starts loading the chunk with `key` ahead of the cursors, unless it is
+/// cached, already loading, or the cache has no room for it.
+pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
+    let chunk_size = shared.options.chunk_size;
+    {
+        let state = shared.state.borrow();
+        let Some(info) = state.segments.get(&key.segment()) else {
+            return;
+        };
+        let start = key.index() * shared.options.chunk_size_u64();
+        let end = if info.active {
+            info.written
+        } else {
+            shared.options.segment_size
+        };
+        if start >= end || state.loading.contains_key(&key) {
+            return;
+        }
+        let cache = shared.cache.borrow();
+        if cache.get(key).is_some() || !cache.has_room(chunk_size) {
+            return;
+        }
+    }
+    start_load(shared, key);
+}
+
+async fn load(shared: Weak<Shared>, slot: Rc<LoadSlot>) {
+    let result = read_chunk(&shared, slot.key).await;
+    if let Some(shared) = shared.upgrade() {
+        shared.state.borrow_mut().loading.remove(&slot.key);
+    }
+    *slot.result.borrow_mut() = Some(result);
+    slot.signal.notify();
+}
+
+async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, LoadError> {
+    let io_error = |error: Error| match error {
+        Error::Io(error) => LoadError::Io(error.kind(), error.to_string()),
+        other => LoadError::Io(io::ErrorKind::Other, other.to_string()),
+    };
+    let (reader, written, path, direct, chunk_size) = {
+        let shared = shared.upgrade().ok_or(LoadError::Gone)?;
+        let state = shared.state.borrow();
+        let info = state.segments.get(&key.segment()).ok_or(LoadError::Gone)?;
+        (
+            info.reader.clone(),
+            info.active.then_some(info.written),
+            segment_path(&shared.dir, key.segment()),
+            shared.direct,
+            shared.options.chunk_size,
+        )
+    };
+    let reader = match reader {
+        Some(reader) => reader,
+        None => {
+            let reader = SegmentReader::open(&path, direct)
+                .await
+                .map_err(|error| io_error(error.into()))?;
+            let shared = shared.upgrade().ok_or(LoadError::Gone)?;
+            if let Some(info) = shared.state.borrow_mut().segments.get_mut(&key.segment()) {
+                info.reader.get_or_insert_with(|| reader.clone());
+            }
+            reader
+        }
+    };
+    let start = key.index() * chunk_size as u64;
+    let mut bytes = reader
+        .read(start, chunk_size)
+        .await
+        .map_err(|error| io_error(error.into()))?;
+    // In the segment being written, keep only what was durable before the
+    // read: the bytes after it may still change.
+    if let Some(written) = written {
+        let valid = usize::try_from(written.saturating_sub(start)).unwrap_or(usize::MAX);
+        bytes.truncate(valid.min(chunk_size));
+    }
+    let chunk = Rc::new(Chunk::from_vec(key, bytes));
+    let shared = shared.upgrade().ok_or(LoadError::Gone)?;
+    if !shared.state.borrow().segments.contains_key(&key.segment()) {
+        return Ok(chunk);
+    }
+    let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
+    Ok(chunk)
+}

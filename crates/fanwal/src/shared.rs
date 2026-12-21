@@ -1,0 +1,172 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use compio::runtime::JoinHandle;
+use fanwal_cache::{Cache, Chunk, ChunkKey};
+use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
+use fanwal_segment::SegmentReader;
+
+use crate::builder::Options;
+use crate::error::Error;
+use crate::load::LoadSlot;
+use crate::signal::{Reply, Signal};
+
+/// What every handle of a log shares: the state, the cache, and the signals
+/// between the writer coroutine, appends and cursors.
+pub(crate) struct Shared {
+    pub(crate) dir: PathBuf,
+    pub(crate) options: Options,
+    pub(crate) direct: bool,
+    pub(crate) state: RefCell<State>,
+    pub(crate) cache: RefCell<Cache<Pending>>,
+    /// The head moved, or the log's status, segments or generation changed.
+    pub(crate) head: Rc<Signal>,
+    /// Wakes the writer coroutine.
+    pub(crate) work: Rc<Signal>,
+    /// The writer coroutine; dropping it with the last handle stops it.
+    pub(crate) task: RefCell<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Open,
+    /// A write failed; no more appends.
+    Failed,
+    Closed,
+}
+
+pub(crate) struct State {
+    pub(crate) status: Status,
+    pub(crate) first_offset: u64,
+    /// The offset the next durable entry gets.
+    pub(crate) head: u64,
+    /// The offset the next append gets.
+    pub(crate) next_offset: u64,
+    /// Appends not taken by the writer yet.
+    pub(crate) open_batch: Option<BatchBuilder>,
+    pub(crate) segments: BTreeMap<u64, SegmentInfo>,
+    /// Base offsets of the spare files kept for reuse.
+    pub(crate) spares: Vec<u64>,
+    pub(crate) commands: VecDeque<Command>,
+    /// Bumped by each truncate; appends and cursors from an older generation
+    /// check what changed.
+    pub(crate) generation: u64,
+    /// For each ended generation, the head when it ended: every offset below
+    /// it was durable.
+    pub(crate) ended_heads: Vec<u64>,
+    /// A truncate is in progress; cursors wait for it.
+    pub(crate) truncating: bool,
+    pub(crate) loading: HashMap<ChunkKey, Rc<LoadSlot>>,
+}
+
+impl State {
+    /// The base offset of the segment after `base`.
+    pub(crate) fn next_segment(&self, base: u64) -> Option<u64> {
+        self.segments
+            .range(base.saturating_add(1)..)
+            .next()
+            .map(|(base, _)| *base)
+    }
+}
+
+pub(crate) struct SegmentInfo {
+    /// Opened on the first read of a segment found on disk.
+    pub(crate) reader: Option<SegmentReader>,
+    /// For the segment being written, the bytes written and durable.
+    pub(crate) written: u64,
+    pub(crate) active: bool,
+    /// Sparse positions where reading can start: about one per block.
+    pub(crate) index: Vec<IndexPoint>,
+}
+
+impl SegmentInfo {
+    pub(crate) fn sealed() -> SegmentInfo {
+        SegmentInfo {
+            reader: None,
+            written: 0,
+            active: false,
+            index: Vec::new(),
+        }
+    }
+
+    /// Adds a point after the last one, unless it is in the same block.
+    pub(crate) fn add_point(&mut self, point: IndexPoint) {
+        let block = |position: u64| position / BLOCK_SIZE as u64;
+        let new = match self.index.last() {
+            None => true,
+            Some(last) => {
+                point.position > last.position && block(point.position) != block(last.position)
+            }
+        };
+        if new {
+            self.index.push(point);
+        }
+    }
+
+    /// The last point at or before `offset`.
+    pub(crate) fn point_for(&self, offset: u64) -> Option<IndexPoint> {
+        let after = self
+            .index
+            .partition_point(|point| point.first_offset <= offset);
+        after.checked_sub(1).map(|at| self.index[at])
+    }
+}
+
+/// A position where a record starts (or the padding just before it), with
+/// the chain value there and the record's first offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexPoint {
+    pub(crate) first_offset: u64,
+    pub(crate) position: u64,
+    pub(crate) crc: u32,
+}
+
+impl IndexPoint {
+    /// The start of the segment with `base` offset.
+    pub(crate) fn start(base: u64) -> IndexPoint {
+        IndexPoint {
+            first_offset: base,
+            position: 0,
+            crc: chain_seed(log_number(base)),
+        }
+    }
+}
+
+/// A request to the writer coroutine.
+pub(crate) enum Command {
+    Truncate(u64, Rc<Reply<Result<(), Error>>>),
+    Trim(u64, Rc<Reply<Result<(), Error>>>),
+    Close {
+        delete: bool,
+        reply: Rc<Reply<Result<(), Error>>>,
+    },
+}
+
+/// A cursor's decoded record: its entries, not all returned yet.
+pub(crate) struct Pending {
+    pub(crate) first_offset: u64,
+    /// Each entry's bytes in `storage`.
+    pub(crate) entries: Vec<Range<usize>>,
+    pub(crate) storage: Storage,
+}
+
+/// Where a record's bytes are.
+#[derive(Clone)]
+pub(crate) enum Storage {
+    /// In a cached chunk: no copy.
+    Chunk(Rc<Chunk>),
+    /// Copied together from fragments in several blocks.
+    Owned(Rc<[u8]>),
+}
+
+impl Storage {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Storage::Chunk(chunk) => chunk.bytes(),
+            Storage::Owned(bytes) => bytes,
+        }
+    }
+}

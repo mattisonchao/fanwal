@@ -1,0 +1,189 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+
+use fanwal_cache::CursorSlot;
+use fanwal_codec::BatchBuilder;
+
+use crate::append::Append;
+use crate::builder::LogBuilder;
+use crate::cursor::Cursor;
+use crate::error::Error;
+use crate::shared::{Command, Shared, Status};
+use crate::signal::Reply;
+
+/// A log on one compio thread. Cheap to clone (a handle); `!Send`.
+///
+/// One writer coroutine owns the files: appends are batched and written by
+/// it, and `truncate`, `trim` and `close` are run by it in order.
+#[derive(Clone)]
+pub struct Log {
+    shared: Rc<Shared>,
+}
+
+impl Log {
+    pub(crate) fn new(shared: Rc<Shared>) -> Log {
+        Log { shared }
+    }
+
+    /// Starts building the log in `dir`; [`LogBuilder::open`] opens or
+    /// creates it.
+    pub fn builder(dir: impl Into<PathBuf>) -> LogBuilder {
+        LogBuilder::new(dir.into())
+    }
+
+    /// Copies `entry` into the open batch at once and returns a future that
+    /// resolves to its offset when the batch is durable. The future borrows
+    /// nothing, and dropping it doesn't cancel the write. Entries get
+    /// offsets in the order `append` is called.
+    ///
+    /// The future fails with [`Error::EntryTooLarge`] (nothing written),
+    /// [`Error::Failed`] after a failed write, or [`Error::Closed`].
+    pub fn append(&self, entry: &[u8]) -> Append {
+        let max = self.shared.options.max_entry_size;
+        if entry.len() > max {
+            return Append::failed(Error::EntryTooLarge {
+                size: entry.len(),
+                max,
+            });
+        }
+        let mut state = self.shared.state.borrow_mut();
+        match state.status {
+            Status::Open => {}
+            Status::Failed => return Append::failed(Error::Failed),
+            Status::Closed => return Append::failed(Error::Closed),
+        }
+        let offset = state.next_offset;
+        state.next_offset += 1;
+        state
+            .open_batch
+            .get_or_insert_with(|| BatchBuilder::new(offset))
+            .push(entry);
+        let generation = state.generation;
+        drop(state);
+        self.shared.work.notify();
+        Append::waiting(self.shared.clone(), offset, generation)
+    }
+
+    /// Opens a cursor at `from`. At the head it waits for appends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Trimmed`] below the first offset, [`Error::OutOfRange`] past
+    /// the head, [`Error::Closed`] on a closed log.
+    pub fn cursor(&self, from: u64) -> Result<Cursor, Error> {
+        let state = self.shared.state.borrow();
+        if state.status == Status::Closed {
+            return Err(Error::Closed);
+        }
+        if from < state.first_offset {
+            return Err(Error::Trimmed {
+                first: state.first_offset,
+            });
+        }
+        if from > state.head {
+            return Err(Error::OutOfRange { head: state.head });
+        }
+        let generation = state.generation;
+        drop(state);
+        let slot = Rc::new(CursorSlot::new(Instant::now()));
+        self.shared.cache.borrow_mut().register(&slot);
+        Ok(Cursor::new(self.shared.clone(), from, slot, generation))
+    }
+
+    /// Makes `head` the next offset: drops the entries at and after it.
+    /// At or below the first offset it empties the log, which continues at
+    /// `head` (for example after a snapshot is installed). Appends made
+    /// before the call are written first; cursors past the new head get
+    /// [`Error::OutOfRange`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when `head` is past the head; [`Error::Failed`],
+    /// [`Error::Closed`]; [`Error::Io`] when the file system fails, which
+    /// also stops the log.
+    pub async fn truncate(&self, head: u64) -> Result<(), Error> {
+        self.command(|reply| Command::Truncate(head, reply)).await
+    }
+
+    /// Deletes whole segments below `before`; the segment being written is
+    /// never deleted. Cursors below the new first offset get
+    /// [`Error::Trimmed`] on their next read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`], [`Error::Closed`], or [`Error::Io`].
+    pub async fn trim(&self, before: u64) -> Result<(), Error> {
+        self.command(|reply| Command::Trim(before, reply)).await
+    }
+
+    /// The first offset still on disk.
+    #[must_use]
+    pub fn first_offset(&self) -> u64 {
+        self.shared.state.borrow().first_offset
+    }
+
+    /// The offset the next durable entry will get; cursors read
+    /// `[first_offset, head)`.
+    #[must_use]
+    pub fn head(&self) -> u64 {
+        self.shared.state.borrow().head
+    }
+
+    /// Writes the open batch, waits for it, and closes the log for every
+    /// handle. Waiting cursors get `None`.
+    ///
+    /// # Errors
+    ///
+    /// When the last write fails.
+    pub async fn close(self) -> Result<(), Error> {
+        self.command(|reply| Command::Close {
+            delete: false,
+            reply,
+        })
+        .await
+    }
+
+    /// Closes the log and removes its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory can't be removed.
+    pub async fn delete(self) -> Result<(), Error> {
+        self.command(|reply| Command::Close {
+            delete: true,
+            reply,
+        })
+        .await
+    }
+
+    async fn command(
+        &self,
+        make: impl FnOnce(Rc<Reply<Result<(), Error>>>) -> Command,
+    ) -> Result<(), Error> {
+        let reply = Rc::new(Reply::new());
+        let command = make(reply.clone());
+        {
+            let mut state = self.shared.state.borrow_mut();
+            if state.status == Status::Closed {
+                return Err(Error::Closed);
+            }
+            state.commands.push_back(command);
+        }
+        self.shared.work.notify();
+        reply.wait().await
+    }
+}
+
+impl fmt::Debug for Log {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.shared.state.borrow();
+        f.debug_struct("Log")
+            .field("dir", &self.shared.dir)
+            .field("direct", &self.shared.direct)
+            .field("first_offset", &state.first_offset)
+            .field("head", &state.head)
+            .finish()
+    }
+}

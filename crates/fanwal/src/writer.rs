@@ -1,0 +1,602 @@
+use std::rc::{Rc, Weak};
+use std::time::Instant;
+
+use fanwal_cache::{Chunk, ChunkKey};
+use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
+use fanwal_segment::{AnySegment, Segment, segment_path, spare_path, sync_dir};
+
+use crate::error::Error;
+use crate::scanner::Scanner;
+use crate::shared::{Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::signal::Signal;
+
+/// The log's one writer: it owns the segment being written and runs every
+/// change to the files, in order.
+pub(crate) struct Writer {
+    shared: Weak<Shared>,
+    work: Rc<Signal>,
+    active: Option<AnySegment>,
+    record: RecordWriter,
+    /// The chunk being filled, pinned so it is never evicted.
+    tail: Option<Rc<Chunk>>,
+    framed: Vec<u8>,
+}
+
+impl Writer {
+    pub(crate) fn new(
+        shared: &Rc<Shared>,
+        active: AnySegment,
+        record: RecordWriter,
+        tail: Option<Rc<Chunk>>,
+    ) -> Writer {
+        Writer {
+            shared: Rc::downgrade(shared),
+            work: shared.work.clone(),
+            active: Some(active),
+            record,
+            tail,
+            framed: Vec::new(),
+        }
+    }
+
+    /// Runs until the log is closed or every handle is dropped.
+    pub(crate) async fn run(mut self) {
+        loop {
+            let seen = self.work.generation();
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let command = shared.state.borrow_mut().commands.pop_front();
+            if let Some(command) = command {
+                if self.handle(&shared, command).await {
+                    return;
+                }
+                continue;
+            }
+            let writable = {
+                let state = shared.state.borrow();
+                state.status == Status::Open && state.open_batch.is_some()
+            };
+            if writable {
+                if let Err(error) = self.write_next(&shared).await {
+                    self.fail(&shared, &error);
+                }
+                continue;
+            }
+            drop(shared);
+            self.work.changed(seen).await;
+        }
+    }
+
+    /// Runs a command; `true` once the log is closed.
+    async fn handle(&mut self, shared: &Rc<Shared>, command: Command) -> bool {
+        match command {
+            Command::Close { delete, reply } => {
+                let mut result = if shared.state.borrow().status == Status::Open {
+                    self.flush(shared).await
+                } else {
+                    Ok(())
+                };
+                self.active = None;
+                self.tail = None;
+                {
+                    let mut state = shared.state.borrow_mut();
+                    state.status = Status::Closed;
+                    state.open_batch = None;
+                    for command in state.commands.drain(..) {
+                        match command {
+                            Command::Truncate(_, reply) | Command::Trim(_, reply) => {
+                                reply.send(Err(Error::Closed));
+                            }
+                            Command::Close { reply, .. } => reply.send(Err(Error::Closed)),
+                        }
+                    }
+                }
+                shared.cache.borrow_mut().clear();
+                shared.head.notify();
+                if delete && result.is_ok() {
+                    result = std::fs::remove_dir_all(&shared.dir).map_err(Error::Io);
+                }
+                reply.send(result);
+                true
+            }
+            Command::Truncate(head, reply) => {
+                let result = match shared.state.borrow().status {
+                    Status::Open => None,
+                    Status::Failed => Some(Err(Error::Failed)),
+                    Status::Closed => Some(Err(Error::Closed)),
+                };
+                let result = match result {
+                    Some(result) => result,
+                    None => {
+                        shared.state.borrow_mut().truncating = true;
+                        let result = self.truncate(shared, head).await;
+                        shared.state.borrow_mut().truncating = false;
+                        if let Err(error) = &result
+                            && !matches!(error, Error::OutOfRange { .. })
+                        {
+                            self.fail(shared, error);
+                        }
+                        shared.head.notify();
+                        result
+                    }
+                };
+                reply.send(result);
+                false
+            }
+            Command::Trim(before, reply) => {
+                let result = match shared.state.borrow().status {
+                    Status::Open => None,
+                    Status::Failed => Some(Err(Error::Failed)),
+                    Status::Closed => Some(Err(Error::Closed)),
+                };
+                let result = match result {
+                    Some(result) => result,
+                    None => self.trim(shared, before).await,
+                };
+                reply.send(result);
+                false
+            }
+        }
+    }
+
+    /// Stops the log after a failed write: no more appends, and appends not
+    /// yet durable fail.
+    fn fail(&mut self, shared: &Rc<Shared>, _error: &Error) {
+        let mut state = shared.state.borrow_mut();
+        state.status = Status::Failed;
+        state.open_batch = None;
+        drop(state);
+        shared.head.notify();
+    }
+
+    /// Writes every open batch.
+    async fn flush(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        while shared.state.borrow().open_batch.is_some() {
+            if let Err(error) = self.write_next(shared).await {
+                self.fail(shared, &error);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn active(&mut self) -> &mut AnySegment {
+        self.active
+            .as_mut()
+            .expect("an open log always has a segment being written")
+    }
+
+    /// Writes the open batch, or as much of it as fits in the segment.
+    async fn write_next(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
+            return Ok(());
+        };
+        let size = shared.options.segment_size;
+        let fits = |record: &RecordWriter, written: u64, batch: &BatchBuilder, count: usize| {
+            written + record.encoded_len(batch.payload_len(count)) as u64 <= size
+        };
+        let written = self.active().written();
+        if !fits(&self.record, written, &batch, 1) {
+            self.roll_over(shared, batch.first_offset()).await?;
+        }
+        let written = self.active().written();
+        let total = batch.len();
+        let count = if fits(&self.record, written, &batch, total) {
+            total
+        } else {
+            // The largest prefix that fits; at least one entry does in a
+            // fresh segment, as the builder checked.
+            let (mut fitting, mut too_many) = (1, total);
+            while too_many - fitting > 1 {
+                let middle = fitting + (too_many - fitting) / 2;
+                if fits(&self.record, written, &batch, middle) {
+                    fitting = middle;
+                } else {
+                    too_many = middle;
+                }
+            }
+            fitting
+        };
+        if count < total {
+            let rest = batch.split_off(count);
+            shared.state.borrow_mut().open_batch = Some(rest);
+        }
+        self.write_batch(shared, &mut batch).await
+    }
+
+    /// Frames `batch` as one record and writes it at the end of the segment.
+    async fn write_batch(
+        &mut self,
+        shared: &Rc<Shared>,
+        batch: &mut BatchBuilder,
+    ) -> Result<(), Error> {
+        let first = batch.first_offset();
+        let last = batch
+            .last_offset()
+            .expect("a batch being written has entries");
+        let start = IndexPoint {
+            first_offset: first,
+            position: self.record.position(),
+            crc: self.record.crc(),
+        };
+        let mut framed = std::mem::take(&mut self.framed);
+        framed.clear();
+        self.record.write(batch.finish(), &mut framed);
+        let result = self.active().append(&framed, last).await;
+        if result.is_ok() {
+            let base = self.active().base_offset();
+            let written = self.active().written();
+            self.cache_bytes(shared, base, start.position, &framed);
+            let mut state = shared.state.borrow_mut();
+            if let Some(info) = state.segments.get_mut(&base) {
+                info.written = written;
+                info.add_point(start);
+            }
+            state.head = last + 1;
+            drop(state);
+            shared.head.notify();
+        }
+        self.framed = framed;
+        Ok(result?)
+    }
+
+    /// Copies written bytes into the cache, into the chunk being filled.
+    fn cache_bytes(&mut self, shared: &Rc<Shared>, base: u64, start: u64, mut bytes: &[u8]) {
+        let chunk_size = shared.options.chunk_size;
+        let mut position = start;
+        let now = Instant::now();
+        while !bytes.is_empty() {
+            let index = position / chunk_size as u64;
+            let in_chunk = usize::try_from(position % chunk_size as u64).expect("inside a chunk");
+            let take = (chunk_size - in_chunk).min(bytes.len());
+            let key = ChunkKey::new(base, index);
+            let chunk = self.tail_chunk(shared, key, in_chunk, now);
+            if let Some(chunk) = &chunk {
+                chunk.append(&bytes[..take]);
+                if chunk.len() == chunk_size {
+                    self.tail = None;
+                }
+            }
+            position += take as u64;
+            bytes = &bytes[take..];
+        }
+    }
+
+    /// The chunk to append to at `in_chunk` bytes into chunk `key`: the tail,
+    /// a cached copy that ends right there, or a new chunk at a chunk start.
+    /// `None` when no chunk fits; the bytes are then read from disk when a
+    /// cursor needs them.
+    fn tail_chunk(
+        &mut self,
+        shared: &Rc<Shared>,
+        key: ChunkKey,
+        in_chunk: usize,
+        now: Instant,
+    ) -> Option<Rc<Chunk>> {
+        let chunk_size = shared.options.chunk_size;
+        if let Some(tail) = &self.tail
+            && tail.key() == key
+            && tail.len() == in_chunk
+        {
+            return Some(tail.clone());
+        }
+        self.tail = None;
+        let mut cache = shared.cache.borrow_mut();
+        let chunk = match cache.get(key) {
+            Some(cached) if cached.len() == in_chunk && cached.capacity() >= chunk_size => cached,
+            Some(_) => {
+                cache.remove(key);
+                if in_chunk != 0 {
+                    return None;
+                }
+                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_size)), now)
+            }
+            None if in_chunk == 0 => {
+                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_size)), now)
+            }
+            None => return None,
+        };
+        self.tail = Some(chunk.clone());
+        Some(chunk)
+    }
+
+    /// Seals the segment being written and starts a new one at `base`.
+    async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
+        let mut old = self.active.take().expect("a segment being written");
+        old.seal();
+        if let Some(info) = shared
+            .state
+            .borrow_mut()
+            .segments
+            .get_mut(&old.base_offset())
+        {
+            info.active = false;
+        }
+        // Readers share the file; dropping our handle closes it once they
+        // are done.
+        drop(old);
+        self.start_segment(shared, base).await
+    }
+
+    /// Creates the segment being written at `base`, reusing a spare file
+    /// when one is kept.
+    async fn start_segment(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
+        let dir = shared.dir.clone();
+        let mut spare = None;
+        loop {
+            let candidate = shared.state.borrow_mut().spares.pop();
+            let Some(candidate) = candidate else {
+                break;
+            };
+            // Old fragments carry the old base's log number; a spare with the
+            // same one could pass for new data, so it isn't reused.
+            if log_number(candidate) == log_number(base) {
+                compio::fs::remove_file(spare_path(&dir, candidate)).await?;
+                continue;
+            }
+            spare = Some(candidate);
+            break;
+        }
+        let segment = AnySegment::create(
+            &dir,
+            base,
+            shared.options.segment_size,
+            shared.direct,
+            shared.options.sync,
+            spare,
+        )
+        .await?;
+        shared.state.borrow_mut().segments.insert(
+            base,
+            SegmentInfo {
+                reader: Some(segment.reader()),
+                written: 0,
+                active: true,
+                index: Vec::new(),
+            },
+        );
+        self.record = RecordWriter::new(log_number(base));
+        self.active = Some(segment);
+        self.tail = None;
+        Ok(())
+    }
+
+    /// Removes the segments from `base` on (or after it, without
+    /// `including`), with their cached chunks.
+    async fn remove_segments(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        including: bool,
+    ) -> Result<(), Error> {
+        let bases: Vec<u64> = {
+            let state = shared.state.borrow();
+            state
+                .segments
+                .range(base..)
+                .map(|(base, _)| *base)
+                .filter(|candidate| including || *candidate != base)
+                .collect()
+        };
+        for base in &bases {
+            if self.active.as_ref().map(Segment::base_offset) == Some(*base) {
+                self.active = None;
+                self.tail = None;
+            }
+            shared.state.borrow_mut().segments.remove(base);
+            shared.cache.borrow_mut().remove_segment(*base);
+            compio::fs::remove_file(segment_path(&shared.dir, *base)).await?;
+        }
+        if !bases.is_empty() {
+            sync_dir(&shared.dir).await?;
+        }
+        Ok(())
+    }
+
+    async fn truncate(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+        self.flush(shared).await?;
+        let (head, first) = {
+            let state = shared.state.borrow();
+            (state.head, state.first_offset)
+        };
+        if new_head > head {
+            return Err(Error::OutOfRange { head });
+        }
+        if new_head == head {
+            return Ok(());
+        }
+        if new_head <= first {
+            self.remove_segments(shared, 0, true).await?;
+            self.start_segment(shared, new_head).await?;
+            shared.state.borrow_mut().first_offset = new_head;
+        } else {
+            let base = {
+                let state = shared.state.borrow();
+                *state
+                    .segments
+                    .range(..=new_head)
+                    .next_back()
+                    .expect("a segment holds every offset from the first")
+                    .0
+            };
+            if base == new_head {
+                self.remove_segments(shared, base, true).await?;
+                self.start_segment(shared, new_head).await?;
+            } else {
+                self.cut_segment(shared, base, new_head).await?;
+            }
+        }
+        let mut state = shared.state.borrow_mut();
+        state.ended_heads.push(head);
+        state.generation += 1;
+        state.open_batch = None;
+        state.head = new_head;
+        state.next_offset = new_head;
+        Ok(())
+    }
+
+    /// Truncates inside the segment with `base`: finds the record holding
+    /// `new_head`, cuts the segment there, and writes back the entries of
+    /// that record before `new_head`.
+    async fn cut_segment(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        new_head: u64,
+    ) -> Result<(), Error> {
+        let options = &shared.options;
+        let (reader, from) = {
+            let state = shared.state.borrow();
+            let info = state
+                .segments
+                .get(&base)
+                .expect("the segment holding the offset");
+            let from = info.point_for(new_head).unwrap_or(IndexPoint::start(base));
+            (info.reader.clone(), from)
+        };
+        let reader = match reader {
+            Some(reader) => reader,
+            None => {
+                fanwal_segment::SegmentReader::open(&segment_path(&shared.dir, base), shared.direct)
+                    .await?
+            }
+        };
+        let mut scanner = Scanner::new(
+            reader,
+            base,
+            options.chunk_size,
+            options.segment_size,
+            from,
+            0,
+        );
+        let (cut, kept) = loop {
+            let Some(record) = scanner.next_record().await? else {
+                return Err(Error::Corrupt {
+                    segment: base,
+                    position: scanner.end().0,
+                });
+            };
+            let batch = decode_batch(&record.payload).map_err(|_| Error::Corrupt {
+                segment: base,
+                position: record.start.position,
+            })?;
+            let count = batch.entries.len() as u64;
+            if new_head < batch.first_offset + count {
+                let mut cut = record.start;
+                cut.first_offset = batch.first_offset;
+                let keep = usize::try_from(new_head - batch.first_offset).expect("a count");
+                let kept: Vec<Vec<u8>> = batch.entries[..keep]
+                    .iter()
+                    .map(|range| record.payload[range.clone()].to_vec())
+                    .collect();
+                break (cut, kept);
+            }
+        };
+
+        self.remove_segments(shared, base, false).await?;
+        let mut segment = match self.active.take() {
+            Some(active) if active.base_offset() == base => active,
+            _ => {
+                AnySegment::open(
+                    &shared.dir,
+                    base,
+                    options.segment_size,
+                    shared.direct,
+                    options.sync,
+                )
+                .await?
+            }
+        };
+        let last = cut.first_offset.checked_sub(1).filter(|last| *last >= base);
+        segment.truncate(cut.position, last).await?;
+        self.record = RecordWriter::resume(log_number(base), cut.position, cut.crc);
+        let chunk_size = options.chunk_size as u64;
+        shared
+            .cache
+            .borrow_mut()
+            .remove_from(base, cut.position / chunk_size);
+        {
+            let mut state = shared.state.borrow_mut();
+            let info = state
+                .segments
+                .get_mut(&base)
+                .expect("the segment being cut");
+            info.active = true;
+            info.written = cut.position;
+            info.reader = Some(segment.reader());
+            info.index.retain(|point| point.position < cut.position);
+            state.head = cut.first_offset;
+            state.next_offset = cut.first_offset;
+        }
+        self.tail = None;
+        // The chunk the cut falls in, read back so the writer can fill it.
+        let index = cut.position / chunk_size;
+        let in_chunk = usize::try_from(cut.position % chunk_size).expect("inside a chunk");
+        if in_chunk > 0 {
+            let mut bytes = segment
+                .reader()
+                .read(index * chunk_size, options.chunk_size)
+                .await?;
+            bytes.truncate(in_chunk);
+            let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes));
+            let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
+            self.tail = Some(chunk);
+        }
+        self.active = Some(segment);
+        if !kept.is_empty() {
+            let mut batch = BatchBuilder::new(cut.first_offset);
+            for entry in &kept {
+                batch.push(entry);
+            }
+            self.write_batch(shared, &mut batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the sealed segments whose entries are all below `before`.
+    async fn trim(&mut self, shared: &Rc<Shared>, before: u64) -> Result<(), Error> {
+        let victims: Vec<u64> = {
+            let state = shared.state.borrow();
+            state
+                .segments
+                .iter()
+                .filter(|(base, info)| {
+                    !info.active
+                        && state
+                            .next_segment(**base)
+                            .is_some_and(|next| next <= before)
+                })
+                .map(|(base, _)| *base)
+                .collect()
+        };
+        if victims.is_empty() {
+            return Ok(());
+        }
+        for base in &victims {
+            let keep = {
+                let mut state = shared.state.borrow_mut();
+                state.segments.remove(base);
+                state.spares.len() < shared.options.recycle_segments
+            };
+            shared.cache.borrow_mut().remove_segment(*base);
+            let path = segment_path(&shared.dir, *base);
+            if keep {
+                compio::fs::rename(&path, spare_path(&shared.dir, *base)).await?;
+                shared.state.borrow_mut().spares.push(*base);
+            } else {
+                compio::fs::remove_file(&path).await?;
+            }
+        }
+        sync_dir(&shared.dir).await?;
+        let mut state = shared.state.borrow_mut();
+        state.first_offset = *state
+            .segments
+            .keys()
+            .next()
+            .expect("the segment being written is never trimmed");
+        drop(state);
+        shared.head.notify();
+        Ok(())
+    }
+}
