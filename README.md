@@ -25,7 +25,7 @@ A write-ahead log or a message-queue log is written once and read by many reader
 
 ### Status
 
-Early development: 0.1.0 is being prepared. Linux and macOS, on compio 0.19. See [getting started](skills/getting-started/SKILL.md) and the [architecture](skills/architecture/SKILL.md).
+Early development: 0.2.0 is out. Linux and macOS, on compio 0.19. See [getting started](skills/getting-started/SKILL.md) and the [architecture](skills/architecture/SKILL.md).
 
 ### Contributing
 
