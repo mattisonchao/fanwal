@@ -212,3 +212,6 @@ impl Shared {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

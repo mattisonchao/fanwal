@@ -81,3 +81,6 @@ impl<T> Reply<T> {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;
