@@ -49,12 +49,21 @@ test *args:
 test-buffered *args:
     FANWAL_IO_MODE=buffered cargo test --workspace {{args}}
 
+# Lint and test fanwal without its default `opentelemetry` feature (no
+# metrics), and check that neither nanometer nor opentelemetry is then a
+# dependency.
+no-default-features:
+    cargo clippy -p fanwal --no-default-features --all-targets -- -D warnings
+    cargo test -p fanwal --no-default-features
+    @if cargo tree -p fanwal --no-default-features -e normal | grep -E 'nanometer|opentelemetry'; then \
+        echo "no-default-features: fanwal still depends on the crates above" >&2; exit 1; fi
+
 # Build the API docs, warnings as errors.
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Everything a change must pass before it lands.
-check: fmt-check module-files lint style test test-buffered doc
+check: fmt-check module-files lint style test test-buffered no-default-features doc
 
 # Check that relative links in the Markdown files point at files that exist.
 doc-links:

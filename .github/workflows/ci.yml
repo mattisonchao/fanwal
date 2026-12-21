@@ -88,18 +88,36 @@ jobs:
   # rust-toolchain.toml (channel = stable), which would otherwise build this
   # job with the newest stable and hide an MSRV break.
   msrv:
-    name: msrv (1.95)
+    name: msrv (1.99)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: "1.95"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
-      - run: rustc --version && rustc --version | grep -q "^rustc 1\.95\."
+      - run: rustc --version && rustc --version | grep -q "^rustc 1\.99\."
+
+  # fanwal without its default `opentelemetry` feature: no metrics, and
+  # neither nanometer nor opentelemetry in the tree.
+  no-default-features:
+    name: no default features
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just no-default-features
 
   # fanwal-integration on compio-sim (Linux only): lint under the cfg, then
   # the simulated tests, each seed run twice to check that it replays.
@@ -125,7 +143,7 @@ jobs:
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv, sim]
+    needs: [changes, docs, check, msrv, no-default-features, sim]
     runs-on: ubuntu-latest
     steps:
       - env:
