@@ -61,13 +61,11 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
 }
 
 #[compio_sim::test]
-#[ignore = "compio-sim 0.4.0 doesn't model O_DSYNC (compio-sim#84); fixed in 0.4.2"]
 async fn acknowledged_appends_survive_power_loss() {
     lose_power(Format::V2).await;
 }
 
 #[compio_sim::test]
-#[ignore = "compio-sim 0.4.0 doesn't model O_DSYNC (compio-sim#84); fixed in 0.4.2"]
 async fn v1_acknowledged_appends_survive_power_loss() {
     lose_power(Format::V1).await;
 }

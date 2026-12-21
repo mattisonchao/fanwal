@@ -38,8 +38,8 @@ compio = { version = "0.19.2", default-features = false, features = ["runtime", 
 # both builds: members take `compio` under `cfg(not(compio_sim))` and
 # `compio-dst` under `cfg(compio_sim)`. Once compio ships the hooks, only these
 # manifests change.
-compio-dst = { version = "=0.19.2-dst.3", default-features = false, features = ["runtime", "io-uring", "polling", "fs", "io", "time"] }
-compio-sim = "0.4.0"
+compio-dst = { version = "=0.19.2-dst.4", default-features = false, features = ["runtime", "io-uring", "polling", "fs", "io", "time"] }
+compio-sim = "=0.4.2"
 crc32c = "0.6"
 futures-core = "0.3"
 libc = "0.2"
