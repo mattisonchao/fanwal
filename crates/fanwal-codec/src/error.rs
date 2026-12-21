@@ -1,4 +1,4 @@
-use crate::block::FragmentKind;
+use crate::record::FragmentKind;
 
 /// What can be wrong with encoded data.
 #[must_use]

@@ -9,10 +9,10 @@ use fanwal_cache::{Cache, Chunk, ChunkKey};
 use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::SegmentReader;
 
-use crate::builder::Options;
 use crate::error::Error;
-use crate::load::LoadSlot;
-use crate::signal::{Reply, Signal};
+use crate::log::Options;
+use crate::read::LoadSlot;
+use crate::state::{Reply, Signal};
 
 /// What every handle of a log shares: the state, the cache, and the signals
 /// between the writer coroutine, appends and cursors.

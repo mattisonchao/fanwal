@@ -1,4 +1,4 @@
-use crate::block::{FragmentKind, HEADER_SIZE, block_remaining, fragment_crc, unmask};
+use crate::record::{FragmentKind, HEADER_SIZE, block_remaining, fragment_crc, unmask};
 
 /// A fragment that fits the chain.
 #[non_exhaustive]

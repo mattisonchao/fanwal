@@ -4,7 +4,7 @@ use fanwal_codec::{RecordAssembler, Step, log_number, next_fragment};
 use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
-use crate::shared::IndexPoint;
+use crate::state::IndexPoint;
 
 /// Reads a segment's records in order, straight from disk: at open, to find
 /// where the last segment ends, and to find the record a truncate cuts.

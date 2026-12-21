@@ -1,7 +1,7 @@
 use std::ops::Range;
 
+use crate::batch::{decode_varint, encode_varint};
 use crate::error::CodecError;
-use crate::varint::{decode_varint, encode_varint};
 
 /// The fixed header of a batch payload: the first entry's offset (8 bytes)
 /// and the number of entries (4), little-endian.

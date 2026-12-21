@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::chunk_buf::ChunkBuf;
+use crate::chunk::buf::ChunkBuf;
 
 /// Which bytes a chunk holds: chunk `index` of the segment whose first entry
 /// is `segment`. Keys sort in offset order.

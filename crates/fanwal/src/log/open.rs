@@ -8,13 +8,13 @@ use fanwal_cache::{Cache, Chunk, ChunkKey};
 use fanwal_codec::{RecordWriter, decode_batch, log_number};
 use fanwal_segment::{AnySegment, FileName, Segment, parse_file_name, resolve_io_mode, spare_path};
 
-use crate::builder::Options;
 use crate::error::Error;
 use crate::log::Log;
-use crate::scanner::Scanner;
-use crate::shared::{IndexPoint, SegmentInfo, Shared, State, Status};
-use crate::signal::Signal;
-use crate::writer::Writer;
+use crate::log::Options;
+use crate::read::Scanner;
+use crate::state::Signal;
+use crate::state::{IndexPoint, SegmentInfo, Shared, State, Status};
+use crate::write::Writer;
 
 /// Opens the log in `dir`: finds its segments, scans the last one to find
 /// where the data ends, warms the cache with what it read, and starts the

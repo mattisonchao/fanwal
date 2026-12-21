@@ -6,12 +6,12 @@ use std::time::Instant;
 use fanwal_cache::CursorSlot;
 use fanwal_codec::BatchBuilder;
 
-use crate::append::Append;
-use crate::builder::LogBuilder;
-use crate::cursor::Cursor;
 use crate::error::Error;
-use crate::shared::{Command, Shared, Status};
-use crate::signal::Reply;
+use crate::log::Append;
+use crate::log::LogBuilder;
+use crate::read::Cursor;
+use crate::state::Reply;
+use crate::state::{Command, Shared, Status};
 
 /// A log on one compio thread. Cheap to clone (a handle); `!Send`.
 ///

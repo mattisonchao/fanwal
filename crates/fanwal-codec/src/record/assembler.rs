@@ -1,5 +1,5 @@
-use crate::block::FragmentKind;
 use crate::error::CodecError;
+use crate::record::FragmentKind;
 
 /// Joins the fragments of a record split across blocks.
 #[derive(Debug, Default)]

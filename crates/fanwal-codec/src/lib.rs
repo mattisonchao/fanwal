@@ -7,26 +7,23 @@
 //! previous fragment's, so a missing, reordered or stale fragment breaks the
 //! chain. A record's payload is a batch of entries.
 //!
+//! The code is laid out by layer: `record/` (blocks, fragments and the CRC
+//! chain) and `batch/` (the entries inside a record).
+//!
 //! Internal to fanwal; its API may change in any release.
 
-mod assembler;
 mod batch;
-mod block;
 mod error;
-mod reader;
-mod varint;
-mod writer;
+mod record;
 
 #[cfg(test)]
 mod tests;
 
-pub use assembler::RecordAssembler;
-pub use batch::{BATCH_HEADER_SIZE, BatchBuilder, DecodedBatch, decode_batch};
-pub use block::{
-    BLOCK_SIZE, FragmentKind, HEADER_SIZE, block_remaining, chain_seed, fragment_crc, log_number,
-    mask, unmask,
+pub use batch::{
+    BATCH_HEADER_SIZE, BatchBuilder, DecodedBatch, decode_batch, decode_varint, encode_varint,
 };
 pub use error::CodecError;
-pub use reader::{End, Fragment, Step, next_fragment};
-pub use varint::{decode_varint, encode_varint};
-pub use writer::RecordWriter;
+pub use record::{
+    BLOCK_SIZE, End, Fragment, FragmentKind, HEADER_SIZE, RecordAssembler, RecordWriter, Step,
+    block_remaining, chain_seed, fragment_crc, log_number, mask, next_fragment, unmask,
+};

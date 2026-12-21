@@ -7,8 +7,8 @@ use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_segment::{SegmentReader, segment_path};
 
 use crate::error::Error;
-use crate::shared::Shared;
-use crate::signal::Signal;
+use crate::state::Shared;
+use crate::state::Signal;
 
 /// A chunk being read from disk. Every cursor that needs it waits on the
 /// same load.

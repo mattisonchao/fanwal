@@ -34,25 +34,19 @@
 //! # }
 //! ```
 //!
+//! The code is laid out by path: `log/` (the handle, builder and opening),
+//! `write/` (the writer coroutine), `read/` (cursors, entries and chunk
+//! loads) and `state/` (what they share).
+//!
 //! [compio]: https://github.com/compio-rs/compio
 
-mod append;
-mod builder;
-mod cursor;
-mod entry;
 mod error;
-mod load;
 mod log;
-mod recovery;
-mod scanner;
-mod shared;
-mod signal;
-mod writer;
+mod read;
+mod state;
+mod write;
 
-pub use append::Append;
-pub use builder::LogBuilder;
-pub use cursor::Cursor;
-pub use entry::Entry;
 pub use error::Error;
 pub use fanwal_segment::IoMode;
-pub use log::Log;
+pub use log::{Append, Log, LogBuilder};
+pub use read::{Cursor, Entry};

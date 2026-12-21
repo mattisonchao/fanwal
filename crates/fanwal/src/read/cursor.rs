@@ -11,10 +11,10 @@ use fanwal_codec::{
     next_fragment,
 };
 
-use crate::entry::Entry;
 use crate::error::Error;
-use crate::load::{LoadSlot, prefetch, start_load};
-use crate::shared::{IndexPoint, Pending, Shared, Status, Storage};
+use crate::read::Entry;
+use crate::read::{LoadSlot, prefetch, start_load};
+use crate::state::{IndexPoint, Pending, Shared, Status, Storage};
 
 /// How many entries a cursor returns in a row before it yields, so a cursor
 /// with a long backlog doesn't hold the thread.

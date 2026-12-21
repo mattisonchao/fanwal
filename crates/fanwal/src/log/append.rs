@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::error::Error;
-use crate::shared::{Shared, Status};
+use crate::state::{Shared, Status};
 
 /// The future [`Log::append`](crate::Log::append) returns: the entry's
 /// offset, once it is durable.

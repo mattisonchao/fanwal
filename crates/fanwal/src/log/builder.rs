@@ -189,6 +189,6 @@ impl LogBuilder {
     /// - [`Error::Corrupt`] when the data is damaged other than at its tail.
     /// - [`Error::Io`] when the file system fails.
     pub async fn open(self) -> Result<Log, Error> {
-        crate::recovery::open(self.dir, self.options).await
+        super::open::open(self.dir, self.options).await
     }
 }

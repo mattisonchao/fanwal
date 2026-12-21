@@ -6,9 +6,9 @@ use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
 use fanwal_segment::{AnySegment, Segment, segment_path, spare_path, sync_dir};
 
 use crate::error::Error;
-use crate::scanner::Scanner;
-use crate::shared::{Command, IndexPoint, SegmentInfo, Shared, Status};
-use crate::signal::Signal;
+use crate::read::Scanner;
+use crate::state::Signal;
+use crate::state::{Command, IndexPoint, SegmentInfo, Shared, Status};
 
 /// The log's one writer: it owns the segment being written and runs every
 /// change to the files, in order.

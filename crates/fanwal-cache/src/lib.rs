@@ -12,7 +12,6 @@
 
 mod cache;
 mod chunk;
-mod chunk_buf;
 mod slot;
 
 #[cfg(test)]

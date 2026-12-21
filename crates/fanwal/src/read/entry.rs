@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::{Deref, Range};
 
-use crate::shared::Storage;
+use crate::state::Storage;
 
 /// One entry, as a cursor returns it.
 ///
