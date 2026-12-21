@@ -4,9 +4,9 @@ use compio::BufResult;
 use compio::fs::File;
 use compio::io::AsyncReadAtExt;
 
-use crate::aligned_buf::{AlignedBuf, PAGE_SIZE};
+use crate::direct::{AlignedBuf, PAGE_SIZE};
 use crate::error::SegmentError;
-use crate::files::open_read_only;
+use crate::file::open_read_only;
 
 /// Reads a segment file. Cheap to clone; clones share the file.
 #[derive(Clone, Debug)]

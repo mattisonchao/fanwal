@@ -18,7 +18,7 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 - **Crates live under `crates/`**, flat, one `src/` each:
   - `fanwal`: the public API (`Log`, `Cursor`, `Entry`) and the I/O coroutine. The only supported API.
   - `fanwal-codec`: the record format. No I/O.
-  - `fanwal-segment`: segment files, direct I/O and the buffered fallback. No file-system abstraction: two implementations.
+  - `fanwal-segment`: segment files, laid out by I/O mode: `direct/` (direct I/O), `buffered/` (the buffered fallback) and `file/` (names, opening, syncing). No file-system abstraction: two implementations.
   - `fanwal-cache`: the per-log cache. Memory only, no I/O.
   - `fanwal-bench`: benchmarks and crash tests.
 

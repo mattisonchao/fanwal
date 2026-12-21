@@ -2,9 +2,9 @@ use compio::BufResult;
 use compio::fs::File;
 use compio::io::AsyncWriteAtExt;
 
-use crate::aligned_buf::{AlignedBuf, PAGE_SIZE};
+use crate::direct::{AlignedBuf, PAGE_SIZE};
 use crate::error::SegmentError;
-use crate::files::sync_after_write;
+use crate::file::sync_after_write;
 use crate::reader::SegmentReader;
 use crate::segment::{Segment, SegmentKind, end_marker_len};
 

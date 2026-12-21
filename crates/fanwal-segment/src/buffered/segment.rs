@@ -3,7 +3,7 @@ use compio::fs::File;
 use compio::io::AsyncWriteAtExt;
 
 use crate::error::SegmentError;
-use crate::files::sync_after_write;
+use crate::file::sync_after_write;
 use crate::reader::SegmentReader;
 use crate::segment::{Segment, SegmentKind, end_marker_len};
 
@@ -13,7 +13,7 @@ use crate::segment::{Segment, SegmentKind, end_marker_len};
 /// It writes only the new bytes, unaligned. Writes are durable through
 /// `O_DSYNC` on Linux and `F_FULLFSYNC` on macOS.
 #[derive(Debug)]
-pub struct StandardSegment {
+pub struct BufferedSegment {
     file: File,
     base: u64,
     last_offset: Option<u64>,
@@ -23,9 +23,9 @@ pub struct StandardSegment {
     buffer: Option<Vec<u8>>,
 }
 
-impl StandardSegment {
-    pub(crate) fn new(file: File, base: u64, sync: bool) -> StandardSegment {
-        StandardSegment {
+impl BufferedSegment {
+    pub(crate) fn new(file: File, base: u64, sync: bool) -> BufferedSegment {
+        BufferedSegment {
             file,
             base,
             last_offset: None,
@@ -50,7 +50,7 @@ impl StandardSegment {
     }
 }
 
-impl Segment for StandardSegment {
+impl Segment for BufferedSegment {
     fn kind(&self) -> SegmentKind {
         self.kind
     }

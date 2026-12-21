@@ -2,12 +2,12 @@ use std::path::Path;
 
 use compio::fs::File;
 
+use crate::buffered::BufferedSegment;
 use crate::direct::DirectSegment;
 use crate::error::SegmentError;
-use crate::files::{open_segment_file, segment_path, spare_path, sync_dir};
+use crate::file::{open_segment_file, segment_path, spare_path, sync_dir};
 use crate::reader::SegmentReader;
 use crate::segment::{Segment, SegmentKind};
-use crate::standard::StandardSegment;
 
 /// A segment of either kind. A log picks one kind when it opens, and every
 /// segment of the log has it.
@@ -20,7 +20,7 @@ pub enum AnySegment {
     /// Direct I/O.
     Direct(DirectSegment),
     /// The buffered fallback.
-    Standard(StandardSegment),
+    Buffered(BufferedSegment),
 }
 
 impl AnySegment {
@@ -76,7 +76,7 @@ impl AnySegment {
         if direct {
             AnySegment::Direct(DirectSegment::new(file, base, sync))
         } else {
-            AnySegment::Standard(StandardSegment::new(file, base, sync))
+            AnySegment::Buffered(BufferedSegment::new(file, base, sync))
         }
     }
 }
@@ -85,42 +85,42 @@ impl Segment for AnySegment {
     fn kind(&self) -> SegmentKind {
         match self {
             AnySegment::Direct(segment) => segment.kind(),
-            AnySegment::Standard(segment) => segment.kind(),
+            AnySegment::Buffered(segment) => segment.kind(),
         }
     }
 
     fn base_offset(&self) -> u64 {
         match self {
             AnySegment::Direct(segment) => segment.base_offset(),
-            AnySegment::Standard(segment) => segment.base_offset(),
+            AnySegment::Buffered(segment) => segment.base_offset(),
         }
     }
 
     fn last_offset(&self) -> Option<u64> {
         match self {
             AnySegment::Direct(segment) => segment.last_offset(),
-            AnySegment::Standard(segment) => segment.last_offset(),
+            AnySegment::Buffered(segment) => segment.last_offset(),
         }
     }
 
     fn written(&self) -> u64 {
         match self {
             AnySegment::Direct(segment) => segment.written(),
-            AnySegment::Standard(segment) => segment.written(),
+            AnySegment::Buffered(segment) => segment.written(),
         }
     }
 
     fn reader(&self) -> SegmentReader {
         match self {
             AnySegment::Direct(segment) => segment.reader(),
-            AnySegment::Standard(segment) => segment.reader(),
+            AnySegment::Buffered(segment) => segment.reader(),
         }
     }
 
     async fn append(&mut self, framed: &[u8], last_offset: u64) -> Result<(), SegmentError> {
         match self {
             AnySegment::Direct(segment) => segment.append(framed, last_offset).await,
-            AnySegment::Standard(segment) => segment.append(framed, last_offset).await,
+            AnySegment::Buffered(segment) => segment.append(framed, last_offset).await,
         }
     }
 
@@ -131,7 +131,7 @@ impl Segment for AnySegment {
     ) -> Result<(), SegmentError> {
         match self {
             AnySegment::Direct(segment) => segment.restore(written, last_offset).await,
-            AnySegment::Standard(segment) => segment.restore(written, last_offset).await,
+            AnySegment::Buffered(segment) => segment.restore(written, last_offset).await,
         }
     }
 
@@ -142,21 +142,21 @@ impl Segment for AnySegment {
     ) -> Result<(), SegmentError> {
         match self {
             AnySegment::Direct(segment) => segment.truncate(position, last_offset).await,
-            AnySegment::Standard(segment) => segment.truncate(position, last_offset).await,
+            AnySegment::Buffered(segment) => segment.truncate(position, last_offset).await,
         }
     }
 
     fn seal(&mut self) {
         match self {
             AnySegment::Direct(segment) => segment.seal(),
-            AnySegment::Standard(segment) => segment.seal(),
+            AnySegment::Buffered(segment) => segment.seal(),
         }
     }
 
     async fn close(self) -> Result<(), SegmentError> {
         match self {
             AnySegment::Direct(segment) => segment.close().await,
-            AnySegment::Standard(segment) => segment.close().await,
+            AnySegment::Buffered(segment) => segment.close().await,
         }
     }
 }
