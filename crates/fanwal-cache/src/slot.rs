@@ -77,3 +77,6 @@ impl<P> CursorSlot<P> {
         self.released.set(true);
     }
 }
+
+#[cfg(test)]
+mod tests;

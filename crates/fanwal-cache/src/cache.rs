@@ -171,3 +171,6 @@ impl<P> Cache<P> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

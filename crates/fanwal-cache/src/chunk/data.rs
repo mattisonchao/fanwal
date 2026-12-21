@@ -106,3 +106,6 @@ impl fmt::Debug for Chunk {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;

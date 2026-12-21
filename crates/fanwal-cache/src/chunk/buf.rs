@@ -75,3 +75,6 @@ impl Drop for ChunkBuf {
         drop(unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len.get(), self.capacity) });
     }
 }
+
+#[cfg(test)]
+mod tests;

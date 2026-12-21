@@ -14,9 +14,6 @@ mod cache;
 mod chunk;
 mod slot;
 
-#[cfg(test)]
-mod tests;
-
 pub use cache::Cache;
 pub use chunk::{Chunk, ChunkKey};
 pub use slot::CursorSlot;
