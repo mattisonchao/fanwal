@@ -1,0 +1,205 @@
+// Command walgo drives the Go WAL for fanwal's interop check (see run.sh).
+//
+//	walgo plan  <file>                  write the plan both sides run
+//	walgo write <root> <size> <plan>    run the plan on the Go WAL in <root>
+//	walgo dump  <root> <size>           print every entry: offset, CRC, bytes
+//
+// The WAL lives in <root>/default/shard-0. A plan is one operation per line:
+// "append <hex>", "truncate <head>" (keep the offsets below head), "trim
+// <before>", "reopen" and "close".
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"@PROTO@"
+	"@WAL@"
+)
+
+type commit struct{ offset int64 }
+
+func (c *commit) CommitOffset() int64  { return c.offset }
+func (c *commit) FlushDatabase() error { return nil }
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "walgo:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	switch {
+	case len(args) == 2 && args[0] == "plan":
+		return writePlan(args[1])
+	case len(args) == 4 && args[0] == "write":
+		size, err := strconv.Atoi(args[2])
+		if err != nil {
+			return err
+		}
+		return write(args[1], int32(size), args[3])
+	case len(args) == 3 && args[0] == "dump":
+		size, err := strconv.Atoi(args[2])
+		if err != nil {
+			return err
+		}
+		return dump(args[1], int32(size))
+	}
+	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE")
+}
+
+// entry is the marshaled log entry at offset in the given round: its size
+// and bytes follow from both.
+func entry(offset int64, round int) []byte {
+	size := int((offset*37+int64(round)*11)%1500) + 1
+	value := make([]byte, size)
+	for i := range value {
+		value[i] = byte((int(offset) + i*round) % 251)
+	}
+	e := &proto.LogEntry{Term: int64(round), Offset: offset, Value: value, Timestamp: uint64(offset + 1)}
+	b, err := e.MarshalVT()
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func writePlan(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(f)
+	appendRange := func(from, to int64, round int) {
+		for o := from; o < to; o++ {
+			fmt.Fprintf(w, "append %s\n", hex.EncodeToString(entry(o, round)))
+		}
+	}
+	appendRange(0, 600, 1)
+	fmt.Fprintln(w, "truncate 300")
+	fmt.Fprintln(w, "reopen")
+	appendRange(300, 800, 2)
+	fmt.Fprintln(w, "truncate 760")
+	appendRange(760, 900, 3)
+	fmt.Fprintln(w, "trim 500")
+	appendRange(900, 950, 4)
+	fmt.Fprintln(w, "close")
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func open(root string, size int32, c *commit, trimEvery time.Duration) (wal.Wal, error) {
+	factory := wal.NewWalFactory(&wal.FactoryOptions{
+		BaseWalDir:           root,
+		SegmentSize:          size,
+		SyncData:             true,
+		Retention:            time.Millisecond,
+		TrimmerCheckInterval: trimEvery,
+	})
+	return factory.NewWal("default", 0, c)
+}
+
+func write(root string, size int32, plan string) error {
+	data, err := os.ReadFile(plan)
+	if err != nil {
+		return err
+	}
+	c := &commit{offset: -1}
+	w, err := open(root, size, c, 5*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	pending := false
+	sync := func() error {
+		if !pending {
+			return nil
+		}
+		pending = false
+		return w.Sync(context.Background())
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		op, arg, _ := strings.Cut(line, " ")
+		if op != "append" {
+			if err := sync(); err != nil {
+				return err
+			}
+		}
+		switch op {
+		case "append":
+			b, err := hex.DecodeString(arg)
+			if err != nil {
+				return err
+			}
+			e := &proto.LogEntry{}
+			if err := e.UnmarshalVT(b); err != nil {
+				return err
+			}
+			if err := w.AppendAsync(e); err != nil {
+				return err
+			}
+			pending = true
+		case "truncate":
+			head, _ := strconv.ParseInt(arg, 10, 64)
+			if _, err := w.TruncateLog(head - 1); err != nil {
+				return err
+			}
+		case "trim":
+			before, _ := strconv.ParseInt(arg, 10, 64)
+			c.offset = before
+			for w.FirstOffset() < before {
+				time.Sleep(time.Millisecond)
+			}
+		case "reopen":
+			if err := w.Close(); err != nil {
+				return err
+			}
+			if w, err = open(root, size, c, 5*time.Millisecond); err != nil {
+				return err
+			}
+		case "close":
+			return w.Close()
+		default:
+			return fmt.Errorf("unknown operation %q", op)
+		}
+	}
+	return w.Close()
+}
+
+func dump(root string, size int32) error {
+	// Never trims: the commit offset is -1.
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	if w.FirstOffset() < 0 {
+		return nil
+	}
+	r, err := w.NewReader(w.FirstOffset() - 1)
+	if err != nil {
+		return err
+	}
+	for r.HasNext() {
+		e, _, crc, err := r.ReadNext()
+		if err != nil {
+			return err
+		}
+		b, err := e.MarshalVT()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "%d %08x %s\n", e.Offset, crc, hex.EncodeToString(b))
+	}
+	return nil
+}

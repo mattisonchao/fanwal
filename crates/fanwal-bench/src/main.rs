@@ -5,6 +5,8 @@
 //! fanwal-bench fanout  --dir D [--cursors 8] [--size 1024] [--seconds 3] [--memory 67108864]
 //! fanwal-bench matrix  --dir D [--seconds 3]
 //! fanwal-bench crash   --dir D [--rounds 10] [--mode auto]
+//! fanwal-bench interop-write --dir D --plan P --segment-size S [--mode auto]
+//! fanwal-bench interop-dump  --dir D --segment-size S [--mode auto]
 //! ```
 //!
 //! `--dir` should be on the disk being measured; each run uses a fresh
@@ -14,6 +16,7 @@ mod args;
 mod bench;
 mod crash;
 mod data;
+mod interop;
 
 use std::process::ExitCode;
 
@@ -25,7 +28,12 @@ fn main() -> ExitCode {
         Some("matrix") => bench::matrix_command(&args),
         Some("crash") => crash::crash_command(&args),
         Some("crash-child") => crash::child_command(&args),
-        _ => Err("usage: fanwal-bench append|fanout|matrix|crash --dir DIR [options]".to_owned()),
+        Some("interop-write") => interop::write_command(&args),
+        Some("interop-dump") => interop::dump_command(&args),
+        _ => Err(
+            "usage: fanwal-bench append|fanout|matrix|crash|interop-write|interop-dump --dir DIR [options]"
+                .to_owned(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
