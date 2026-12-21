@@ -1,5 +1,6 @@
 //! A process that appends is killed at random moments and restarted; every
-//! append it saw acknowledged must be there after each restart.
+//! append it saw acknowledged must be there after each restart. The log
+//! writes V2, V1, or V1 and then V2 from a later boot on.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -9,6 +10,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use compio_sim::process;
+use fanwal::Format;
 
 use common::{Appender, Settings, check_range, pause};
 
@@ -22,13 +24,33 @@ struct Seen {
     checked: Cell<u32>,
 }
 
+/// The format each boot writes.
+#[derive(Clone, Copy)]
+enum Formats {
+    V2,
+    V1,
+    /// V1 before the given boot, V2 from it on.
+    V1ToV2(u32),
+}
+
 /// One life of the process: open the log, check that every acknowledged
 /// entry is there, then append from a few tasks until killed.
-async fn life(seen: Rc<Seen>, settings: Settings) {
+async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
     let boot = seen.booted.get() + 1;
     seen.booted.set(boot);
+    let format = match formats {
+        Formats::V2 => Format::V2,
+        Formats::V1 => Format::V1,
+        Formats::V1ToV2(switch) if boot < switch => Format::V1,
+        Formats::V1ToV2(_) => Format::V2,
+    };
+    // A damaged record past the last acknowledged entry is a write the
+    // crash cut short: V1 discards it only past the commit offset.
+    let committed = seen.clone();
     let log = settings
         .builder(Path::new("/wal"))
+        .format(format)
+        .commit_offset(move || committed.acked.get())
         .open()
         .await
         .expect("the log opens after a crash");
@@ -60,13 +82,13 @@ async fn life(seen: Rc<Seen>, settings: Settings) {
     }
 }
 
-#[compio_sim::test]
-async fn acknowledged_appends_survive_process_crashes() {
+/// Kills and restarts the process a few times, each boot writing `formats`.
+async fn crash_and_restart(formats: Formats) {
     let seen = Rc::new(Seen::default());
     let settings = Settings::draw();
     let server = {
         let seen = seen.clone();
-        process::spawn("log", move || life(seen.clone(), settings))
+        process::spawn("log", move || life(seen.clone(), settings, formats))
     };
     let crashes = compio_sim::rand::range(2..6);
     let mut before_last = 0;
@@ -82,4 +104,20 @@ async fn acknowledged_appends_survive_process_crashes() {
     }
     process::kill(server);
     assert!(seen.acked.get().is_some(), "some appends were acknowledged");
+}
+
+#[compio_sim::test]
+async fn acknowledged_appends_survive_process_crashes() {
+    crash_and_restart(Formats::V2).await;
+}
+
+#[compio_sim::test]
+async fn v1_acknowledged_appends_survive_process_crashes() {
+    crash_and_restart(Formats::V1).await;
+}
+
+#[compio_sim::test]
+async fn acknowledged_appends_survive_crashes_across_v1_to_v2() {
+    let switch = u32::try_from(compio_sim::rand::range(2..4)).expect("small");
+    crash_and_restart(Formats::V1ToV2(switch)).await;
 }
