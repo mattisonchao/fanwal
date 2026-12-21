@@ -58,7 +58,7 @@ impl BatchBuilder {
     /// The last entry's offset, or `None` for an empty batch.
     #[must_use]
     pub fn last_offset(&self) -> Option<u64> {
-        (!self.ends.is_empty()).then(|| self.first_offset + self.ends.len() as u64 - 1)
+        (!self.ends.is_empty()).then(|| self.first_offset + (self.ends.len() as u64 - 1))
     }
 
     /// The payload's size with the first `count` entries.
