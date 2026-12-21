@@ -17,7 +17,7 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 - **Dependencies** are declared once in the root `Cargo.toml` under `[workspace.dependencies]`; crates inherit them with `{ workspace = true }`.
 - **Crates live under `crates/`**, flat, one `src/` each:
   - `fanwal`: the public API (`Log`, `Cursor`, `Entry`) and the I/O coroutine. The only supported API. Laid out by path: `log/`, `write/`, `read/`, `state/`.
-  - `fanwal-codec`: the record format, in `record/` (blocks, fragments, the CRC chain) and `batch/`. No I/O.
+  - `fanwal-codec`: the segment formats: `v1/` (one record per entry, the chained CRC, the index file) and `v2/` with `record/` (blocks, fragments, the CRC chain) and `batch/`. No I/O.
   - `fanwal-segment`: segment files, laid out by I/O mode: `direct/` (direct I/O), `buffered/` (the buffered fallback) and `file/` (names, opening, syncing). No file-system abstraction: two implementations.
   - `fanwal-cache`: the per-log cache, with chunks in `chunk/`. Memory only, no I/O.
   - `fanwal-bench`: benchmarks and crash tests.

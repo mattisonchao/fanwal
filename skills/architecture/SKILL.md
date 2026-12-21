@@ -26,7 +26,7 @@ flowchart LR
 
 ## Segment files
 
-- The log is a sequence of segment files, each named by the offset of its first entry (`00000000000000001024.seg`), `segment_size` bytes (64 MiB).
+- The log is a sequence of segment files, each named by the offset of its first entry (`00000000000000001024.seg` in V2; V1 is in [formats](../formats/SKILL.md)), `segment_size` bytes (64 MiB).
 - A segment is 32 KiB blocks of fragments. Each fragment's CRC continues the chain from the one before, so a torn, missing or stale fragment ends the data. On open the last segment is scanned to where the chain ends; a sealed segment that breaks elsewhere is `Error::Corrupt`.
 - `trim` keeps up to `recycle_segments` (2) deleted files as `free-*.seg` and reuses them for new segments: overwriting already-written blocks needs no file-system metadata update, so each durable write is cheaper.
 - There is no index file: names give each segment's offsets, and each segment builds a small index in memory as it is read.
