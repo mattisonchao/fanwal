@@ -1,3 +1,37 @@
-//! fanwal's benchmarks and crash tests. Nothing is implemented yet.
+//! fanwal's benchmarks and crash tests.
+//!
+//! ```text
+//! fanwal-bench append  --dir D [--appenders 16] [--size 1024] [--seconds 3] [--mode auto]
+//! fanwal-bench fanout  --dir D [--cursors 8] [--size 1024] [--seconds 3] [--memory 67108864]
+//! fanwal-bench matrix  --dir D [--seconds 3]
+//! fanwal-bench crash   --dir D [--rounds 10] [--mode auto]
+//! ```
+//!
+//! `--dir` should be on the disk being measured; each run uses a fresh
+//! subdirectory and removes it.
 
-fn main() {}
+mod args;
+mod bench;
+mod crash;
+mod data;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args = args::Args::parse(std::env::args().skip(1));
+    let result = match args.command() {
+        Some("append") => bench::append_command(&args),
+        Some("fanout") => bench::fanout_command(&args),
+        Some("matrix") => bench::matrix_command(&args),
+        Some("crash") => crash::crash_command(&args),
+        Some("crash-child") => crash::child_command(&args),
+        _ => Err("usage: fanwal-bench append|fanout|matrix|crash --dir DIR [options]".to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fanwal-bench: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
