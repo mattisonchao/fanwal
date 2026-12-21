@@ -11,6 +11,7 @@
 //! fanwal-bench perf-fill --dir D --format v1|v2 --entry-bytes N --total-mb M
 //! fanwal-bench perf-read --dir D --format v1|v2 --readers R
 //! fanwal-bench perf-tail --dir D --format v1|v2 --entry-bytes N --batch B --seconds S --readers R
+//! fanwal-bench perf-stream --dir D --format v1|v2 --entry-bytes N --window W --seconds S
 //! ```
 //!
 //! `--dir` should be on the disk being measured; each run uses a fresh
@@ -39,8 +40,9 @@ fn main() -> ExitCode {
         Some("perf-fill") => perf::fill_command(&args),
         Some("perf-read") => perf::read_command(&args),
         Some("perf-tail") => perf::tail_command(&args),
+        Some("perf-stream") => perf::stream_command(&args),
         _ => Err(
-            "usage: fanwal-bench append|fanout|matrix|crash|interop-write|interop-dump|perf|perf-fill|perf-read|perf-tail --dir DIR [options]"
+            "usage: fanwal-bench append|fanout|matrix|crash|interop-write|interop-dump|perf|perf-fill|perf-read|perf-tail|perf-stream --dir DIR [options]"
                 .to_owned(),
         ),
     };

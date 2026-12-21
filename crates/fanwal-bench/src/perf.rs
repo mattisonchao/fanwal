@@ -2,6 +2,7 @@
 //! throughput and batch latency: the workload `scripts/interop/perf.sh` also
 //! runs on the Go WAL, so the two formats and the Go WAL can be compared.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
@@ -262,4 +263,86 @@ pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
             );
             Ok(())
         })
+}
+
+/// `perf-stream --dir D --format F --entry-bytes N --window W --seconds S`:
+/// appends without stopping for S seconds, at most W entries not yet
+/// durable; the log's writer makes each group durable while the next one
+/// gathers. Prints the entries made durable in the time and how long an
+/// entry took from its append to durable, timed on every 16th entry: the
+/// workload of the Go harness's `stream`.
+pub(crate) fn stream_command(args: &Args) -> Result<(), String> {
+    let (dir, mode, format, segment_size) = perf_args(args)?;
+    let entry_bytes: usize = args.get("entry-bytes", 1024)?;
+    let window: u64 = args.get("window", 4096)?;
+    let seconds: u64 = args.get("seconds", 5)?;
+    let entry: Vec<u8> = (0..entry_bytes)
+        .map(|i| u8::try_from(i % 251).expect("below 251"))
+        .collect();
+    Runtime::new()
+        .map_err(|error| error.to_string())?
+        .block_on(async move {
+            let log = open_log(&dir, mode, format, segment_size, entry_bytes).await?;
+            // The sampled entries not yet durable: offset, append time and
+            // the append, which resolves when the entry is durable.
+            let mut sampled: VecDeque<(u64, Instant, fanwal::Append)> = VecDeque::new();
+            let mut latencies = Vec::new();
+            let mut next = 0u64;
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(seconds);
+            while !next.is_multiple_of(64) || Instant::now() < deadline {
+                while next - log.head() >= window {
+                    let (_, began, append) = sampled.pop_front().ok_or("a full window")?;
+                    append.await.map_err(|error| error.to_string())?;
+                    latencies.push(began.elapsed());
+                }
+                // Appending doesn't wait; dropping the future doesn't cancel.
+                let append = log.append(&entry);
+                if next.is_multiple_of(SAMPLE_EVERY) {
+                    sampled.push_back((next, Instant::now(), append));
+                }
+                next += 1;
+                // Lets the writer take what gathered, then go on appending
+                // while it writes.
+                yield_now().await;
+                let head = log.head();
+                while sampled.front().is_some_and(|(offset, ..)| *offset < head) {
+                    let (_, began, _) = sampled.pop_front().expect("a front");
+                    latencies.push(began.elapsed());
+                }
+            }
+            let elapsed = start.elapsed();
+            let durable = log.head();
+            log.close().await.map_err(|error| error.to_string())?;
+            latencies.sort_unstable();
+            let percentile = |p: f64| {
+                latencies
+                    .get((p * (latencies.len().saturating_sub(1)) as f64) as usize)
+                    .map_or(0, Duration::as_micros)
+            };
+            println!(
+                "entry_bytes={entry_bytes} entries={durable} bytes={} seconds={:.3} p50_us={} p99_us={} p999_us={}",
+                durable * entry_bytes as u64,
+                elapsed.as_secs_f64(),
+                percentile(0.5),
+                percentile(0.99),
+                percentile(0.999),
+            );
+            Ok(())
+        })
+}
+
+/// Yields to the other tasks once.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }

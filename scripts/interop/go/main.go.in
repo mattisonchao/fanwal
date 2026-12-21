@@ -80,6 +80,12 @@ func run(args []string) error {
 			return err
 		}
 		return read(args[1], int32(n[0]), n[1])
+	case len(args) == 6 && args[0] == "stream":
+		n, err := ints(args[2:])
+		if err != nil {
+			return err
+		}
+		return stream(args[1], int32(n[0]), n[1], n[2], n[3])
 	case len(args) == 7 && args[0] == "tail":
 		n, err := ints(args[2:])
 		if err != nil {
@@ -93,7 +99,7 @@ func run(args []string) error {
 		}
 		return dump(args[1], int32(size))
 	}
-	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE | range FILE FROM TO ROUND | bench ROOT SIZE VALUE BATCH SECONDS | fill ROOT SIZE VALUE MB | read ROOT SIZE READERS | tail ROOT SIZE VALUE BATCH SECONDS READERS")
+	return fmt.Errorf("usage: walgo plan FILE | write ROOT SIZE PLAN | dump ROOT SIZE | range FILE FROM TO ROUND | bench ROOT SIZE VALUE BATCH SECONDS | fill ROOT SIZE VALUE MB | read ROOT SIZE READERS | tail ROOT SIZE VALUE BATCH SECONDS READERS | stream ROOT SIZE VALUE WINDOW SECONDS")
 }
 
 // entry is the marshaled log entry at offset in the given round: its size
@@ -319,6 +325,109 @@ func bench(root string, size int32, valueSize, batch, seconds int) error {
 	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f p50_us=%d p99_us=%d p999_us=%d\n",
 		entryBytes, next, next*int64(entryBytes), elapsed.Seconds(), pct(0.5), pct(0.99), pct(0.999))
 	return nil
+}
+
+// stream appends without stopping for the given time while a sync goroutine
+// makes what was appended durable, sync after sync: each sync covers every
+// entry appended before it starts. At most `window` entries wait to be
+// durable; the writer waits when that many do. Prints the entries made
+// durable in the time, and the time from an entry's append to the end of
+// the sync that covered it, for every 16th entry.
+func stream(root string, size int32, valueSize, window, seconds int) error {
+	w, err := open(root, size, &commit{offset: -1}, time.Hour)
+	if err != nil {
+		return err
+	}
+	value := make([]byte, valueSize)
+	for i := range value {
+		value[i] = byte(i % 251)
+	}
+	type sample struct {
+		offset int64
+		began  time.Time
+	}
+	var (
+		appended, synced atomic.Int64
+		mu               sync.Mutex
+		samples          []sample
+		latencies        []time.Duration
+	)
+	kick := make(chan struct{}, 1)
+	progress := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for {
+			target := appended.Load()
+			if target == synced.Load() {
+				select {
+				case <-kick:
+					continue
+				case <-stop:
+					done <- nil
+					return
+				}
+			}
+			if err := w.Sync(context.Background()); err != nil {
+				done <- err
+				return
+			}
+			synced.Store(target)
+			select {
+			case progress <- struct{}{}:
+			default:
+			}
+			now := time.Now()
+			mu.Lock()
+			i := 0
+			for i < len(samples) && samples[i].offset < target {
+				latencies = append(latencies, now.Sub(samples[i].began))
+				i++
+			}
+			samples = samples[i:]
+			mu.Unlock()
+		}
+	}()
+	next := int64(0)
+	entryBytes := 0
+	start := time.Now()
+	deadline := start.Add(time.Duration(seconds) * time.Second)
+	for next%64 != 0 || time.Now().Before(deadline) {
+		for next-synced.Load() >= int64(window) {
+			select {
+			case <-progress:
+			case <-time.After(time.Millisecond):
+			}
+		}
+		e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: uint64(next)}
+		entryBytes = e.SizeVT()
+		if next%sampleEvery == 0 {
+			mu.Lock()
+			samples = append(samples, sample{next, time.Now()})
+			mu.Unlock()
+		}
+		if err := w.AppendAsync(e); err != nil {
+			return err
+		}
+		next++
+		appended.Store(next)
+		select {
+		case kick <- struct{}{}:
+		default:
+		}
+	}
+	elapsed := time.Since(start)
+	durable := synced.Load()
+	close(stop)
+	if err := <-done; err != nil {
+		return err
+	}
+	mu.Lock()
+	p50, p99, p999 := percentiles(latencies)
+	mu.Unlock()
+	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f p50_us=%d p99_us=%d p999_us=%d\n",
+		entryBytes, durable, durable*int64(entryBytes), elapsed.Seconds(), p50, p99, p999)
+	return w.Close()
 }
 
 func percentiles(latencies []time.Duration) (int64, int64, int64) {
