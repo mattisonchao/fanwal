@@ -21,6 +21,7 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
   - `fanwal-segment`: segment files, laid out by I/O mode: `direct/` (direct I/O), `buffered/` (the buffered fallback) and `file/` (names, opening, syncing). No file-system abstraction: two implementations.
   - `fanwal-cache`: the per-log cache, with chunks in `chunk/`. Memory only, no I/O.
   - `fanwal-bench`: benchmarks and crash tests.
+  - `fanwal-integration`: the integration tests on compio-sim (`just sim-test`). Under `--cfg compio_sim` every crate takes compio from `compio-dst`; code that would go around compio (listing or removing a directory) goes through compio under the cfg.
 
   The inner crates are internal: their APIs may change in any release. `fanwal` and its three inner crates are published to crates.io; `fanwal-bench` is not.
 

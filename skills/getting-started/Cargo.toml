@@ -12,5 +12,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-compio = { workspace = true, features = ["macros"] }
 fanwal.workspace = true
+
+[target.'cfg(not(compio_sim))'.dependencies]
+compio = { workspace = true, features = ["macros"] }
+
+[target.'cfg(compio_sim)'.dependencies]
+compio-dst = { workspace = true, features = ["macros"] }

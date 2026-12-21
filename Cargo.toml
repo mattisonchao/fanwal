@@ -5,6 +5,7 @@ members = [
     "crates/fanwal-bench",
     "crates/fanwal-cache",
     "crates/fanwal-codec",
+    "crates/fanwal-integration",
     "crates/fanwal-segment",
     "skills/getting-started",
 ]
@@ -29,6 +30,14 @@ fanwal-segment = { version = "0.1.0", path = "crates/fanwal-segment" }
 fanwal = { version = "0.1.0", path = "crates/fanwal" }
 
 compio = { version = "0.19.2", default-features = false, features = ["runtime", "io-uring", "polling", "fs", "io", "time"] }
+# Simulated builds (`--cfg compio_sim`, Linux) only: compio 0.19.2 with the
+# hooks compio-sim needs, as the interim compio-dst crate, and compio-sim on
+# it. compio-dst keeps the library name `compio`, so the code is the same in
+# both builds: members take `compio` under `cfg(not(compio_sim))` and
+# `compio-dst` under `cfg(compio_sim)`. Once compio ships the hooks, only these
+# manifests change.
+compio-dst = { version = "=0.19.2-dst.3", default-features = false, features = ["runtime", "io-uring", "polling", "fs", "io", "time"] }
+compio-sim = "0.4.0"
 crc32c = "0.6"
 futures-core = "0.3"
 libc = "0.2"
@@ -38,7 +47,15 @@ thiserror = "2"
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(compio_sim)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+# The simulated test runs (`just sim-test`, `sim-replay`): light optimization
+# makes many seeds much faster, and debug assertions stay on.
+[profile.sim]
+inherits = "dev"
+opt-level = 1
+debug-assertions = true

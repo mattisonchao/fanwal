@@ -1,0 +1,142 @@
+//! What the simulated tests share: a log configured from the seed, entries
+//! whose bytes follow from their offset, and checks of what a log holds.
+
+#![allow(dead_code, reason = "each test binary uses part of it")]
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use fanwal::{Append, IoMode, Log, LogBuilder};
+
+/// The smallest sizes that are valid, so that a short run rolls segments
+/// over, evicts chunks and splits records across blocks.
+const CHUNK: usize = 32 << 10;
+
+/// A log's settings, drawn from the seed once per test so that every
+/// reopening uses the same ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    io_mode: IoMode,
+    segment_chunks: u64,
+    memory_chunks: usize,
+    prefetch: usize,
+    recycle: usize,
+    cursor_ttl: Duration,
+}
+
+impl Settings {
+    /// Settings drawn from the seed.
+    pub fn draw() -> Settings {
+        let small = |range: std::ops::Range<u64>| {
+            usize::try_from(compio_sim::rand::range(range)).expect("small")
+        };
+        Settings {
+            io_mode: if compio_sim::rand::chance(0.5) {
+                IoMode::Direct
+            } else {
+                IoMode::Buffered
+            },
+            segment_chunks: compio_sim::rand::range(4..9),
+            memory_chunks: small(2..6),
+            prefetch: small(0..3),
+            recycle: small(0..3),
+            cursor_ttl: Duration::from_millis(compio_sim::rand::range(1..200)),
+        }
+    }
+
+    /// A builder for a log in `dir` with these settings.
+    pub fn builder(&self, dir: &Path) -> LogBuilder {
+        Log::builder(dir)
+            .io_mode(self.io_mode)
+            .chunk_size(CHUNK)
+            .segment_size(CHUNK as u64 * self.segment_chunks)
+            .memory_limit(CHUNK * self.memory_chunks)
+            .max_entry_size(MAX_ENTRY)
+            .prefetch(self.prefetch)
+            .recycle_segments(self.recycle)
+            .cursor_ttl(self.cursor_ttl)
+    }
+}
+
+/// The largest entry the tests append: framed, well under a quarter of the
+/// smallest segment.
+pub const MAX_ENTRY: usize = 20 << 10;
+
+/// The bytes of the entry at `offset`: its offset, then filler that follows
+/// from it, of a length that also follows from it. Most entries are small;
+/// some span blocks.
+pub fn entry(offset: u64) -> Vec<u8> {
+    let mut state = offset.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d_4c95_7f2d;
+    let mut next = || {
+        state ^= state >> 33;
+        state = state.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        state ^= state >> 29;
+        state
+    };
+    let len = if next() % 16 == 0 {
+        8 + usize::try_from(next() % (MAX_ENTRY as u64 - 8)).expect("small")
+    } else {
+        8 + usize::try_from(next() % 300).expect("small")
+    };
+    let mut bytes = offset.to_le_bytes().to_vec();
+    while bytes.len() < len {
+        bytes.push(u8::try_from(next() & 0xff).expect("a byte"));
+    }
+    bytes
+}
+
+/// Appends with the entry bytes of the offset each append gets.
+///
+/// `append` hands out offsets in call order, so a counter started at the
+/// log's head (with no appends in flight) knows the offset of each call.
+#[derive(Clone)]
+pub struct Appender {
+    log: Log,
+    next: Rc<Cell<u64>>,
+}
+
+impl Appender {
+    /// An appender for a log with no appends in flight.
+    pub fn new(log: &Log) -> Appender {
+        Appender {
+            log: log.clone(),
+            next: Rc::new(Cell::new(log.head())),
+        }
+    }
+
+    /// Appends the next entry; the future resolves to its offset.
+    pub fn append(&self) -> Append {
+        let offset = self.next.get();
+        self.next.set(offset + 1);
+        self.log.append(&entry(offset))
+    }
+}
+
+/// Reads `[from, to)` with a new cursor and checks every entry's offset and
+/// bytes.
+///
+/// # Panics
+///
+/// When an entry is missing or wrong.
+pub async fn check_range(log: &Log, from: u64, to: u64) {
+    let mut cursor = log.cursor(from).expect("a cursor inside the log");
+    for offset in from..to {
+        let entry = cursor
+            .next()
+            .await
+            .expect("reading succeeds")
+            .expect("the log is open");
+        assert_eq!(entry.offset(), offset, "entries come in offset order");
+        assert!(
+            *entry == *self::entry(offset),
+            "the entry at {offset} has the bytes appended there"
+        );
+    }
+}
+
+/// Sleeps for a random time below `max_ms` milliseconds.
+pub async fn pause(max_ms: u64) {
+    compio::time::sleep(Duration::from_millis(compio_sim::rand::below(max_ms))).await;
+}

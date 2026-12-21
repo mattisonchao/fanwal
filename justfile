@@ -3,6 +3,12 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Simulated runs: compio-sim runs the tests of fanwal-integration on a
+# seeded scheduler, virtual time and a simulated disk. Under `--cfg
+# compio_sim` (Linux), compio is the compio-dst crate: compio with the hooks
+# compio-sim needs.
+sim_env := "RUSTFLAGS=\"--cfg compio_sim\" RUSTDOCFLAGS=\"--cfg compio_sim\" CARGO_TARGET_DIR=target/sim"
+
 # List the recipes.
 default:
     @just --list
@@ -62,3 +68,21 @@ bench dir *args:
 # Run the kill -9 crash test in DIR: `just crash /mnt/disk --rounds 20 --mode direct`.
 crash dir *args:
     cargo run --release -p fanwal-bench -- crash --dir {{dir}} {{args}}
+
+# Type-check the workspace under compio-sim.
+sim-check:
+    {{sim_env}} cargo check --workspace --all-targets
+
+# Lint under compio-sim, warnings as errors.
+sim-lint:
+    {{sim_env}} cargo clippy --workspace --all-targets -- -D warnings
+
+# Run the simulated tests, each seed twice to check that it replays;
+# `just sim-test 1000` runs 1000 seeds.
+sim-test seeds="64" *args:
+    {{sim_env}} COMPIO_SIM_SEEDS={{seeds}} COMPIO_SIM_CHECK_DETERMINISM=${COMPIO_SIM_CHECK_DETERMINISM:-1} \
+        cargo test -p fanwal-integration --profile sim {{args}}
+
+# Replay one seed, e.g. `just sim-replay 17 crash`.
+sim-replay seed *args:
+    {{sim_env}} COMPIO_SIM_SEED={{seed}} cargo test -p fanwal-integration --profile sim {{args}}

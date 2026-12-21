@@ -101,12 +101,31 @@ jobs:
       - run: cargo check --workspace --all-targets
       - run: rustc --version && rustc --version | grep -q "^rustc 1\.95\."
 
+  # fanwal-integration on compio-sim (Linux only): lint under the cfg, then
+  # the simulated tests, each seed run twice to check that it replays.
+  sim:
+    name: compio-sim, 128 seeds
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just sim-lint
+      - run: just sim-test 128
+
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv]
+    needs: [changes, docs, check, msrv, sim]
     runs-on: ubuntu-latest
     steps:
       - env:

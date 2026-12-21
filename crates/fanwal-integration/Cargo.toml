@@ -1,0 +1,26 @@
+[package]
+name = "fanwal-integration"
+description = "fanwal's integration tests on compio-sim: crashes, disk faults and many cursors under seeded schedules (not published)"
+readme = "README.md"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+fanwal.workspace = true
+
+[target.'cfg(not(compio_sim))'.dev-dependencies]
+compio = { workspace = true, features = ["macros"] }
+
+[target.'cfg(compio_sim)'.dev-dependencies]
+compio-dst = { workspace = true, features = ["macros"] }
+compio-sim.workspace = true
+libc.workspace = true

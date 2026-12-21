@@ -97,6 +97,128 @@ dependencies = [
 ]
 
 [[package]]
+name = "compio-dst"
+version = "0.19.2-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a299e42e54513dbc57a06e35bbcb8061d75d3805983dcfbf612e1c2a36095dda"
+dependencies = [
+ "compio-buf",
+ "compio-dst-driver",
+ "compio-dst-fs",
+ "compio-dst-io",
+ "compio-dst-macros",
+ "compio-dst-runtime",
+ "compio-log",
+]
+
+[[package]]
+name = "compio-dst-driver"
+version = "0.12.6-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25285c6552460e4dc5fa51a216af1f1f4f08a1a3cf0de9694210b44bbb20fdc3"
+dependencies = [
+ "bitflags",
+ "cfg_aliases",
+ "compio-buf",
+ "compio-log",
+ "compio-send-wrapper",
+ "crossbeam-queue",
+ "flume",
+ "futures-util",
+ "io-uring",
+ "libc",
+ "linux-raw-sys",
+ "mod_use",
+ "once_cell",
+ "pastey",
+ "polling",
+ "rustix",
+ "smallvec",
+ "socket2",
+ "synchrony",
+ "thin-cell",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "compio-dst-executor"
+version = "0.1.4-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95fb26b809a8ae6fd4da1e70c50389e826dc30b02a3c900e0d65cfcc46009e"
+dependencies = [
+ "compio-log",
+ "compio-send-wrapper",
+ "crossbeam-queue",
+ "loom",
+ "slotmap",
+]
+
+[[package]]
+name = "compio-dst-fs"
+version = "0.12.1-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7438b84d8d3049b34ade9776b54e5e25eb957433526947a77bbf2087787d6b9"
+dependencies = [
+ "cfg_aliases",
+ "compio-buf",
+ "compio-dst-driver",
+ "compio-dst-io",
+ "compio-dst-runtime",
+ "futures-util",
+ "libc",
+ "pin-project-lite",
+ "rustix",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "compio-dst-io"
+version = "0.10.1-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ee0adad4264b9121d6cc1c7f4758c4801d5b66287b7907ea0a4115732414cfb"
+dependencies = [
+ "compio-buf",
+ "futures-util",
+ "pastey",
+ "pin-project-lite",
+ "synchrony",
+]
+
+[[package]]
+name = "compio-dst-macros"
+version = "0.2.1-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eebef8054203a994f3a640571f6216723c689ffcaf711e4aca10dd0d61db525"
+dependencies = [
+ "darling",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "compio-dst-runtime"
+version = "0.12.6-dst.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92260dc6f174736caf4cc471f5562003f699c3cb385534acb14cd874ba761023"
+dependencies = [
+ "compio-buf",
+ "compio-dst-driver",
+ "compio-dst-executor",
+ "compio-dst-io",
+ "compio-log",
+ "compio-send-wrapper",
+ "futures-util",
+ "libc",
+ "pin-project-lite",
+ "scoped-tls",
+ "synchrony",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "compio-executor"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -160,7 +282,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -191,6 +313,37 @@ checksum = "fa4a63ae089032966c7eb5411267dd14524fb249e6833818b2d6d9d9548bf504"
 dependencies = [
  "cfg-if",
  "loom",
+]
+
+[[package]]
+name = "compio-sim"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30e1faaf4c252664b4a06ed1af3769d73dfb5f28fd6baa3b72d062cdb60e1334"
+dependencies = [
+ "compio-dst",
+ "compio-sim-buggify",
+ "compio-sim-macros",
+ "libc",
+ "socket2",
+ "thiserror",
+]
+
+[[package]]
+name = "compio-sim-buggify"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64d823bb8504d653508bbf9b27be5718fc8d76ce1ca143006a32f1f87968b156"
+
+[[package]]
+name = "compio-sim-macros"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e86c0bd9f15f2a5a5bba856327ded99f7b2beaaf193811298bfa329f0fd6fa07"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -246,7 +399,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "strsim",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -257,7 +410,7 @@ checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
  "darling_core",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -290,6 +443,7 @@ name = "fanwal"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "compio-dst",
  "fanwal-cache",
  "fanwal-codec",
  "fanwal-segment",
@@ -303,6 +457,7 @@ name = "fanwal-bench"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "compio-dst",
  "fanwal",
 ]
 
@@ -319,10 +474,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fanwal-integration"
+version = "0.1.0"
+dependencies = [
+ "compio",
+ "compio-dst",
+ "compio-sim",
+ "fanwal",
+ "libc",
+]
+
+[[package]]
 name = "fanwal-segment"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "compio-dst",
  "fanwal-codec",
  "libc",
  "tempfile",
@@ -364,7 +531,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -695,7 +862,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -725,6 +892,7 @@ name = "skill-getting-started"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "compio-dst",
  "fanwal",
 ]
 
@@ -773,6 +941,17 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "syn"
+version = "2.0.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
 
 [[package]]
 name = "syn"
@@ -836,7 +1015,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
