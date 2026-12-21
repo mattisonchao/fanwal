@@ -156,7 +156,10 @@ pub fn decode_batch(payload: &[u8]) -> Result<DecodedBatch, CodecError> {
         .ok_or(CodecError::Batch("shorter than its header"))?;
     let first_offset = u64::from_le_bytes(header[0..8].try_into().expect("eight bytes"));
     let count = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
-    let mut entries = Vec::with_capacity(count as usize);
+    // Each entry takes at least its one-byte size, so don't reserve room for
+    // more entries than there are bytes left: a corrupt count can be 2^32 - 1.
+    let room = (payload.len() - BATCH_HEADER_SIZE).min(count as usize);
+    let mut entries = Vec::with_capacity(room);
     let mut position = BATCH_HEADER_SIZE;
     for _ in 0..count {
         let (size, taken) = decode_varint(&payload[position..])
