@@ -12,7 +12,10 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 - **Single thread, `!Send`.** A log, its buffer and its readers live on one compio thread. Per-thread types don't take `Send` bounds. Nothing on the write or read path takes a lock or uses an atomic.
 - **One owner per piece of state.** The log's state is owned by one state machine (events and the current time in, actions out), run by a thin driver task. Other tasks send it commands or read what it publishes. Never hold a `RefCell` borrow across an `.await`.
 - **The writer comes first.** Nothing a reader does may block or slow the writer.
-- **Every I/O path is tested twice:** with direct I/O, and with the buffered fallback.
+- **Two kinds of tests:**
+  - **Unit tests live in the source**, next to the code they test: each module's tests in `<module>/tests.rs`, declared with `#[cfg(test)] mod tests;`. Every module with behaviour has them. They run on the real file system (`just test`).
+  - **Integration tests run on compio-sim**, in `fanwal-integration`: the public API end to end, under many seeds, with crashes, power loss and disk faults (`just sim-test`). The library crates have no `tests/` directory.
+- **Every I/O path is tested twice:** with direct I/O, and with the buffered fallback (`just test` and `just test-buffered` for unit tests; the seed picks the mode in integration tests).
 - **Errors** use `thiserror`.
 - **Dependencies** are declared once in the root `Cargo.toml` under `[workspace.dependencies]`; crates inherit them with `{ workspace = true }`.
 - **Crates live under `crates/`**, flat, one `src/` each:
@@ -43,8 +46,8 @@ In short:
 Exceptions for fanwal, where its model needs them:
 - **`Rc` and `RefCell` are the norm** (the guide says avoid them): a log, its cache and its cursors live on one thread, which is what keeps atomics and locks off the write and read paths.
 - **No locks or atomics**, and no `std::thread::spawn` or `std::thread::sleep`: work runs in compio coroutines on the log's thread.
-- **Cargo's layout** (`src/`, `tests/`), not the guide's flat Chromium layout.
-- **Tests use `#[test]` and `#[compio::test]`**, not a codebase-specific framework.
+- **Cargo's layout** (`src/`), not the guide's flat Chromium layout; unit tests in `src/`, integration tests in `fanwal-integration`.
+- **Tests use `#[test]`, `#[compio::test]` and `#[compio_sim::test]`**, not a codebase-specific framework.
 
 Our own rules, on top of the guide, are in [Code](#code): single thread and `!Send`, one owner per piece of state, the writer first, and every I/O path tested with direct I/O and the buffered fallback.
 
