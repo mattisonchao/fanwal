@@ -47,6 +47,10 @@ impl SegmentReader {
                 "a direct read of {len} bytes at {position} isn't page-aligned"
             );
         }
+        if len == 0 {
+            // An aligned buffer holds at least a page; there is nothing to read.
+            return Ok(Vec::new());
+        }
         let page = self
             .read_aligned(position, len.div_ceil(PAGE_SIZE) * PAGE_SIZE)
             .await?;
