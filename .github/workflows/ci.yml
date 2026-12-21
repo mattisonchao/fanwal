@@ -1,0 +1,66 @@
+name: CI
+
+# Every step runs a recipe of the root justfile, so CI and a local
+# `just check` do the same thing. Branch protection requires one check,
+# `ci-result`, which passes when every job passed.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just fmt-check
+      - run: just module-files
+      - run: just lint
+      - run: just doc
+      - run: just test
+      - run: just test-buffered
+
+  # The MSRV, as Cargo.toml's rust-version. RUSTUP_TOOLCHAIN overrides
+  # rust-toolchain.toml, which would otherwise build with the newest stable.
+  msrv:
+    name: msrv (1.95)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+      - run: rustc --version && rustc --version | grep -q "^rustc 1\.95\."
+
+  ci-result:
+    name: ci-result
+    if: always()
+    needs: [check, msrv]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for result in ${{ join(needs.*.result, ' ') }}; do
+            [ "$result" = success ] || { echo "a job ended with: $result"; exit 1; }
+          done

@@ -4,7 +4,7 @@ Rules for everyone working on fanwal, people and coding agents alike.
 
 ## Build and test
 
-All tasks run through [`just`](https://github.com/casey/just); `just` lists them. `just check` is what every change must pass: fmt, clippy, tests and docs. Use the recipes rather than raw cargo commands.
+All tasks run through [`just`](https://github.com/casey/just); `just` lists them. `just check` is what every change must pass: fmt, module files, clippy, tests (direct and buffered) and docs. Use the recipes rather than raw cargo commands.
 
 ## Code
 
@@ -15,7 +15,14 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 - **Every I/O path is tested twice:** with direct I/O, and with the buffered fallback.
 - **Errors** use `thiserror`.
 - **Dependencies** are declared once in the root `Cargo.toml` under `[workspace.dependencies]`; crates inherit them with `{ workspace = true }`.
-- **Crates live under `crates/`.**
+- **Crates live under `crates/`**, flat, one `src/` each:
+  - `fanwal`: the public API (`Log`, `Cursor`, `Entry`) and the I/O coroutine. The only supported API.
+  - `fanwal-codec`: the record format. No I/O.
+  - `fanwal-segment`: segment files, direct I/O and the buffered fallback. No file-system abstraction: two implementations.
+  - `fanwal-cache`: the per-log cache. Memory only, no I/O.
+  - `fanwal-bench`: benchmarks and crash tests.
+
+  The inner crates are internal: their APIs may change in any release. No crate is published to crates.io.
 
 ## Style
 

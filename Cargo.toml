@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fanwal",
+    "crates/fanwal-bench",
+    "crates/fanwal-cache",
+    "crates/fanwal-codec",
+    "crates/fanwal-segment",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/mattisonchao/fanwal"
+keywords = ["wal", "log", "compio", "io-uring", "direct-io"]
+categories = ["database-implementations", "asynchronous"]
+
+[workspace.dependencies]
+# Every dependency of every member is declared here once, when a crate first
+# uses it; members inherit it with `{ workspace = true }` and add only their
+# own features.
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+wildcard_imports = "warn"
+undocumented_unsafe_blocks = "warn"
