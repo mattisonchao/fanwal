@@ -10,7 +10,7 @@ fanwal runs on [compio]: a log lives on one compio thread. Add both:
 ```toml
 [dependencies]
 compio = { version = "0.19.2", features = ["macros"] }
-fanwal = "0.2.0"
+fanwal = "0.3.0"
 ```
 
 The example in [`src/main.rs`](src/main.rs) runs from the repository root:
