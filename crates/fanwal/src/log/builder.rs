@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use fanwal_codec::{BATCH_HEADER_SIZE, BLOCK_SIZE, RecordWriter};
@@ -6,6 +7,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
+use crate::log::{CommitOffset, Format};
 
 /// The settings of a log.
 #[derive(Clone, Debug)]
@@ -25,6 +27,8 @@ pub(crate) struct Options {
     /// Attributes every series of the log carries, after `fanwal.log`.
     #[cfg(feature = "opentelemetry")]
     pub(crate) metric_attributes: Vec<opentelemetry::KeyValue>,
+    pub(crate) format: Format,
+    pub(crate) commit_offset: Option<CommitOffset>,
 }
 
 impl Default for Options {
@@ -43,6 +47,8 @@ impl Default for Options {
             meter: None,
             #[cfg(feature = "opentelemetry")]
             metric_attributes: Vec::new(),
+            format: Format::V2,
+            commit_offset: None,
         }
     }
 }
@@ -84,6 +90,25 @@ impl Options {
                     self.memory_limit, self.chunk_size
                 ),
             );
+        }
+        if self.format == Format::V1 {
+            if self.segment_size > u64::from(u32::MAX) {
+                return invalid(
+                    "segment_size",
+                    format!("{} is 4 GiB or more, too large for V1", self.segment_size),
+                );
+            }
+            let framed = self.max_entry_size as u64 + fanwal_codec::v1::HEADER_SIZE as u64;
+            if self.max_entry_size == 0 || framed > self.segment_size {
+                return invalid(
+                    "max_entry_size",
+                    format!(
+                        "{} must be at least 1 and, with its 12-byte header, at most segment_size {}",
+                        self.max_entry_size, self.segment_size
+                    ),
+                );
+            }
+            return Ok(());
         }
         let largest = RecordWriter::max_encoded_len(self.max_entry_size + BATCH_HEADER_SIZE + 10);
         if self.max_entry_size == 0 || largest as u64 > self.segment_size / 4 {
@@ -231,6 +256,33 @@ impl LogBuilder {
         self
     }
 
+    /// The format of the segments the log writes. Default [`Format::V2`].
+    ///
+    /// Opening reads segments of either format. A directory moves from V1
+    /// to V2 only: opening a directory that holds only V1 segments with
+    /// `V2` seals the V1 segment being written (writes its index) and writes
+    /// new segments in V2, while the V1 ones are read until trimmed. Opening
+    /// a directory that holds any V2 segment with `V1` fails with
+    /// [`Error::InvalidOption`].
+    ///
+    /// In V1, `segment_size` is below 4 GiB, an entry with its 12-byte
+    /// header fits in a segment, and `recycle_segments` doesn't apply.
+    pub fn format(mut self, format: Format) -> LogBuilder {
+        self.options.format = format;
+        self
+    }
+
+    /// The caller's commit offset (`None` when nothing is committed), asked
+    /// for once when the V1 segment being written is recovered. A damaged
+    /// record there whose offset is past the commit offset is discarded with
+    /// everything after it; without this, or at or below the commit offset,
+    /// it fails the open with [`Error::Corrupt`]. V2 discards a damaged tail
+    /// in any case.
+    pub fn commit_offset(mut self, offset: impl Fn() -> Option<u64> + 'static) -> LogBuilder {
+        self.options.commit_offset = Some(CommitOffset(Rc::new(offset)));
+        self
+    }
+
     /// Opens the log, creating its directory if needed and recovering what
     /// is on disk.
     ///
@@ -238,7 +290,9 @@ impl LogBuilder {
     ///
     /// - [`Error::NoRuntime`] outside a compio runtime.
     /// - [`Error::InvalidOption`] for settings that can't work.
-    /// - [`Error::Corrupt`] when the data is damaged other than at its tail.
+    /// - [`Error::Corrupt`] when the data is damaged other than at its tail
+    ///   (in V1, see [`commit_offset`](LogBuilder::commit_offset)).
+    /// - [`Error::UnsupportedFormat`] for segments of the format before V1.
     /// - [`Error::Io`] when the file system fails.
     pub async fn open(self) -> Result<Log, Error> {
         super::open::open(self.dir, self.options).await

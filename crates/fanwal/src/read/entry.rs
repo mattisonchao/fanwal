@@ -13,14 +13,21 @@ pub struct Entry {
     offset: u64,
     storage: Storage,
     range: Range<usize>,
+    checksum: Option<u32>,
 }
 
 impl Entry {
-    pub(crate) fn new(offset: u64, storage: Storage, range: Range<usize>) -> Entry {
+    pub(crate) fn new(
+        offset: u64,
+        storage: Storage,
+        range: Range<usize>,
+        checksum: Option<u32>,
+    ) -> Entry {
         Entry {
             offset,
             storage,
             range,
+            checksum,
         }
     }
 
@@ -28,6 +35,14 @@ impl Entry {
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// The entry's CRC in a V1 segment: the CRC-32C of its bytes continued
+    /// from the previous entry's CRC, masked, as the record stores it.
+    /// `None` in a V2 segment, whose CRC covers fragments, not entries.
+    #[must_use]
+    pub fn checksum(&self) -> Option<u32> {
+        self.checksum
     }
 }
 

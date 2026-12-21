@@ -1,0 +1,306 @@
+use std::collections::VecDeque;
+use std::path::Path;
+
+use fanwal_codec::v1;
+use fanwal_codec::{RecordWriter, decode_batch, log_number};
+use fanwal_segment::{
+    AnySegment, Segment, SegmentReader, read_index_file, remove_file_if_exists, v1_index_path,
+    write_index_file,
+};
+
+use crate::error::Error;
+use crate::log::{Format, Options};
+use crate::metrics::LogMetrics;
+use crate::read::{Scanner, V1Scan, V1Scanner};
+use crate::state::{IndexPoint, SegmentInfo};
+use crate::write::Resume;
+
+/// The segment being written, as recovery leaves it.
+pub(crate) struct Recovered {
+    pub(crate) segment: AnySegment,
+    pub(crate) info: SegmentInfo,
+    pub(crate) last_offset: Option<u64>,
+    /// The last chunks read, to warm the cache.
+    pub(crate) kept: VecDeque<(u64, Vec<u8>)>,
+    pub(crate) resume: Resume,
+}
+
+impl Recovered {
+    /// The offset the next entry gets.
+    pub(crate) fn head(&self) -> u64 {
+        self.last_offset
+            .map_or(self.segment.base_offset(), |last| last + 1)
+    }
+}
+
+/// A sealed V1 segment, its index read or rebuilt.
+pub(crate) struct SealedV1 {
+    pub(crate) info: SegmentInfo,
+    pub(crate) last_crc: u32,
+}
+
+/// Why a sealed V1 segment can't be read.
+pub(crate) enum SealedError {
+    /// It holds no entry.
+    Empty,
+    Failed(Error),
+}
+
+impl From<Error> for SealedError {
+    fn from(error: Error) -> SealedError {
+        SealedError::Failed(error)
+    }
+}
+
+/// Reads the index of the sealed V1 segment with `base`, or rebuilds it
+/// from the segment (and writes it back) when it is missing or damaged,
+/// then checks the last record.
+pub(crate) async fn load_sealed_v1(
+    dir: &Path,
+    base: u64,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<SealedV1, SealedError> {
+    let reader = SegmentReader::open(&Format::V1.segment_path(dir, base), direct)
+        .await
+        .map_err(Error::from)?;
+    let limit = reader.file_len().await.map_err(Error::from)?;
+    let index_path = v1_index_path(dir, base);
+    let stored = read_index_file(&index_path).await.map_err(Error::Io)?;
+    let positions = match stored.as_deref().map(v1::decode_index) {
+        Some(Ok(positions)) => positions.to_vec(),
+        _ => {
+            let mut scanner = V1Scanner::new(reader.clone(), options.chunk_size, limit, 0, base, 0);
+            let mut positions = Vec::new();
+            loop {
+                match scanner.next().await? {
+                    V1Scan::Record(record) => {
+                        positions.extend_from_slice(&position_bytes(base, record.position)?);
+                    }
+                    V1Scan::End => break,
+                    V1Scan::Bad => {
+                        return Err(SealedError::Failed(Error::Corrupt {
+                            segment: base,
+                            position: scanner.position(),
+                        }));
+                    }
+                }
+            }
+            let (reads, bytes) = scanner.reads();
+            metrics.disk_read(reads, bytes);
+            if positions.is_empty() {
+                return Err(SealedError::Empty);
+            }
+            // As the format has it, a failed write leaves the index to be
+            // rebuilt again next time.
+            let _ = write_index_file(&index_path, v1::encode_index(&positions)).await;
+            positions
+        }
+    };
+    let count = positions.len() / 4;
+    let last_position = v1::index_position(&positions, count - 1).expect("a last entry");
+    let last_offset = base + count as u64 - 1;
+    let mut scanner = V1Scanner::new(
+        reader.clone(),
+        options.chunk_size,
+        limit,
+        last_position.into(),
+        last_offset,
+        0,
+    );
+    let next = scanner.next().await?;
+    let (reads, bytes) = scanner.reads();
+    metrics.disk_read(reads, bytes);
+    let V1Scan::Record(last) = next else {
+        return Err(SealedError::Failed(Error::Corrupt {
+            segment: base,
+            position: last_position.into(),
+        }));
+    };
+    let mut info = SegmentInfo::sealed(Format::V1);
+    info.reader = Some(reader);
+    for (offset, position) in (base..).zip(positions.as_chunks::<4>().0) {
+        let position = u32::from_be_bytes(*position);
+        info.add_point(IndexPoint {
+            first_offset: offset,
+            position: position.into(),
+            crc: 0,
+        });
+    }
+    Ok(SealedV1 {
+        info,
+        last_crc: last.crc,
+    })
+}
+
+fn position_bytes(base: u64, position: u64) -> Result<[u8; 4], Error> {
+    u32::try_from(position)
+        .map(u32::to_be_bytes)
+        .map_err(|_| Error::Corrupt {
+            segment: base,
+            position,
+        })
+}
+
+/// Opens (or, without `exists`, creates) the V1 segment with `base` to
+/// write it: removes its stale index, scans it to where its data ends, the
+/// chain starting from `seed`, and zeroes a discarded damaged tail.
+pub(crate) async fn recover_v1(
+    dir: &Path,
+    base: u64,
+    seed: u32,
+    exists: bool,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<Recovered, Error> {
+    let path = Format::V1.segment_path(dir, base);
+    let size = options.segment_size;
+    let len = Format::V1.file_len(size);
+    let mut segment = if exists {
+        remove_file_if_exists(&v1_index_path(dir, base)).await?;
+        AnySegment::open(&path, base, len, direct, options.sync).await?
+    } else {
+        AnySegment::create(dir, &path, base, len, direct, options.sync, None).await?
+    };
+    let mut info = SegmentInfo::sealed(Format::V1);
+    info.reader = Some(segment.reader());
+    info.active = true;
+    let mut positions = Vec::new();
+    let mut chain = seed;
+    let mut last_offset = None;
+    let mut end = 0;
+    let mut kept = VecDeque::new();
+    if exists {
+        let keep = (options.memory_limit / options.chunk_size).max(2);
+        let mut scanner = V1Scanner::new(segment.reader(), options.chunk_size, size, 0, base, keep);
+        loop {
+            match scanner.next().await? {
+                V1Scan::Record(record) => {
+                    positions.extend_from_slice(&position_bytes(base, record.position)?);
+                    info.add_point(IndexPoint {
+                        first_offset: record.offset,
+                        position: record.position,
+                        crc: record.previous,
+                    });
+                    chain = record.crc;
+                    last_offset = Some(record.offset);
+                }
+                V1Scan::End => break,
+                V1Scan::Bad => {
+                    let offset = scanner.offset();
+                    let discard = options.commit_offset.as_ref().is_some_and(|commit| {
+                        commit.get().is_none_or(|committed| offset > committed)
+                    });
+                    if !discard {
+                        return Err(Error::Corrupt {
+                            segment: base,
+                            position: scanner.position(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        end = scanner.position();
+        let (reads, bytes) = scanner.reads();
+        metrics.disk_read(reads, bytes);
+        // Data left after the end (a discarded record, or records after
+        // it) would read as entries once new records reach it: zero it.
+        let slot = usize::try_from((size - end).min(v1::HEADER_SIZE as u64)).expect("small");
+        let after = scanner.fill(slot).await?;
+        if after.iter().take(slot).any(|byte| *byte != 0) {
+            let zeros = usize::try_from(size - end).expect("a V1 segment fits in memory");
+            segment.truncate(end, zeros, last_offset).await?;
+        }
+        kept = scanner.take_kept();
+    }
+    segment.restore(end, last_offset).await?;
+    info.written = end;
+    Ok(Recovered {
+        segment,
+        info,
+        last_offset,
+        kept,
+        resume: Resume {
+            format: Format::V1,
+            record: RecordWriter::new(log_number(base)),
+            chain,
+            positions,
+        },
+    })
+}
+
+/// Opens (or, without `exists`, creates) the V2 segment with `base` to
+/// write it, and scans it to where its data ends.
+pub(crate) async fn recover_v2(
+    dir: &Path,
+    base: u64,
+    exists: bool,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<Recovered, Error> {
+    let path = Format::V2.segment_path(dir, base);
+    let size = options.segment_size;
+    let mut segment = if exists {
+        AnySegment::open(&path, base, size, direct, options.sync).await?
+    } else {
+        AnySegment::create(dir, &path, base, size, direct, options.sync, None).await?
+    };
+    let mut info = SegmentInfo::sealed(Format::V2);
+    info.reader = Some(segment.reader());
+    info.active = true;
+    let mut last_offset = None;
+    let mut kept = VecDeque::new();
+    let mut end = (0, IndexPoint::start(base).crc);
+    if exists {
+        let keep = (options.memory_limit / options.chunk_size).max(2);
+        let mut scanner = Scanner::new(
+            segment.reader(),
+            base,
+            options.chunk_size,
+            size,
+            IndexPoint::start(base),
+            keep,
+        );
+        let mut expected = base;
+        while let Some(record) = scanner.next_record().await? {
+            let corrupt = Error::Corrupt {
+                segment: base,
+                position: record.start.position,
+            };
+            let batch = decode_batch(&record.payload).map_err(|_| corrupt)?;
+            if batch.first_offset != expected || batch.entries.is_empty() {
+                return Err(Error::Corrupt {
+                    segment: base,
+                    position: record.start.position,
+                });
+            }
+            let mut point = record.start;
+            point.first_offset = batch.first_offset;
+            info.add_point(point);
+            expected = batch.first_offset + batch.entries.len() as u64;
+            last_offset = Some(expected - 1);
+        }
+        end = scanner.end();
+        kept = scanner.take_kept();
+        let (reads, bytes) = scanner.reads();
+        metrics.disk_read(reads, bytes);
+    }
+    segment.restore(end.0, last_offset).await?;
+    info.written = end.0;
+    Ok(Recovered {
+        segment,
+        info,
+        last_offset,
+        kept,
+        resume: Resume {
+            format: Format::V2,
+            record: RecordWriter::resume(log_number(base), end.0, end.1),
+            chain: 0,
+            positions: Vec::new(),
+        },
+    })
+}

@@ -57,5 +57,5 @@ mod write;
 
 pub use error::Error;
 pub use fanwal_segment::IoMode;
-pub use log::{Append, Log, LogBuilder};
+pub use log::{Append, Format, Log, LogBuilder};
 pub use read::{Cursor, Entry};

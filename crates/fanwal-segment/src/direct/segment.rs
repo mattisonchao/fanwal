@@ -6,7 +6,7 @@ use crate::direct::{AlignedBuf, PAGE_SIZE};
 use crate::error::SegmentError;
 use crate::file::sync_after_write;
 use crate::reader::SegmentReader;
-use crate::segment::{Segment, SegmentKind, end_marker_len};
+use crate::segment::{Segment, SegmentKind};
 
 /// A segment file written with direct I/O (`O_DIRECT`, plus `O_DSYNC` when
 /// writes must be durable).
@@ -135,10 +135,11 @@ impl Segment for DirectSegment {
     async fn truncate(
         &mut self,
         position: u64,
+        zeros: usize,
         last_offset: Option<u64>,
     ) -> Result<(), SegmentError> {
         self.restore(position, last_offset).await?;
-        let zeros = vec![0; end_marker_len(position)];
+        let zeros = vec![0; zeros];
         self.write_tail(&zeros, false).await
     }
 

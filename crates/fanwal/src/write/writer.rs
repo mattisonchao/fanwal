@@ -2,11 +2,16 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey};
+use fanwal_codec::v1;
 use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
-use fanwal_segment::{AnySegment, Segment, segment_path, spare_path, sync_dir};
+use fanwal_segment::{
+    AnySegment, Segment, SegmentReader, end_marker_len, remove_file_if_exists, segment_path,
+    spare_path, sync_dir, v1_index_path, write_index_file,
+};
 
 use crate::error::Error;
-use crate::read::Scanner;
+use crate::log::Format;
+use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::Signal;
 use crate::state::{Command, IndexPoint, SegmentInfo, Shared, Status};
 
@@ -16,24 +21,44 @@ pub(crate) struct Writer {
     shared: Weak<Shared>,
     work: Rc<Signal>,
     active: Option<AnySegment>,
+    /// The format of the segment being written.
+    format: Format,
+    /// V2: frames records in the segment being written.
     record: RecordWriter,
+    /// V1: the CRC of the last record, which the next one chains from, in
+    /// this segment or the next.
+    chain: u32,
+    /// V1: each entry's position in the segment being written, as its index
+    /// file holds them.
+    positions: Vec<u8>,
     /// The chunk being filled, pinned so it is never evicted.
     tail: Option<Rc<Chunk>>,
     framed: Vec<u8>,
+}
+
+/// Where the segment being written stands when the writer takes it over.
+pub(crate) struct Resume {
+    pub(crate) format: Format,
+    pub(crate) record: RecordWriter,
+    pub(crate) chain: u32,
+    pub(crate) positions: Vec<u8>,
 }
 
 impl Writer {
     pub(crate) fn new(
         shared: &Rc<Shared>,
         active: AnySegment,
-        record: RecordWriter,
+        resume: Resume,
         tail: Option<Rc<Chunk>>,
     ) -> Writer {
         Writer {
             shared: Rc::downgrade(shared),
             work: shared.work.clone(),
             active: Some(active),
-            record,
+            format: resume.format,
+            record: resume.record,
+            chain: resume.chain,
+            positions: resume.positions,
             tail,
             framed: Vec::new(),
         }
@@ -73,7 +98,10 @@ impl Writer {
         match command {
             Command::Close { delete, reply } => {
                 let mut result = if shared.state.borrow().status == Status::Open {
-                    self.flush(shared).await
+                    match self.flush(shared).await {
+                        Ok(()) => self.write_index(shared).await,
+                        Err(error) => Err(error),
+                    }
                 } else {
                     Ok(())
                 };
@@ -85,7 +113,7 @@ impl Writer {
                     state.open_batch = None;
                     for command in state.commands.drain(..) {
                         match command {
-                            Command::Truncate(_, reply) | Command::Trim(_, reply) => {
+                            Command::Truncate { reply, .. } | Command::Trim(_, reply) => {
                                 reply.send(Err(Error::Closed));
                             }
                             Command::Close { reply, .. } => reply.send(Err(Error::Closed)),
@@ -103,7 +131,7 @@ impl Writer {
                 reply.send(result);
                 true
             }
-            Command::Truncate(head, reply) => {
+            Command::Truncate { head, reset, reply } => {
                 let result = match shared.state.borrow().status {
                     Status::Open => None,
                     Status::Failed => Some(Err(Error::Failed)),
@@ -113,7 +141,7 @@ impl Writer {
                     Some(result) => result,
                     None => {
                         shared.state.borrow_mut().truncating = true;
-                        let result = self.truncate(shared, head).await;
+                        let result = self.truncate(shared, head, reset).await;
                         shared.state.borrow_mut().truncating = false;
                         if let Err(error) = &result
                             && !matches!(error, Error::OutOfRange { .. })
@@ -191,6 +219,9 @@ impl Writer {
 
     /// Writes the open batch, or as much of it as fits in the segment.
     async fn write_next(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        if self.format == Format::V1 {
+            return self.write_next_v1(shared).await;
+        }
         let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
             return Ok(());
         };
@@ -227,6 +258,96 @@ impl Writer {
         self.write_batch(shared, &mut batch).await?;
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
+    }
+
+    /// Writes the open batch's entries that fit in the V1 segment, one record
+    /// each. An entry whose record doesn't fit starts the next segment.
+    async fn write_next_v1(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
+            return Ok(());
+        };
+        let mut count = self.v1_fitting(shared, &batch);
+        if count == 0 {
+            self.roll_over(shared, batch.first_offset()).await?;
+            count = self.v1_fitting(shared, &batch);
+        }
+        if count < batch.len() {
+            let rest = batch.split_off(count);
+            shared.state.borrow_mut().open_batch = Some(rest);
+        }
+        self.write_batch_v1(shared, &batch).await?;
+        shared.metrics.appended(batch.len(), batch.entry_bytes());
+        Ok(())
+    }
+
+    /// How many of the batch's first entries fit in the V1 segment, each
+    /// record ending by the segment size. At least one does in a fresh
+    /// segment, as the builder checked.
+    fn v1_fitting(&mut self, shared: &Rc<Shared>, batch: &BatchBuilder) -> usize {
+        let size = shared.options.segment_size;
+        let mut end = self.active().written();
+        let mut count = 0;
+        for entry in batch.entries() {
+            end += (v1::HEADER_SIZE + entry.len()) as u64;
+            if end > size {
+                break;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// Frames `batch` as one V1 record per entry and writes them at the end
+    /// of the segment, in one write.
+    async fn write_batch_v1(
+        &mut self,
+        shared: &Rc<Shared>,
+        batch: &BatchBuilder,
+    ) -> Result<(), Error> {
+        let first = batch.first_offset();
+        let last = batch
+            .last_offset()
+            .expect("a batch being written has entries");
+        let start = self.active().written();
+        let mut framed = std::mem::take(&mut self.framed);
+        framed.clear();
+        let mut crc = self.chain;
+        let mut positions = Vec::with_capacity(4 * batch.len());
+        let mut points = Vec::new();
+        for (entry_offset, entry) in (first..).zip(batch.entries()) {
+            let position = start + framed.len() as u64;
+            let index = u32::try_from(position).expect("a V1 segment is smaller than 4 GiB");
+            positions.extend_from_slice(&index.to_be_bytes());
+            points.push(IndexPoint {
+                first_offset: entry_offset,
+                position,
+                crc,
+            });
+            crc = v1::encode(crc, entry, &mut framed);
+        }
+        let started = shared.metrics.disk_write_duration.start();
+        let result = self.active().append(&framed, last).await;
+        if result.is_ok() {
+            shared.metrics.disk_write_duration.finish(started);
+            shared.metrics.disk_written(framed.len());
+            self.chain = crc;
+            self.positions.extend_from_slice(&positions);
+            let base = self.active().base_offset();
+            let written = self.active().written();
+            self.cache_bytes(shared, base, start, &framed);
+            let mut state = shared.state.borrow_mut();
+            if let Some(info) = state.segments.get_mut(&base) {
+                info.written = written;
+                for point in points {
+                    info.add_point(point);
+                }
+            }
+            state.head = last + 1;
+            drop(state);
+            shared.head.notify();
+        }
+        self.framed = framed;
+        Ok(result?)
     }
 
     /// Frames `batch` as one record and writes it at the end of the segment.
@@ -328,8 +449,23 @@ impl Writer {
         Some(chunk)
     }
 
-    /// Seals the segment being written and starts a new one at `base`.
-    async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
+    /// Writes the index file of the V1 segment being written, if it holds
+    /// entries. Not synced: a lost index is rebuilt from the segment.
+    async fn write_index(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        if self.format != Format::V1 || self.positions.is_empty() {
+            return Ok(());
+        }
+        let Some(base) = self.active.as_ref().map(Segment::base_offset) else {
+            return Ok(());
+        };
+        let file = v1::encode_index(&self.positions);
+        write_index_file(&v1_index_path(&shared.dir, base), file).await?;
+        Ok(())
+    }
+
+    /// Seals the segment being written, with its index in V1.
+    async fn seal_active(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        self.write_index(shared).await?;
         let mut old = self.active.take().expect("a segment being written");
         old.seal();
         if let Some(info) = shared
@@ -343,18 +479,31 @@ impl Writer {
         // Readers share the file; dropping our handle closes it once they
         // are done.
         drop(old);
+        self.positions.clear();
+        self.tail = None;
+        Ok(())
+    }
+
+    /// Seals the segment being written and starts a new one at `base`.
+    async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
+        self.seal_active(shared).await?;
         let result = self.start_segment(shared, base).await;
         shared.files_changed();
         result
     }
 
-    /// Creates the segment being written at `base`, reusing a spare file
-    /// when one is kept.
+    /// Creates the segment being written at `base`, in the log's format,
+    /// reusing a V2 spare file when one is kept. A V1 segment chains from
+    /// `chain`.
     async fn start_segment(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
         let dir = shared.dir.clone();
+        let format = shared.options.format;
         let mut spare = None;
         loop {
-            let candidate = shared.state.borrow_mut().spares.pop();
+            let candidate = match format {
+                Format::V1 => None,
+                Format::V2 => shared.state.borrow_mut().spares.pop(),
+            };
             let Some(candidate) = candidate else {
                 break;
             };
@@ -364,58 +513,61 @@ impl Writer {
                 compio::fs::remove_file(spare_path(&dir, candidate)).await?;
                 continue;
             }
-            spare = Some(candidate);
+            spare = Some(spare_path(&dir, candidate));
             break;
         }
         let segment = AnySegment::create(
             &dir,
+            &format.segment_path(&dir, base),
             base,
-            shared.options.segment_size,
+            format.file_len(shared.options.segment_size),
             shared.direct,
             shared.options.sync,
-            spare,
+            spare.as_deref(),
         )
         .await?;
-        shared.state.borrow_mut().segments.insert(
-            base,
-            SegmentInfo {
-                reader: Some(segment.reader()),
-                written: 0,
-                active: true,
-                index: Vec::new(),
-            },
-        );
+        let mut info = SegmentInfo::sealed(format);
+        info.reader = Some(segment.reader());
+        info.active = true;
+        shared.state.borrow_mut().segments.insert(base, info);
         self.record = RecordWriter::new(log_number(base));
+        self.format = format;
+        self.positions.clear();
         self.active = Some(segment);
         self.tail = None;
         Ok(())
     }
 
     /// Removes the segments from `base` on (or after it, without
-    /// `including`), with their cached chunks.
+    /// `including`), with their cached chunks. A V1 segment's index goes
+    /// first.
     async fn remove_segments(
         &mut self,
         shared: &Rc<Shared>,
         base: u64,
         including: bool,
     ) -> Result<(), Error> {
-        let bases: Vec<u64> = {
+        let bases: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
             state
                 .segments
                 .range(base..)
-                .map(|(base, _)| *base)
-                .filter(|candidate| including || *candidate != base)
+                .map(|(base, info)| (*base, info.format))
+                .filter(|(candidate, _)| including || *candidate != base)
                 .collect()
         };
-        for base in &bases {
+        for (base, format) in &bases {
             if self.active.as_ref().map(Segment::base_offset) == Some(*base) {
                 self.active = None;
                 self.tail = None;
+                self.positions.clear();
             }
             shared.state.borrow_mut().segments.remove(base);
             shared.cache.borrow_mut().remove_segment(*base);
-            compio::fs::remove_file(segment_path(&shared.dir, *base)).await?;
+            if *format == Format::V1 {
+                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
+            }
+            compio::fs::remove_file(format.segment_path(&shared.dir, *base)).await?;
         }
         if !bases.is_empty() {
             self.sync_dir(shared).await?;
@@ -423,37 +575,48 @@ impl Writer {
         Ok(())
     }
 
-    async fn truncate(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+    /// Makes `new_head` the next offset. With `reset`, empties the log at any
+    /// `new_head`, a V1 chain starting from that CRC.
+    async fn truncate(
+        &mut self,
+        shared: &Rc<Shared>,
+        new_head: u64,
+        reset: Option<u32>,
+    ) -> Result<(), Error> {
         self.flush(shared).await?;
         let (head, first) = {
             let state = shared.state.borrow();
             (state.head, state.first_offset)
         };
-        if new_head > head {
-            return Err(Error::OutOfRange { head });
-        }
-        if new_head == head {
-            return Ok(());
-        }
-        if new_head <= first {
-            self.remove_segments(shared, 0, true).await?;
-            self.start_segment(shared, new_head).await?;
-            shared.state.borrow_mut().first_offset = new_head;
+        if let Some(seed) = reset {
+            self.clear(shared, new_head, seed).await?;
         } else {
-            let base = {
-                let state = shared.state.borrow();
-                *state
-                    .segments
-                    .range(..=new_head)
-                    .next_back()
-                    .expect("a segment holds every offset from the first")
-                    .0
-            };
-            if base == new_head {
-                self.remove_segments(shared, base, true).await?;
-                self.start_segment(shared, new_head).await?;
+            if new_head > head {
+                return Err(Error::OutOfRange { head });
+            }
+            if new_head == head {
+                return Ok(());
+            }
+            if new_head <= first {
+                self.clear(shared, new_head, 0).await?;
             } else {
-                self.cut_segment(shared, base, new_head).await?;
+                let (base, format) = {
+                    let state = shared.state.borrow();
+                    let (base, info) = state
+                        .segments
+                        .range(..=new_head)
+                        .next_back()
+                        .expect("a segment holds every offset from the first");
+                    (*base, info.format)
+                };
+                if format == Format::V1 {
+                    self.cut_v1(shared, new_head).await?;
+                } else if base == new_head {
+                    self.remove_segments(shared, base, true).await?;
+                    self.start_segment(shared, new_head).await?;
+                } else {
+                    self.cut_segment(shared, base, new_head).await?;
+                }
             }
         }
         let mut state = shared.state.borrow_mut();
@@ -462,6 +625,156 @@ impl Writer {
         state.open_batch = None;
         state.head = new_head;
         state.next_offset = new_head;
+        Ok(())
+    }
+
+    /// Removes every segment and starts the log at `head`, a V1 chain from
+    /// `seed`.
+    async fn clear(&mut self, shared: &Rc<Shared>, head: u64, seed: u32) -> Result<(), Error> {
+        self.remove_segments(shared, 0, true).await?;
+        self.chain = seed;
+        self.start_segment(shared, head).await?;
+        shared.state.borrow_mut().first_offset = head;
+        Ok(())
+    }
+
+    /// Truncates so that `new_head` is next, where `new_head - 1` is in a V1
+    /// segment: removes the segments after that one, zeroes it after the
+    /// record of `new_head - 1` and continues writing it, chaining from that
+    /// record's CRC. A log that writes V2 seals it again and starts a V2
+    /// segment at `new_head`.
+    async fn cut_v1(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+        let options = &shared.options;
+        let last = new_head - 1;
+        let (base, reader) = {
+            let state = shared.state.borrow();
+            let (base, info) = state
+                .segments
+                .range(..=last)
+                .next_back()
+                .expect("a segment holds every offset from the first");
+            (*base, info.reader.clone())
+        };
+        let path = Format::V1.segment_path(&shared.dir, base);
+        let reader = match reader {
+            Some(reader) => reader,
+            None => SegmentReader::open(&path, shared.direct).await?,
+        };
+        let corrupt = |position| Error::Corrupt {
+            segment: base,
+            position,
+        };
+        let active = self.active.as_ref().map(Segment::base_offset) == Some(base);
+        // The record of `last`, the entries' positions up to it, and where
+        // the data ends now.
+        let (record, positions, old_end) = if active {
+            let entry = usize::try_from(last - base).expect("an entry count");
+            let at = v1::index_position(&self.positions, entry).ok_or(corrupt(0))?;
+            let mut scanner =
+                V1Scanner::new(reader, options.chunk_size, u64::MAX, at.into(), last, 0);
+            let V1Scan::Record(record) = scanner.next().await? else {
+                return Err(corrupt(at.into()));
+            };
+            let (reads, bytes) = scanner.reads();
+            shared.metrics.disk_read(reads, bytes);
+            let mut positions = std::mem::take(&mut self.positions);
+            positions.truncate(4 * (entry + 1));
+            (record, positions, self.active().written())
+        } else {
+            let limit = reader.file_len().await?;
+            let mut scanner = V1Scanner::new(reader, options.chunk_size, limit, 0, base, 0);
+            let mut positions = Vec::new();
+            let mut found = None;
+            loop {
+                match scanner.next().await? {
+                    V1Scan::Record(record) if record.offset <= last => {
+                        let at = u32::try_from(record.position).map_err(|_| corrupt(0))?;
+                        positions.extend_from_slice(&at.to_be_bytes());
+                        found = Some(record);
+                    }
+                    V1Scan::Record(_) => {}
+                    V1Scan::End | V1Scan::Bad => break,
+                }
+            }
+            let record = found
+                .filter(|record| record.offset == last)
+                .ok_or(corrupt(scanner.position()))?;
+            let (reads, bytes) = scanner.reads();
+            shared.metrics.disk_read(reads, bytes);
+            (record, positions, scanner.position())
+        };
+        let cut = record.end();
+
+        self.remove_segments(shared, base, false).await?;
+        let mut segment = match self.active.take() {
+            Some(active) if active.base_offset() == base => active,
+            _ => {
+                remove_file_if_exists(&v1_index_path(&shared.dir, base)).await?;
+                AnySegment::open(
+                    &path,
+                    base,
+                    Format::V1.file_len(options.segment_size),
+                    shared.direct,
+                    options.sync,
+                )
+                .await?
+            }
+        };
+        let zeros = usize::try_from(old_end.saturating_sub(cut)).expect("inside a segment");
+        segment.truncate(cut, zeros, Some(last)).await?;
+        self.chain = record.crc;
+        self.positions = positions;
+        self.format = Format::V1;
+        self.reopen_at(shared, &segment, base, cut).await?;
+        self.active = Some(segment);
+        if options.format == Format::V2 {
+            self.seal_active(shared).await?;
+            self.start_segment(shared, new_head).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes the segment with `base`, cut at `position`, the one being
+    /// written: its state, its cached chunks, and the chunk the cut falls
+    /// in, read back so the writer can fill it.
+    async fn reopen_at(
+        &mut self,
+        shared: &Rc<Shared>,
+        segment: &AnySegment,
+        base: u64,
+        position: u64,
+    ) -> Result<(), Error> {
+        let options = &shared.options;
+        let chunk_size = options.chunk_size as u64;
+        shared
+            .cache
+            .borrow_mut()
+            .remove_from(base, position / chunk_size);
+        {
+            let mut state = shared.state.borrow_mut();
+            let info = state
+                .segments
+                .get_mut(&base)
+                .expect("the segment being cut");
+            info.active = true;
+            info.written = position;
+            info.reader = Some(segment.reader());
+            info.index.retain(|point| point.position < position);
+        }
+        self.tail = None;
+        let index = position / chunk_size;
+        let in_chunk = usize::try_from(position % chunk_size).expect("inside a chunk");
+        if in_chunk > 0 {
+            let mut bytes = segment
+                .reader()
+                .read(index * chunk_size, options.chunk_size)
+                .await?;
+            shared.metrics.disk_read(1, bytes.len() as u64);
+            bytes.truncate(in_chunk);
+            let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes));
+            let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
+            self.tail = Some(chunk);
+        }
         Ok(())
     }
 
@@ -486,10 +799,7 @@ impl Writer {
         };
         let reader = match reader {
             Some(reader) => reader,
-            None => {
-                fanwal_segment::SegmentReader::open(&segment_path(&shared.dir, base), shared.direct)
-                    .await?
-            }
+            None => SegmentReader::open(&segment_path(&shared.dir, base), shared.direct).await?,
         };
         let mut scanner = Scanner::new(
             reader,
@@ -530,7 +840,7 @@ impl Writer {
             Some(active) if active.base_offset() == base => active,
             _ => {
                 AnySegment::open(
-                    &shared.dir,
+                    &segment_path(&shared.dir, base),
                     base,
                     options.segment_size,
                     shared.direct,
@@ -540,40 +850,16 @@ impl Writer {
             }
         };
         let last = cut.first_offset.checked_sub(1).filter(|last| *last >= base);
-        segment.truncate(cut.position, last).await?;
+        segment
+            .truncate(cut.position, end_marker_len(cut.position), last)
+            .await?;
         self.record = RecordWriter::resume(log_number(base), cut.position, cut.crc);
-        let chunk_size = options.chunk_size as u64;
-        shared
-            .cache
-            .borrow_mut()
-            .remove_from(base, cut.position / chunk_size);
+        self.format = Format::V2;
+        self.reopen_at(shared, &segment, base, cut.position).await?;
         {
             let mut state = shared.state.borrow_mut();
-            let info = state
-                .segments
-                .get_mut(&base)
-                .expect("the segment being cut");
-            info.active = true;
-            info.written = cut.position;
-            info.reader = Some(segment.reader());
-            info.index.retain(|point| point.position < cut.position);
             state.head = cut.first_offset;
             state.next_offset = cut.first_offset;
-        }
-        self.tail = None;
-        // The chunk the cut falls in, read back so the writer can fill it.
-        let index = cut.position / chunk_size;
-        let in_chunk = usize::try_from(cut.position % chunk_size).expect("inside a chunk");
-        if in_chunk > 0 {
-            let mut bytes = segment
-                .reader()
-                .read(index * chunk_size, options.chunk_size)
-                .await?;
-            shared.metrics.disk_read(1, bytes.len() as u64);
-            bytes.truncate(in_chunk);
-            let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes));
-            let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
-            self.tail = Some(chunk);
         }
         self.active = Some(segment);
         if !kept.is_empty() {
@@ -586,9 +872,10 @@ impl Writer {
         Ok(())
     }
 
-    /// Deletes the sealed segments whose entries are all below `before`.
+    /// Deletes the sealed segments whose entries are all below `before`. A
+    /// V1 segment's index goes first; V1 files are never kept as spares.
     async fn trim(&mut self, shared: &Rc<Shared>, before: u64) -> Result<(), Error> {
-        let victims: Vec<u64> = {
+        let victims: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
             state
                 .segments
@@ -599,20 +886,23 @@ impl Writer {
                             .next_segment(**base)
                             .is_some_and(|next| next <= before)
                 })
-                .map(|(base, _)| *base)
+                .map(|(base, info)| (*base, info.format))
                 .collect()
         };
         if victims.is_empty() {
             return Ok(());
         }
-        for base in &victims {
+        for (base, format) in &victims {
             let keep = {
                 let mut state = shared.state.borrow_mut();
                 state.segments.remove(base);
-                state.spares.len() < shared.options.recycle_segments
+                *format == Format::V2 && state.spares.len() < shared.options.recycle_segments
             };
             shared.cache.borrow_mut().remove_segment(*base);
-            let path = segment_path(&shared.dir, *base);
+            let path = format.segment_path(&shared.dir, *base);
+            if *format == Format::V1 {
+                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
+            }
             if keep {
                 compio::fs::rename(&path, spare_path(&shared.dir, *base)).await?;
                 shared.state.borrow_mut().spares.push(*base);

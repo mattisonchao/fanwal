@@ -30,8 +30,9 @@ pub use buffered::BufferedSegment;
 pub use direct::{AlignedBuf, DirectSegment, PAGE_SIZE};
 pub use error::SegmentError;
 pub use file::{
-    FileName, list_dir, parse_file_name, remove_dir_all, segment_path, spare_path, sync_dir,
+    FileName, list_dir, parse_file_name, read_index_file, remove_dir_all, remove_file_if_exists,
+    segment_path, spare_path, sync_dir, v1_index_path, v1_segment_path, write_index_file,
 };
 pub use io_mode::{IoMode, resolve_io_mode};
 pub use reader::SegmentReader;
-pub use segment::{Segment, SegmentKind};
+pub use segment::{Segment, SegmentKind, end_marker_len};

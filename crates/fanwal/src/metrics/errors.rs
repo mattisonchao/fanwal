@@ -4,7 +4,7 @@ use crate::metrics::{Counter, Meter};
 
 /// The values of `error.type`, one for each kind of [`Error`]: a short,
 /// fixed set, as OpenTelemetry asks of it.
-const ERROR_TYPES: [&str; 9] = [
+const ERROR_TYPES: [&str; 10] = [
     "trimmed",
     "out_of_range",
     "entry_too_large",
@@ -14,6 +14,7 @@ const ERROR_TYPES: [&str; 9] = [
     "invalid_option",
     "corrupt",
     "io",
+    "unsupported_format",
 ];
 
 /// Where `error`'s kind is in [`ERROR_TYPES`].
@@ -28,6 +29,7 @@ fn error_type(error: &Error) -> usize {
         Error::InvalidOption { .. } => 6,
         Error::Corrupt { .. } => 7,
         Error::Io(_) => 8,
+        Error::UnsupportedFormat { .. } => 9,
     }
 }
 

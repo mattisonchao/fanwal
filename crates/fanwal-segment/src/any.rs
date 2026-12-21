@@ -5,7 +5,7 @@ use compio::fs::File;
 use crate::buffered::BufferedSegment;
 use crate::direct::DirectSegment;
 use crate::error::SegmentError;
-use crate::file::{open_segment_file, segment_path, spare_path, sync_dir};
+use crate::file::{open_segment_file, sync_dir};
 use crate::reader::SegmentReader;
 use crate::segment::{Segment, SegmentKind};
 
@@ -24,49 +24,50 @@ pub enum AnySegment {
 }
 
 impl AnySegment {
-    /// Creates the segment whose first entry is `base` in `dir`, `size`
-    /// bytes long, and makes its name durable. With `spare`, the spare that
-    /// was the segment with that base is renamed and reused instead.
+    /// Creates the segment file at `path` in `dir`, whose first entry is
+    /// `base`, at least `len` bytes long (zeros), and makes its name durable.
+    /// With `spare`, that file is renamed to `path` and reused instead.
     ///
     /// # Errors
     ///
     /// When the file system fails.
     pub async fn create(
         dir: &Path,
+        path: &Path,
         base: u64,
-        size: u64,
+        len: u64,
         direct: bool,
         sync: bool,
-        spare: Option<u64>,
+        spare: Option<&Path>,
     ) -> Result<AnySegment, SegmentError> {
-        let path = segment_path(dir, base);
         if let Some(old) = spare {
-            compio::fs::rename(spare_path(dir, old), &path).await?;
+            compio::fs::rename(old, path).await?;
         }
-        let file = open_segment_file(&path, true, direct, sync).await?;
-        if file.metadata().await?.len() < size {
-            file.set_len(size).await?;
+        let file = open_segment_file(path, true, direct, sync).await?;
+        if file.metadata().await?.len() < len {
+            file.set_len(len).await?;
         }
         sync_dir(dir).await?;
         Ok(AnySegment::from_file(file, base, direct, sync))
     }
 
-    /// Opens the existing segment whose first entry is `base`, to recover it
-    /// and append to it. A file shorter than `size` is extended.
+    /// Opens the existing segment file at `path`, whose first entry is
+    /// `base`, to recover it and append to it. A file shorter than `len` is
+    /// extended with zeros.
     ///
     /// # Errors
     ///
     /// When the file system fails.
     pub async fn open(
-        dir: &Path,
+        path: &Path,
         base: u64,
-        size: u64,
+        len: u64,
         direct: bool,
         sync: bool,
     ) -> Result<AnySegment, SegmentError> {
-        let file = open_segment_file(&segment_path(dir, base), false, direct, sync).await?;
-        if file.metadata().await?.len() < size {
-            file.set_len(size).await?;
+        let file = open_segment_file(path, false, direct, sync).await?;
+        if file.metadata().await?.len() < len {
+            file.set_len(len).await?;
             file.sync_all().await?;
         }
         Ok(AnySegment::from_file(file, base, direct, sync))
@@ -138,11 +139,12 @@ impl Segment for AnySegment {
     async fn truncate(
         &mut self,
         position: u64,
+        zeros: usize,
         last_offset: Option<u64>,
     ) -> Result<(), SegmentError> {
         match self {
-            AnySegment::Direct(segment) => segment.truncate(position, last_offset).await,
-            AnySegment::Buffered(segment) => segment.truncate(position, last_offset).await,
+            AnySegment::Direct(segment) => segment.truncate(position, zeros, last_offset).await,
+            AnySegment::Buffered(segment) => segment.truncate(position, zeros, last_offset).await,
         }
     }
 

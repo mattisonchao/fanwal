@@ -5,23 +5,33 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey};
-use fanwal_codec::{RecordWriter, decode_batch, log_number};
+use fanwal_codec::v1;
 use fanwal_segment::{
-    AnySegment, FileName, Segment, list_dir, parse_file_name, resolve_io_mode, spare_path,
+    FileName, Segment, list_dir, parse_file_name, remove_file_if_exists, resolve_io_mode,
+    spare_path, sync_dir, v1_index_path, write_index_file,
 };
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::Options;
+use crate::log::recover::{Recovered, SealedError, load_sealed_v1, recover_v1, recover_v2};
+use crate::log::{Format, Options};
 use crate::metrics::{LogCache, LogMetrics, Meter};
-use crate::read::Scanner;
 use crate::state::Signal;
-use crate::state::{IndexPoint, SegmentInfo, Shared, State, Status};
+use crate::state::{SegmentInfo, Shared, State, Status};
 use crate::write::Writer;
 
-/// Opens the log in `dir`: finds its segments, scans the last one to find
-/// where the data ends, warms the cache with what it read, and starts the
-/// writer coroutine.
+/// The segment files found in a log's directory, by base offset.
+#[derive(Default)]
+struct Listing {
+    v1: Vec<u64>,
+    v2: Vec<u64>,
+    spares: Vec<u64>,
+}
+
+/// Opens the log in `dir`: finds its segments, reads the sealed V1
+/// segments' indexes, scans the last segment to find where the data ends,
+/// moves a V1 log to V2 when asked, warms the cache with what it read, and
+/// starts the writer coroutine.
 pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     if compio::runtime::Runtime::try_current().is_none() {
         return Err(Error::NoRuntime);
@@ -33,95 +43,119 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     compio::fs::create_dir_all(&dir).await?;
     let direct = resolve_io_mode(&dir, options.io_mode).await?;
 
-    let mut bases = Vec::new();
-    let mut spares = Vec::new();
+    let mut listing = Listing::default();
     for name in list_dir(&dir).await? {
-        match name.to_str().and_then(parse_file_name) {
-            Some(FileName::Segment(base)) => bases.push(base),
-            Some(FileName::Spare(base)) => spares.push(base),
-            None => {}
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        match parse_file_name(name) {
+            Some(FileName::Segment(base)) => listing.v2.push(base),
+            Some(FileName::Spare(base)) => listing.spares.push(base),
+            Some(FileName::V1Segment(base)) => listing.v1.push(base),
+            Some(FileName::BeforeV1(_)) => {
+                return Err(Error::UnsupportedFormat {
+                    file: dir.join(name),
+                });
+            }
+            Some(FileName::V1Index(_)) | None => {}
         }
     }
-    bases.sort_unstable();
-    spares.sort_unstable();
-    while spares.len() > options.recycle_segments {
-        let base = spares.pop().expect("more spares than kept");
+    if options.format == Format::V1 && !(listing.v2.is_empty() && listing.spares.is_empty()) {
+        return Err(Error::InvalidOption {
+            name: "format",
+            reason: format!(
+                "{} holds V2 segments, and a log never goes back from V2 to V1",
+                dir.display()
+            ),
+        });
+    }
+    listing.v1.sort_unstable();
+    listing.v2.sort_unstable();
+    listing.spares.sort_unstable();
+    while listing.spares.len() > options.recycle_segments {
+        let base = listing.spares.pop().expect("more spares than kept");
         compio::fs::remove_file(spare_path(&dir, base)).await?;
     }
 
-    let chunk_size = options.chunk_size;
-    let chunk_size_u64 = options.chunk_size_u64();
-    let (mut segment, created) = match bases.last() {
-        Some(last) => (
-            AnySegment::open(&dir, *last, options.segment_size, direct, options.sync).await?,
-            false,
-        ),
-        None => (
-            AnySegment::create(&dir, 0, options.segment_size, direct, options.sync, None).await?,
-            true,
-        ),
-    };
-    let base = segment.base_offset();
-    let first_offset = bases.first().copied().unwrap_or(base);
-
-    // Scan the last segment to its end.
-    let mut info = SegmentInfo {
-        reader: Some(segment.reader()),
-        written: 0,
-        active: true,
-        index: Vec::new(),
-    };
-    let mut last_offset = None;
-    let mut kept = VecDeque::new();
-    let mut end = (0, IndexPoint::start(base).crc);
-    if !created {
-        let keep = (options.memory_limit / chunk_size).max(2);
-        let mut scanner = Scanner::new(
-            segment.reader(),
-            base,
-            chunk_size,
-            options.segment_size,
-            IndexPoint::start(base),
-            keep,
-        );
-        let mut expected = base;
-        while let Some(record) = scanner.next_record().await? {
-            let corrupt = Error::Corrupt {
-                segment: base,
-                position: record.start.position,
-            };
-            let batch = decode_batch(&record.payload).map_err(|_| corrupt)?;
-            if batch.first_offset != expected || batch.entries.is_empty() {
-                return Err(Error::Corrupt {
-                    segment: base,
-                    position: record.start.position,
-                });
-            }
-            let mut point = record.start;
-            point.first_offset = batch.first_offset;
-            info.add_point(point);
-            expected = batch.first_offset + batch.entries.len() as u64;
-            last_offset = Some(expected - 1);
-        }
-        end = scanner.end();
-        kept = scanner.take_kept();
-        let (reads, bytes) = scanner.reads();
-        metrics.disk_read(reads, bytes);
-    }
-    let written = end.0;
-    segment.restore(written, last_offset).await?;
-    info.written = written;
-    let head = last_offset.map_or(base, |last| last + 1);
-
     let mut segments = BTreeMap::new();
-    for other in bases.iter().filter(|other| **other != base) {
-        segments.insert(*other, SegmentInfo::sealed());
+    let mut tail = if let Some(last) = listing.v2.last() {
+        recover_v2(&dir, *last, true, &options, direct, &metrics).await?
+    } else if listing.v1.is_empty() {
+        match options.format {
+            Format::V1 => recover_v1(&dir, 0, 0, false, &options, direct, &metrics).await?,
+            Format::V2 => recover_v2(&dir, 0, false, &options, direct, &metrics).await?,
+        }
+    } else {
+        // The last V1 segment is the one being written. The one before it
+        // seeds its chain; when that one holds no entry, the last one was
+        // never acknowledged either and goes.
+        let mut seed = 0;
+        while listing.v1.len() > 1 {
+            let last = listing.v1[listing.v1.len() - 1];
+            let before = listing.v1[listing.v1.len() - 2];
+            match load_sealed_v1(&dir, before, &options, direct, &metrics).await {
+                Ok(sealed) => {
+                    seed = sealed.last_crc;
+                    segments.insert(before, sealed.info);
+                    break;
+                }
+                Err(SealedError::Empty) => {
+                    remove_file_if_exists(&v1_index_path(&dir, last)).await?;
+                    compio::fs::remove_file(Format::V1.segment_path(&dir, last)).await?;
+                    sync_dir(&dir).await?;
+                    listing.v1.pop();
+                }
+                Err(SealedError::Failed(error)) => return Err(error),
+            }
+        }
+        let last = *listing.v1.last().expect("a V1 segment");
+        listing.v1.pop();
+        recover_v1(&dir, last, seed, true, &options, direct, &metrics).await?
+    };
+
+    // The other sealed V1 segments; one that can't be read stays listed and
+    // fails the reads that reach it.
+    for base in &listing.v1 {
+        if segments.contains_key(base) {
+            continue;
+        }
+        let info = match load_sealed_v1(&dir, *base, &options, direct, &metrics).await {
+            Ok(sealed) => sealed.info,
+            Err(_) => {
+                let mut info = SegmentInfo::sealed(Format::V1);
+                info.damaged = true;
+                info
+            }
+        };
+        segments.insert(*base, info);
     }
+    let tail_base = tail.segment.base_offset();
+    for base in listing.v2.iter().filter(|base| **base != tail_base) {
+        segments.insert(*base, SegmentInfo::sealed(Format::V2));
+    }
+
+    if options.format == Format::V2 && tail.resume.format == Format::V1 {
+        tail = migrate(&dir, tail, &mut segments, &options, direct, &metrics).await?;
+    }
+
+    let base = tail.segment.base_offset();
+    let head = tail.head();
+    let written = tail.info.written;
+    let first_offset = segments.keys().next().copied().unwrap_or(base).min(base);
+    let Recovered {
+        segment,
+        info,
+        kept,
+        resume,
+        ..
+    } = tail;
     segments.insert(base, info);
 
+    let chunk_size = options.chunk_size;
+    let chunk_size_u64 = options.chunk_size_u64();
     let mut cache = LogCache::new(&meter, options.memory_limit, options.cursor_ttl);
     let now = Instant::now();
-    let mut tail = None;
+    let mut tail_chunk = None;
     let tail_index = written / chunk_size_u64;
     let tail_partial = written % chunk_size_u64 != 0;
     for (index, mut bytes) in kept {
@@ -138,19 +172,18 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             now,
         );
         if tail_partial && index == tail_index {
-            tail = Some(chunk);
+            tail_chunk = Some(chunk);
         }
     }
-    if tail_partial && tail.is_none() {
+    if tail_partial && tail_chunk.is_none() {
         let start = tail_index * chunk_size_u64;
         let mut bytes = segment.reader().read(start, chunk_size).await?;
         metrics.disk_read(1, bytes.len() as u64);
         bytes.truncate(usize::try_from(written - start).expect("inside a chunk"));
         let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, tail_index), bytes));
-        tail = Some(cache.insert(chunk, now));
+        tail_chunk = Some(cache.insert(chunk, now));
     }
 
-    let record = RecordWriter::resume(log_number(base), written, end.1);
     let shared = Rc::new(Shared {
         dir,
         options,
@@ -162,7 +195,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             next_offset: head,
             open_batch: None,
             segments,
-            spares,
+            spares: listing.spares,
             commands: VecDeque::new(),
             generation: 0,
             ended_heads: Vec::new(),
@@ -176,9 +209,49 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         task: RefCell::new(None),
     });
     shared.files_changed();
-    let writer = Writer::new(&shared, segment, record, tail);
+    let writer = Writer::new(&shared, segment, resume, tail_chunk);
     let task = compio::runtime::spawn(writer.run());
     *shared.task.borrow_mut() = Some(task);
     shared.metrics.recovery_duration.finish(started);
     Ok(Log::new(shared))
+}
+
+/// Moves a log whose last segment is V1 to V2: seals that segment (writes
+/// its index; one with no entry is removed) and starts a V2 segment at the
+/// head. The V1 segments stay readable until trimmed.
+async fn migrate(
+    dir: &std::path::Path,
+    tail: Recovered,
+    segments: &mut BTreeMap<u64, SegmentInfo>,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<Recovered, Error> {
+    let head = tail.head();
+    let base = tail.segment.base_offset();
+    let Recovered {
+        mut segment,
+        mut info,
+        last_offset,
+        resume,
+        ..
+    } = tail;
+    segment.seal();
+    if last_offset.is_some() {
+        write_index_file(
+            &v1_index_path(dir, base),
+            v1::encode_index(&resume.positions),
+        )
+        .await?;
+        info.active = false;
+        segments.insert(base, info);
+        drop(segment);
+    } else {
+        // Its reader shares the file; dropping both closes it.
+        drop(info);
+        drop(segment);
+        remove_file_if_exists(&v1_index_path(dir, base)).await?;
+        compio::fs::remove_file(Format::V1.segment_path(dir, base)).await?;
+    }
+    recover_v2(dir, head, false, options, direct, metrics).await
 }

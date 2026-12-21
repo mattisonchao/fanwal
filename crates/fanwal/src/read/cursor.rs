@@ -6,12 +6,14 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey, CursorSlot};
+use fanwal_codec::v1;
 use fanwal_codec::{
     End, FragmentKind, HEADER_SIZE, RecordAssembler, Step, chain_seed, decode_batch, log_number,
     next_fragment,
 };
 
 use crate::error::Error;
+use crate::log::Format;
 use crate::read::Entry;
 use crate::read::{LoadSlot, prefetch, start_load};
 use crate::state::{IndexPoint, Pending, Shared, Status, Storage};
@@ -33,8 +35,18 @@ pub struct Cursor {
     generation: u64,
     assembler: RecordAssembler,
     record_start: Option<IndexPoint>,
+    /// A V1 record being copied together across chunks.
+    joining: Option<Joining>,
     waiting: Option<Rc<LoadSlot>>,
     budget: u32,
+}
+
+/// A V1 record that runs past its chunk, copied as the chunks come.
+struct Joining {
+    start: IndexPoint,
+    /// The record's size, header included.
+    size: usize,
+    bytes: Vec<u8>,
 }
 
 /// Where the next fragment is.
@@ -43,6 +55,8 @@ struct Place {
     segment: u64,
     position: u64,
     crc: u32,
+    /// The offset of the record there; V1 only.
+    offset: u64,
 }
 
 impl Cursor {
@@ -60,6 +74,7 @@ impl Cursor {
             generation,
             assembler: RecordAssembler::new(),
             record_start: None,
+            joining: None,
             waiting: None,
             budget: 0,
         }
@@ -149,6 +164,7 @@ impl Cursor {
         self.slot.set_chunk(None);
         self.assembler.clear();
         self.record_start = None;
+        self.joining = None;
         self.waiting = None;
     }
 
@@ -161,7 +177,14 @@ impl Cursor {
             let range = at
                 .and_then(|at| usize::try_from(at).ok())
                 .and_then(|at| pending.entries.get(at));
-            range.map(|range| Entry::new(self.next_offset, pending.storage.clone(), range.clone()))
+            range.map(|range| {
+                Entry::new(
+                    self.next_offset,
+                    pending.storage.clone(),
+                    range.clone(),
+                    pending.checksum,
+                )
+            })
         };
         match entry {
             Some(entry) => {
@@ -188,11 +211,12 @@ impl Cursor {
             })?;
         let point = info
             .point_for(self.next_offset)
-            .unwrap_or_else(|| IndexPoint::start(*base));
+            .unwrap_or_else(|| info.start(*base));
         Ok(Place {
             segment: *base,
             position: point.position,
             crc: point.crc,
+            offset: point.first_offset,
         })
     }
 
@@ -211,10 +235,11 @@ impl Cursor {
                     place
                 }
             };
-            let written = {
+            let (written, format) = {
                 let state = self.shared.state.borrow();
                 // Past its segment: on to the next one.
                 if !self.assembler.is_partial()
+                    && self.joining.is_none()
                     && let Some(next) = state.next_segment(place.segment)
                     && self.next_offset >= next
                 {
@@ -222,12 +247,19 @@ impl Cursor {
                         segment: next,
                         position: 0,
                         crc: chain_seed(log_number(next)),
+                        offset: next,
                     });
                     self.slot.set_chunk(None);
                     continue;
                 }
                 match state.segments.get(&place.segment) {
-                    Some(info) => info.active.then_some(info.written),
+                    Some(info) if info.damaged => {
+                        return Poll::Ready(Err(Error::Corrupt {
+                            segment: place.segment,
+                            position: 0,
+                        }));
+                    }
+                    Some(info) => (info.active.then_some(info.written), info.format),
                     None => {
                         // Its segment was trimmed or truncated away.
                         drop(state);
@@ -256,6 +288,12 @@ impl Cursor {
                 let durable =
                     usize::try_from(written.saturating_sub(chunk_start)).unwrap_or(usize::MAX);
                 valid = valid.min(durable);
+            }
+            if format == Format::V1 {
+                match self.step_v1(place, &chunk, chunk_start, valid, written) {
+                    Some(result) => return Poll::Ready(result),
+                    None => continue,
+                }
             }
             let bytes = chunk.bytes().get(in_chunk..valid).unwrap_or_default();
             match next_fragment(bytes, place.position, place.crc, log_number(place.segment)) {
@@ -326,6 +364,149 @@ impl Cursor {
         }
     }
 
+    /// Reads the V1 record at `place` from `chunk`, whose valid bytes end at
+    /// `valid`, into the slot. `None` to go on reading: the record continues
+    /// in the next chunk, or the chunk was stale and is read again.
+    fn step_v1(
+        &mut self,
+        mut place: Place,
+        chunk: &Rc<Chunk>,
+        chunk_start: u64,
+        valid: usize,
+        written: Option<u64>,
+    ) -> Option<Result<(), Error>> {
+        let chunk_size = self.shared.options.chunk_size;
+        let in_chunk = usize::try_from(place.position - chunk_start).expect("inside a chunk");
+        let bytes = chunk.bytes().get(in_chunk..valid).unwrap_or_default();
+        let runs_to_chunk_end = valid == chunk_size;
+        let corrupt = |position: u64| {
+            Some(Err(Error::Corrupt {
+                segment: place.segment,
+                position,
+            }))
+        };
+        if let Some(joining) = &mut self.joining {
+            let take = (joining.size - joining.bytes.len()).min(bytes.len());
+            joining.bytes.extend_from_slice(&bytes[..take]);
+            place.position += take as u64;
+            self.place = Some(place);
+            if joining.bytes.len() < joining.size {
+                if take == bytes.len() && runs_to_chunk_end {
+                    return None;
+                }
+                return self.stale_chunk(&place, chunk, chunk_start, written);
+            }
+            if let v1::Step::Continues(size) = v1::next_record(&joining.bytes)
+                && size > joining.size
+            {
+                // The header was what crossed; now its size is known.
+                joining.size = size;
+                return None;
+            }
+            let joining = self.joining.take().expect("a record being joined");
+            let (crc, len) = match v1::next_record(&joining.bytes) {
+                v1::Step::Record(record) => (record.crc, record.payload.len()),
+                _ => return corrupt(joining.start.position),
+            };
+            place.offset += 1;
+            self.place = Some(place);
+            let storage = Storage::Owned(Rc::from(joining.bytes));
+            self.set_v1_record(place.segment, joining.start, storage, 0, len, crc);
+            return Some(Ok(()));
+        }
+        match v1::next_record(bytes) {
+            v1::Step::Record(record) => {
+                let start = IndexPoint {
+                    first_offset: place.offset,
+                    position: place.position,
+                    crc: record.previous,
+                };
+                let (crc, len, size) = (record.crc, record.payload.len(), record.size);
+                place.position += size as u64;
+                place.offset += 1;
+                self.place = Some(place);
+                let storage = Storage::Chunk(chunk.clone());
+                self.set_v1_record(place.segment, start, storage, in_chunk, len, crc);
+                Some(Ok(()))
+            }
+            v1::Step::Continues(size) if runs_to_chunk_end => {
+                // The header can be cut too; its previous CRC is read once
+                // the record is whole.
+                self.joining = Some(Joining {
+                    start: IndexPoint {
+                        first_offset: place.offset,
+                        position: place.position,
+                        crc: 0,
+                    },
+                    size,
+                    bytes: bytes.to_vec(),
+                });
+                place.position += bytes.len() as u64;
+                self.place = Some(place);
+                None
+            }
+            v1::Step::Continues(_) => self.stale_chunk(&place, chunk, chunk_start, written),
+            v1::Step::End | v1::Step::Corrupt => corrupt(place.position),
+        }
+    }
+
+    /// Where a chunk ends before the record at `place` does: when the chunk
+    /// was loaded before the writer wrote more of it, drops it so that the
+    /// durable bytes are read again (`None`); otherwise the data is corrupt.
+    fn stale_chunk(
+        &mut self,
+        place: &Place,
+        chunk: &Rc<Chunk>,
+        chunk_start: u64,
+        written: Option<u64>,
+    ) -> Option<Result<(), Error>> {
+        let chunk_size = self.shared.options.chunk_size_u64();
+        let key = chunk.key();
+        if let Some(written) = written
+            && place.position < written
+            && (chunk.len() as u64) < (written - chunk_start).min(chunk_size)
+        {
+            let mut cache = self.shared.cache.borrow_mut();
+            if cache
+                .get(key)
+                .is_some_and(|cached| Rc::ptr_eq(&cached, chunk))
+            {
+                cache.remove(key);
+            }
+            drop(cache);
+            self.slot.set_chunk(None);
+            return None;
+        }
+        Some(Err(Error::Corrupt {
+            segment: place.segment,
+            position: place.position,
+        }))
+    }
+
+    /// Puts the V1 record that starts at `start` into the slot: its entry is
+    /// `len` bytes after the header at `at` in `storage`.
+    fn set_v1_record(
+        &mut self,
+        segment: u64,
+        start: IndexPoint,
+        storage: Storage,
+        at: usize,
+        len: usize,
+        crc: u32,
+    ) {
+        if let Some(info) = self.shared.state.borrow_mut().segments.get_mut(&segment) {
+            info.add_point(start);
+        }
+        let from = at + v1::HEADER_SIZE;
+        let entry = from..from + len;
+        self.slot.set_pending(Some(Pending {
+            first_offset: start.first_offset,
+            entries: vec![entry],
+            storage,
+            checksum: Some(crc),
+        }));
+    }
+
     /// Decodes the record whose payload is `len` bytes at `start` in
     /// `storage`, into the slot.
     fn decode(
@@ -358,6 +539,7 @@ impl Cursor {
             first_offset: batch.first_offset,
             entries,
             storage,
+            checksum: None,
         }));
         Ok(())
     }

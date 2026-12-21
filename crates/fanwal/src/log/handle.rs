@@ -112,7 +112,32 @@ impl Log {
     /// [`Error::Closed`]; [`Error::Io`] when the file system fails, which
     /// also stops the log.
     pub async fn truncate(&self, head: u64) -> Result<(), Error> {
-        self.command(|reply| Command::Truncate(head, reply)).await
+        self.command(|reply| Command::Truncate {
+            head,
+            reset: None,
+            reply,
+        })
+        .await
+    }
+
+    /// Empties the log, which continues at `head`, before or after its
+    /// current head (for example once a snapshot is installed). In a V1
+    /// segment the CRC chain starts from `checksum`: the first entry's record
+    /// stores it as its previous CRC; V2 ignores it. Appends made before the
+    /// call are written first; cursors get [`Error::Trimmed`] or
+    /// [`Error::OutOfRange`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`], [`Error::Closed`]; [`Error::Io`] when the file
+    /// system fails, which also stops the log.
+    pub async fn reset(&self, head: u64, checksum: u32) -> Result<(), Error> {
+        self.command(|reply| Command::Truncate {
+            head,
+            reset: Some(checksum),
+            reply,
+        })
+        .await
     }
 
     /// Deletes whole segments below `before`; the segment being written is

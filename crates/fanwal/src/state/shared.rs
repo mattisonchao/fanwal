@@ -10,7 +10,7 @@ use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
-use crate::log::Options;
+use crate::log::{Format, Options};
 use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
 use crate::state::{Reply, Signal};
@@ -75,6 +75,7 @@ impl State {
 }
 
 pub(crate) struct SegmentInfo {
+    pub(crate) format: Format,
     /// Opened on the first read of a segment found on disk.
     pub(crate) reader: Option<SegmentReader>,
     /// For the segment being written, the bytes written and durable.
@@ -82,11 +83,16 @@ pub(crate) struct SegmentInfo {
     pub(crate) active: bool,
     /// Sparse positions where reading can start: about one per block.
     pub(crate) index: Vec<IndexPoint>,
+    /// A sealed V1 segment whose index couldn't be read or rebuilt: reading
+    /// it fails.
+    pub(crate) damaged: bool,
 }
 
 impl SegmentInfo {
-    pub(crate) fn sealed() -> SegmentInfo {
+    pub(crate) fn sealed(format: Format) -> SegmentInfo {
         SegmentInfo {
+            format,
+            damaged: false,
             reader: None,
             written: 0,
             active: false,
@@ -108,6 +114,18 @@ impl SegmentInfo {
         }
     }
 
+    /// The point where reading the segment with `base` starts.
+    pub(crate) fn start(&self, base: u64) -> IndexPoint {
+        match self.format {
+            Format::V1 => IndexPoint {
+                first_offset: base,
+                position: 0,
+                crc: 0,
+            },
+            Format::V2 => IndexPoint::start(base),
+        }
+    }
+
     /// The last point at or before `offset`.
     pub(crate) fn point_for(&self, offset: u64) -> Option<IndexPoint> {
         let after = self
@@ -118,7 +136,8 @@ impl SegmentInfo {
 }
 
 /// A position where a record starts (or the padding just before it), with
-/// the chain value there and the record's first offset.
+/// the chain value there and the record's first offset. In V1 the chain
+/// value is the record's previous CRC, which reading doesn't need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IndexPoint {
     pub(crate) first_offset: u64,
@@ -127,7 +146,7 @@ pub(crate) struct IndexPoint {
 }
 
 impl IndexPoint {
-    /// The start of the segment with `base` offset.
+    /// The start of the V2 segment with `base` offset.
     pub(crate) fn start(base: u64) -> IndexPoint {
         IndexPoint {
             first_offset: base,
@@ -139,7 +158,13 @@ impl IndexPoint {
 
 /// A request to the writer coroutine.
 pub(crate) enum Command {
-    Truncate(u64, Rc<Reply<Result<(), Error>>>),
+    /// Makes `head` the next offset; with `reset`, empties the log at any
+    /// `head`, the V1 chain starting from that CRC.
+    Truncate {
+        head: u64,
+        reset: Option<u32>,
+        reply: Rc<Reply<Result<(), Error>>>,
+    },
     Trim(u64, Rc<Reply<Result<(), Error>>>),
     Close {
         delete: bool,
@@ -153,6 +178,8 @@ pub(crate) struct Pending {
     /// Each entry's bytes in `storage`.
     pub(crate) entries: Vec<Range<usize>>,
     pub(crate) storage: Storage,
+    /// A V1 record's CRC; V1 records hold one entry.
+    pub(crate) checksum: Option<u32>,
 }
 
 /// Where a record's bytes are.
@@ -160,7 +187,8 @@ pub(crate) struct Pending {
 pub(crate) enum Storage {
     /// In a cached chunk: no copy.
     Chunk(Rc<Chunk>),
-    /// Copied together from fragments in several blocks.
+    /// Copied together from fragments in several blocks, or from a V1
+    /// record across chunks.
     Owned(Rc<[u8]>),
 }
 

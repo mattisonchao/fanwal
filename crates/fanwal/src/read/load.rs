@@ -4,9 +4,10 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey};
-use fanwal_segment::{SegmentReader, segment_path};
+use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
+use crate::log::Format;
 use crate::state::Shared;
 use crate::state::Signal;
 
@@ -97,16 +98,17 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
         Error::Io(error) => LoadError::Io(error.kind(), error.to_string()),
         other => LoadError::Io(io::ErrorKind::Other, other.to_string()),
     };
-    let (reader, written, path, direct, chunk_size) = {
+    let (reader, written, path, direct, chunk_size, format) = {
         let shared = shared.upgrade().ok_or(LoadError::Gone)?;
         let state = shared.state.borrow();
         let info = state.segments.get(&key.segment()).ok_or(LoadError::Gone)?;
         (
             info.reader.clone(),
             info.active.then_some(info.written),
-            segment_path(&shared.dir, key.segment()),
+            info.format.segment_path(&shared.dir, key.segment()),
             shared.direct,
             shared.options.chunk_size,
+            info.format,
         )
     };
     let reader = match reader {
@@ -123,10 +125,12 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
         }
     };
     let start = key.index() * chunk_size as u64;
-    let mut bytes = reader
-        .read(start, chunk_size)
-        .await
-        .map_err(|error| io_error(error.into()))?;
+    // A sealed V1 segment may be shorter than a whole number of chunks.
+    let read = match format {
+        Format::V1 => reader.read_available(start, chunk_size).await,
+        Format::V2 => reader.read(start, chunk_size).await,
+    };
+    let mut bytes = read.map_err(|error| io_error(error.into()))?;
     let read = bytes.len() as u64;
     // In the segment being written, keep only what was durable before the
     // read: the bytes after it may still change.

@@ -63,7 +63,7 @@ passing `fanwal.log` names the log yourself.
 | Attribute | On | Values |
 |---|---|---|
 | `fanwal.log` | everything | the log's directory, or the name you gave it |
-| `error.type` | `fanwal.append.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io` |
+| `error.type` | `fanwal.append.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format` |
 | `disk.io.direction` | `fanwal.disk.io`, `fanwal.disk.operations` | `read`, `write` |
 | `fanwal.cache.result` | `fanwal.cache.lookups` | `hit`, `miss` |
 

@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 
 use fanwal_segment::SegmentError;
 
@@ -44,13 +45,21 @@ pub enum Error {
         /// Why it can't work.
         reason: String,
     },
-    /// A segment failed its CRC chain somewhere other than the tail.
+    /// A segment is damaged where data must be: a record fails its CRC, ends
+    /// early or is missing, or a V1 index can't be read or rebuilt.
     #[error("segment {segment} is corrupt at byte {position}")]
     Corrupt {
         /// The segment's base offset.
         segment: u64,
         /// Where in the segment.
         position: u64,
+    },
+    /// The directory holds segments of a format fanwal doesn't read: the
+    /// format before V1 (`.txn` and `.idx` files, with no CRC).
+    #[error("{} is in the format before V1, which fanwal doesn't read", file.display())]
+    UnsupportedFormat {
+        /// The first such file.
+        file: PathBuf,
     },
     /// The file system failed.
     #[error(transparent)]

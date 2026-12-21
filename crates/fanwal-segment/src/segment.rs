@@ -50,8 +50,8 @@ pub trait Segment: Sized {
     -> Result<(), SegmentError>;
 
     /// Drops everything from `position` on, which must be where a record
-    /// starts, and makes that durable; the segment then ends at `position`
-    /// with `last_offset` as its last entry.
+    /// starts: writes `zeros` zero bytes there and makes them durable. The
+    /// segment then ends at `position` with `last_offset` as its last entry.
     ///
     /// # Errors
     ///
@@ -59,6 +59,7 @@ pub trait Segment: Sized {
     async fn truncate(
         &mut self,
         position: u64,
+        zeros: usize,
         last_offset: Option<u64>,
     ) -> Result<(), SegmentError>;
 
@@ -73,10 +74,11 @@ pub trait Segment: Sized {
     async fn close(self) -> Result<(), SegmentError>;
 }
 
-/// How many bytes to zero at `position` so that reading there finds the end
-/// of the data: the header there, or past a block's padding, the next
-/// block's first header.
-pub(crate) fn end_marker_len(position: u64) -> usize {
+/// How many bytes to zero at `position` in a V2 segment so that reading
+/// there finds the end of the data: the header there, or past a block's
+/// padding, the next block's first header.
+#[must_use]
+pub fn end_marker_len(position: u64) -> usize {
     let left = fanwal_codec::block_remaining(position);
     if left <= fanwal_codec::HEADER_SIZE {
         left + fanwal_codec::HEADER_SIZE

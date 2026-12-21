@@ -2,7 +2,7 @@ use std::path::Path;
 
 use compio::BufResult;
 use compio::fs::File;
-use compio::io::AsyncReadAtExt;
+use compio::io::{AsyncReadAt, AsyncReadAtExt};
 
 use crate::direct::{AlignedBuf, PAGE_SIZE};
 use crate::error::SegmentError;
@@ -53,6 +53,43 @@ impl SegmentReader {
         let mut bytes = Vec::with_capacity(len);
         bytes.extend_from_slice(&page.as_slice()[..len]);
         Ok(bytes)
+    }
+
+    /// The file's length.
+    ///
+    /// # Errors
+    ///
+    /// When the file system fails.
+    pub async fn file_len(&self) -> Result<u64, SegmentError> {
+        Ok(self.file.metadata().await?.len())
+    }
+
+    /// Reads up to `len` bytes at `position`: fewer where the file ends
+    /// first. With direct I/O, `position` must be a multiple of
+    /// [`PAGE_SIZE`].
+    ///
+    /// # Errors
+    ///
+    /// When the read fails.
+    pub async fn read_available(&self, position: u64, len: usize) -> Result<Vec<u8>, SegmentError> {
+        let file_len = self.file_len().await?;
+        let available = usize::try_from(file_len.saturating_sub(position))
+            .unwrap_or(usize::MAX)
+            .min(len);
+        if available == len && len.is_multiple_of(PAGE_SIZE) {
+            return self.read(position, len).await;
+        }
+        if available == 0 {
+            return Ok(Vec::new());
+        }
+        let buffer = AlignedBuf::with_capacity(available.div_ceil(PAGE_SIZE) * PAGE_SIZE);
+        let BufResult(result, buffer) = self.file.read_at(buffer, position).await;
+        if result? < available {
+            return Err(SegmentError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        Ok(buffer.as_slice()[..available].to_vec())
     }
 
     /// Reads `len` bytes, a multiple of [`PAGE_SIZE`], at `position` into an

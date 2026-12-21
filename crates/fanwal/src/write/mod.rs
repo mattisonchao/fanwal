@@ -3,4 +3,4 @@
 
 mod writer;
 
-pub(crate) use writer::Writer;
+pub(crate) use writer::{Resume, Writer};
