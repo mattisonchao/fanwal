@@ -1,29 +1,33 @@
-//! fanwal's record format: 32 KiB blocks, fragment headers, the chained CRC
-//! and batch records. Pure code, with no I/O.
+//! fanwal's segment formats. Pure code, with no I/O.
 //!
-//! A segment is a sequence of blocks. A record is split into fragments, none
-//! crossing a block boundary; each fragment has an 11-byte header (masked
-//! CRC, length, kind, log number). Each fragment's CRC continues from the
-//! previous fragment's, so a missing, reordered or stale fragment breaks the
-//! chain. A record's payload is a batch of entries.
+//! **V2**, fanwal's own: a segment is a sequence of 32 KiB blocks. A record
+//! is split into fragments, none crossing a block boundary; each fragment
+//! has an 11-byte header (masked CRC, length, kind, log number). Each
+//! fragment's CRC continues from the previous fragment's, so a missing,
+//! reordered or stale fragment breaks the chain. A record's payload is a
+//! batch of entries. Its items are at the crate root.
 //!
-//! The code is laid out by layer: `record/` (blocks, fragments and the CRC
-//! chain) and `batch/` (the entries inside a record).
+//! **V1**, in [`v1`]: one entry per record, a 12-byte header (size, previous
+//! CRC, CRC), the CRC chained across segments, and an index file per sealed
+//! segment.
+//!
+//! The code is laid out by format: `v1/`, and `v2/` with `record/` (blocks,
+//! fragments and the CRC chain) and `batch/` (the entries inside a record).
 //!
 //! Internal to fanwal; its API may change in any release.
 
-mod batch;
 mod error;
-mod record;
+pub mod v1;
+mod v2;
 
 #[cfg(test)]
 mod tests;
 
-pub use batch::{
+pub use error::CodecError;
+pub use v2::batch::{
     BATCH_HEADER_SIZE, BatchBuilder, DecodedBatch, decode_batch, decode_varint, encode_varint,
 };
-pub use error::CodecError;
-pub use record::{
+pub use v2::record::{
     BLOCK_SIZE, End, Fragment, FragmentKind, HEADER_SIZE, RecordAssembler, RecordWriter, Step,
     block_remaining, chain_seed, fragment_crc, log_number, mask, next_fragment, unmask,
 };

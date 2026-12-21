@@ -1,4 +1,4 @@
-use crate::record::{
+use crate::v2::record::{
     BLOCK_SIZE, FragmentKind, HEADER_SIZE, block_remaining, chain_seed, fragment_crc, mask,
 };
 

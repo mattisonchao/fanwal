@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use crate::batch::{decode_varint, encode_varint};
 use crate::error::CodecError;
+use crate::v2::batch::{decode_varint, encode_varint};
 
 /// The fixed header of a batch payload: the first entry's offset (8 bytes)
 /// and the number of entries (4), little-endian.
@@ -76,6 +76,18 @@ impl BatchBuilder {
         self.buffer.extend_from_slice(entry);
         self.ends.push(self.buffer.len());
         self.entry_bytes += entry.len();
+    }
+
+    /// The entries' bytes, in offset order.
+    pub fn entries(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut start = BATCH_HEADER_SIZE;
+        self.ends.iter().map(move |end| {
+            let (_, taken) =
+                decode_varint(&self.buffer[start..]).expect("the batch wrote the size");
+            let entry = &self.buffer[start + taken..*end];
+            start = *end;
+            entry
+        })
     }
 
     /// Keeps the first `count` entries and returns a batch with the rest.
