@@ -4,6 +4,7 @@
 #![allow(dead_code, reason = "each test binary uses part of it")]
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use fanwal::{Append, IoMode, Log, LogBuilder};
 
 /// The smallest sizes that are valid, so that a short run rolls segments
 /// over, evicts chunks and splits records across blocks.
-const CHUNK: usize = 32 << 10;
+pub const CHUNK: usize = 32 << 10;
 
 /// A log's settings, drawn from the seed once per test so that every
 /// reopening uses the same ones.
@@ -139,4 +140,91 @@ pub async fn check_range(log: &Log, from: u64, to: u64) {
 /// Sleeps for a random time below `max_ms` milliseconds.
 pub async fn pause(max_ms: u64) {
     compio::time::sleep(Duration::from_millis(compio_sim::rand::below(max_ms))).await;
+}
+
+impl Settings {
+    /// The size of the log's segments.
+    pub fn segment_size(&self) -> u64 {
+        CHUNK as u64 * self.segment_chunks
+    }
+
+    /// The memory the log's cache may take.
+    pub fn memory_limit(&self) -> usize {
+        CHUNK * self.memory_chunks
+    }
+}
+
+/// Appends the entries of `offsets`, all before awaiting any, so they go in
+/// one batch, and checks the offset each gets.
+pub async fn append_all(log: &Log, offsets: Range<u64>) {
+    let appends: Vec<_> = offsets
+        .clone()
+        .map(|offset| log.append(&entry(offset)))
+        .collect();
+    for (append, offset) in appends.into_iter().zip(offsets) {
+        let got = append.await.expect("the append succeeds");
+        assert_eq!(got, offset, "appends get offsets in call order");
+    }
+}
+
+/// [`check_range`], and the cursor ends at `to`.
+pub async fn read_all(log: &Log, from: u64, to: u64) {
+    let mut cursor = log.cursor(from).expect("a cursor inside the log");
+    for offset in from..to {
+        let read = cursor
+            .next()
+            .await
+            .expect("reading succeeds")
+            .expect("the log is open");
+        assert_eq!(read.offset(), offset, "entries come in offset order");
+        assert!(*read == *entry(offset), "entry {offset} has its bytes");
+    }
+    assert_eq!(cursor.offset(), to, "the cursor is at {to}");
+}
+
+/// The names of the files in `dir`, sorted.
+pub async fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = compio::fs::read_dir(dir)
+        .await
+        .expect("the directory lists")
+        .map(|entry| entry.file_name().into_string().expect("a UTF-8 name"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The V2 segment files in `dir`, and the spare ones.
+pub async fn segment_files(dir: &Path) -> (usize, usize) {
+    let names = file_names(dir).await;
+    let spares = names
+        .iter()
+        .filter(|name| name.starts_with("free-"))
+        .count();
+    let segments = names.iter().filter(|name| name.ends_with(".seg")).count() - spares;
+    (segments, spares)
+}
+
+/// Whether `path` exists.
+pub async fn exists(path: &Path) -> bool {
+    compio::fs::metadata(path).await.is_ok()
+}
+
+/// The bytes of the file at `path`.
+pub async fn read_file(path: &Path) -> Vec<u8> {
+    compio::fs::read(path).await.expect("the file reads")
+}
+
+/// Replaces the file at `path` with `bytes`.
+pub async fn write_file(path: &Path, bytes: Vec<u8>) {
+    compio::fs::write(path, bytes)
+        .await
+        .0
+        .expect("the file writes");
+}
+
+/// Removes the file at `path`.
+pub async fn remove_file(path: &Path) {
+    compio::fs::remove_file(path)
+        .await
+        .expect("the file is removed");
 }
