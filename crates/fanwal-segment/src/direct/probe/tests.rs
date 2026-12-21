@@ -12,6 +12,9 @@ async fn the_probe_leaves_no_file_behind() {
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
+// Only Linux probes; elsewhere the answer is always no and the file system
+// isn't touched.
+#[cfg(target_os = "linux")]
 #[compio::test]
 async fn a_probe_file_left_by_a_crash_is_reused_and_removed() {
     let dir = temp_dir();
