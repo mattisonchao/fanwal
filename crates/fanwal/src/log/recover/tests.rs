@@ -1,0 +1,303 @@
+use fanwal_segment::resolve_io_mode;
+
+use super::*;
+use crate::metrics::Meter;
+use crate::testing::{CHUNK, SEGMENT, append_all, builder, io_mode, temp_dir, v1_builder, v1_path};
+
+/// The options of `testing::v1_builder` and `testing::builder`.
+fn options(format: Format) -> Options {
+    Options {
+        chunk_size: CHUNK,
+        segment_size: SEGMENT,
+        memory_limit: 16 * CHUNK,
+        max_entry_size: match format {
+            Format::V1 => 40 << 10,
+            Format::V2 => 16 << 10,
+        },
+        io_mode: io_mode(),
+        format,
+        ..Options::default()
+    }
+}
+
+fn metrics() -> LogMetrics {
+    LogMetrics::new(&Meter::default(), 16 * CHUNK)
+}
+
+async fn direct(dir: &Path) -> bool {
+    resolve_io_mode(dir, io_mode())
+        .await
+        .expect("the I/O mode resolves")
+}
+
+/// The V1 records of a segment file: each one's position and CRC.
+fn records(bytes: &[u8]) -> Vec<(usize, u32)> {
+    let mut records = Vec::new();
+    let mut at = 0;
+    while let v1::Step::Record(record) = v1::next_record(&bytes[at..]) {
+        records.push((at, record.crc));
+        at += record.size;
+    }
+    records
+}
+
+/// Writes a V1 log of `count` entries in `dir` and closes it; returns the
+/// segments' bases.
+async fn v1_log(dir: &Path, count: u64) -> Vec<u64> {
+    let log = v1_builder(dir).open().await.expect("opens");
+    append_all(&log, 0..count).await;
+    let bases = log
+        .shared()
+        .state
+        .borrow()
+        .segments
+        .keys()
+        .copied()
+        .collect();
+    log.close().await.expect("closes");
+    bases
+}
+
+/// Loads sealed segment `base`, which must load.
+async fn load(dir: &Path, base: u64) -> SealedV1 {
+    let options = options(Format::V1);
+    let loaded = load_sealed_v1(dir, base, &options, direct(dir).await, &metrics()).await;
+    match loaded {
+        Ok(sealed) => sealed,
+        Err(SealedError::Empty) => panic!("segment {base} is empty"),
+        Err(SealedError::Failed(error)) => panic!("segment {base}: {error}"),
+    }
+}
+
+#[compio::test]
+async fn a_sealed_v1_segment_loads_from_its_index() {
+    let dir = temp_dir();
+    let bases = v1_log(dir.path(), 600).await;
+    let index = std::fs::read(v1_index_path(dir.path(), 0)).expect("an index");
+    let sealed = load(dir.path(), 0).await;
+    let bytes = std::fs::read(v1_path(dir.path(), 0)).expect("reads");
+    let records = records(&bytes);
+    assert_eq!(
+        records.len() as u64,
+        bases[1],
+        "the first segment holds the offsets before the second"
+    );
+    assert_eq!(
+        sealed.last_crc,
+        records.last().expect("a record").1,
+        "the last record's CRC seeds the next segment"
+    );
+    let info = &sealed.info;
+    assert!(
+        !info.active && !info.damaged && info.reader.is_some(),
+        "sealed, readable, its reader open"
+    );
+    assert_eq!(info.format, Format::V1, "a V1 segment");
+    assert_eq!(
+        info.index
+            .first()
+            .map(|point| (point.first_offset, point.position)),
+        Some((0, 0)),
+        "indexed from the first record"
+    );
+    assert!(
+        info.index.iter().all(|point| records
+            .get(usize::try_from(point.first_offset).expect("small"))
+            .is_some_and(|(at, _)| *at as u64 == point.position)),
+        "every point is an entry's position"
+    );
+    assert_eq!(
+        std::fs::read(v1_index_path(dir.path(), 0)).expect("an index"),
+        index,
+        "a good index is left as it is"
+    );
+}
+
+#[compio::test]
+async fn a_missing_or_damaged_v1_index_is_rebuilt() {
+    let dir = temp_dir();
+    v1_log(dir.path(), 600).await;
+    let path = v1_index_path(dir.path(), 0);
+    let good = std::fs::read(&path).expect("an index");
+
+    std::fs::remove_file(&path).expect("removes");
+    let rebuilt = load(dir.path(), 0).await;
+    assert_eq!(
+        std::fs::read(&path).expect("written back"),
+        good,
+        "the rebuilt index is the one the writer wrote"
+    );
+
+    let mut damaged = good.clone();
+    damaged[6] ^= 1;
+    std::fs::write(&path, &damaged).expect("writes");
+    let again = load(dir.path(), 0).await;
+    assert_eq!(std::fs::read(&path).expect("reads"), good, "written back");
+    assert_eq!(
+        (rebuilt.last_crc, rebuilt.info.index.len()),
+        (again.last_crc, again.info.index.len()),
+        "either way the segment loads the same"
+    );
+}
+
+#[compio::test]
+async fn a_v1_segment_with_no_entry_is_empty() {
+    let dir = temp_dir();
+    std::fs::write(v1_path(dir.path(), 0), vec![0; SEGMENT as usize + 1]).expect("writes");
+    let options = options(Format::V1);
+    let loaded = load_sealed_v1(
+        dir.path(),
+        0,
+        &options,
+        direct(dir.path()).await,
+        &metrics(),
+    )
+    .await;
+    assert!(
+        matches!(loaded, Err(SealedError::Empty)),
+        "a zeroed segment holds nothing"
+    );
+    assert!(
+        !v1_index_path(dir.path(), 0).exists(),
+        "no index is written for it"
+    );
+}
+
+#[compio::test]
+async fn a_v1_index_pointing_at_a_damaged_last_record_fails() {
+    let dir = temp_dir();
+    v1_log(dir.path(), 600).await;
+    let path = v1_path(dir.path(), 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let (last, _) = *records(&bytes).last().expect("a record");
+    bytes[last + v1::HEADER_SIZE] ^= 1;
+    std::fs::write(&path, &bytes).expect("writes");
+    let options = options(Format::V1);
+    let loaded = load_sealed_v1(
+        dir.path(),
+        0,
+        &options,
+        direct(dir.path()).await,
+        &metrics(),
+    )
+    .await;
+    match loaded {
+        Err(SealedError::Failed(Error::Corrupt { segment, position })) => assert_eq!(
+            (segment, position),
+            (0, last as u64),
+            "the last record the index names"
+        ),
+        Err(SealedError::Failed(other)) => panic!("corrupt, not {other}"),
+        Err(SealedError::Empty) => panic!("corrupt, not empty"),
+        Ok(_) => panic!("a damaged last record fails the load"),
+    }
+}
+
+#[compio::test]
+async fn a_new_v2_segment_starts_empty_at_its_base() {
+    let dir = temp_dir();
+    let options = options(Format::V2);
+    let direct = direct(dir.path()).await;
+    let recovered = recover_v2(dir.path(), 77, false, &options, direct, &metrics())
+        .await
+        .expect("creates the segment");
+    assert_eq!(recovered.head(), 77, "the next entry is the base");
+    assert_eq!(recovered.last_offset, None, "no entry");
+    assert!(recovered.kept.is_empty(), "nothing was read");
+    assert!(
+        recovered.info.active && recovered.info.written == 0,
+        "being written, from its start"
+    );
+    assert_eq!(recovered.resume.format, Format::V2, "resumes V2");
+    assert!(
+        Format::V2.segment_path(dir.path(), 77).exists(),
+        "its file is made"
+    );
+}
+
+#[compio::test]
+async fn an_existing_v2_segment_is_scanned_to_its_end() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..250).await;
+    let written = log.shared().state.borrow().segments[&0].written;
+    drop(log);
+    let options = Options {
+        memory_limit: 2 * CHUNK,
+        ..options(Format::V2)
+    };
+    let direct = direct(dir.path()).await;
+    let recovered = recover_v2(dir.path(), 0, true, &options, direct, &metrics())
+        .await
+        .expect("recovers");
+    assert_eq!(recovered.head(), 250, "every entry");
+    assert_eq!(
+        recovered.info.written, written,
+        "the data ends where it did"
+    );
+    let kept: Vec<u64> = recovered.kept.iter().map(|(index, _)| *index).collect();
+    let last = written / CHUNK as u64;
+    assert_eq!(
+        kept,
+        [last - 1, last],
+        "the last chunks read are kept, as many as the memory holds"
+    );
+}
+
+#[compio::test]
+async fn data_after_the_end_of_a_v1_tail_is_zeroed() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    drop(log);
+    let path = v1_path(dir.path(), 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let (at, _) = *records(&bytes).last().expect("a record");
+    let v1::Step::Record(last) = v1::next_record(&bytes[at..]) else {
+        panic!("the last record is whole");
+    };
+    let end = at + last.size;
+    // A zero size, then stale bytes: the end, but not zeroed.
+    bytes[end + 4..end + 12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    bytes[end + 100] = 9;
+    std::fs::write(&path, &bytes).expect("writes");
+
+    let options = options(Format::V1);
+    let direct = direct(dir.path()).await;
+    let recovered = recover_v1(dir.path(), 0, 0, true, &options, direct, &metrics())
+        .await
+        .expect("recovers");
+    assert_eq!(recovered.head(), 20, "every entry");
+    assert_eq!(recovered.info.written, end as u64, "the data ends there");
+    drop(recovered);
+    let bytes = std::fs::read(&path).expect("reads");
+    assert!(
+        bytes[end..].iter().all(|byte| *byte == 0),
+        "everything after the end is zero, so new records can't run into it"
+    );
+}
+
+#[compio::test]
+async fn a_v1_tail_resumes_its_chain_and_index() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    drop(log);
+    let bytes = std::fs::read(v1_path(dir.path(), 0)).expect("reads");
+    let records = records(&bytes);
+    let options = options(Format::V1);
+    let direct = direct(dir.path()).await;
+    let recovered = recover_v1(dir.path(), 0, 0, true, &options, direct, &metrics())
+        .await
+        .expect("recovers");
+    assert_eq!(
+        recovered.resume.chain,
+        records.last().expect("a record").1,
+        "the next record chains from the last"
+    );
+    let positions: Vec<u8> = records
+        .iter()
+        .flat_map(|(at, _)| u32::try_from(*at).expect("small").to_be_bytes())
+        .collect();
+    assert_eq!(recovered.resume.positions, positions, "an index entry each");
+}

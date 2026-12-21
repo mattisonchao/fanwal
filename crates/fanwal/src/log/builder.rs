@@ -298,3 +298,6 @@ impl LogBuilder {
         super::open::open(self.dir, self.options).await
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -255,3 +255,6 @@ async fn migrate(
     }
     recover_v2(dir, head, false, options, direct, metrics).await
 }
+
+#[cfg(test)]
+mod tests;

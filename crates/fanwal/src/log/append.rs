@@ -102,3 +102,6 @@ impl Future for Append {
         Poll::Ready(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

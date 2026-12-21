@@ -61,3 +61,6 @@ impl fmt::Debug for CommitOffset {
         f.write_str("CommitOffset")
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -304,3 +304,6 @@ pub(crate) async fn recover_v2(
         },
     })
 }
+
+#[cfg(test)]
+mod tests;
