@@ -14,3 +14,12 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+compio.workspace = true
+fanwal-codec.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+compio = { workspace = true, features = ["macros"] }
+tempfile.workspace = true
