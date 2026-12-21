@@ -598,3 +598,6 @@ impl fmt::Debug for Cursor {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;

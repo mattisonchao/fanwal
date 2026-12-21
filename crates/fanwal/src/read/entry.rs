@@ -68,3 +68,6 @@ impl fmt::Debug for Entry {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;

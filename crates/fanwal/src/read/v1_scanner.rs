@@ -175,3 +175,6 @@ impl V1Scanner {
         Ok(self.buffer.get(from..).unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod tests;

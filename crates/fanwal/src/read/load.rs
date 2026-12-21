@@ -147,3 +147,6 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
     let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
     Ok(chunk)
 }
+
+#[cfg(test)]
+mod tests;

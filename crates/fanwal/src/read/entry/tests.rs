@@ -1,0 +1,62 @@
+use std::rc::Rc;
+
+use fanwal_cache::{Chunk, ChunkKey};
+
+use super::*;
+
+fn chunk(bytes: &[u8]) -> Storage {
+    Storage::Chunk(Rc::new(Chunk::from_vec(
+        ChunkKey::new(0, 0),
+        bytes.to_vec(),
+    )))
+}
+
+#[test]
+fn an_entry_is_its_range_of_the_storage() {
+    let entry = Entry::new(42, chunk(b"headerpayloadtail"), 6..13, None);
+    assert_eq!(entry.offset(), 42, "the offset it was made with");
+    assert_eq!(&*entry, b"payload", "only its range of the chunk");
+    assert_eq!(entry.as_ref(), b"payload", "as_ref is the same bytes");
+    assert_eq!(entry.len(), 7, "slice methods come through deref");
+}
+
+#[test]
+fn an_entry_carries_its_v1_checksum() {
+    let v1 = Entry::new(0, chunk(b"x"), 0..1, Some(0xfeed));
+    assert_eq!(v1.checksum(), Some(0xfeed), "a V1 record's CRC");
+    let v2 = Entry::new(0, chunk(b"x"), 0..1, None);
+    assert_eq!(v2.checksum(), None, "V2 entries have none");
+}
+
+#[test]
+fn an_entry_in_a_copy_reads_the_copy() {
+    let storage = Storage::Owned(Rc::from(&b"joined across blocks"[..]));
+    let entry = Entry::new(1, storage, 0..6, None);
+    assert_eq!(&*entry, b"joined", "a copied record's bytes");
+}
+
+#[test]
+fn a_clone_shares_the_chunk() {
+    let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(0, 0), b"abc".to_vec()));
+    let entry = Entry::new(0, Storage::Chunk(chunk.clone()), 1..3, None);
+    let clone = entry.clone();
+    assert_eq!(
+        Rc::strong_count(&chunk),
+        3,
+        "the entry and its clone each hold the chunk, without a copy"
+    );
+    assert_eq!(&*clone, b"bc", "the clone reads the same bytes");
+    drop((entry, clone));
+    assert_eq!(
+        Rc::strong_count(&chunk),
+        1,
+        "dropping them lets the chunk go"
+    );
+}
+
+#[test]
+fn debug_shows_the_offset_and_length_not_the_bytes() {
+    let entry = Entry::new(9, chunk(b"secret"), 0..6, None);
+    let shown = format!("{entry:?}");
+    assert_eq!(shown, "Entry { offset: 9, len: 6 }", "no payload bytes");
+}

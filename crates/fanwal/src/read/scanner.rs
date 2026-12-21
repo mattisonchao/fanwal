@@ -139,3 +139,6 @@ impl Scanner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
