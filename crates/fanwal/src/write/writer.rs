@@ -95,7 +95,9 @@ impl Writer {
                 shared.cache.borrow_mut().clear();
                 shared.head.notify();
                 if delete && result.is_ok() {
-                    result = std::fs::remove_dir_all(&shared.dir).map_err(Error::Io);
+                    result = fanwal_segment::remove_dir_all(&shared.dir)
+                        .await
+                        .map_err(Error::Io);
                 }
                 reply.send(result);
                 true

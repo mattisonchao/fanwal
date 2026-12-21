@@ -29,7 +29,9 @@ pub use any::AnySegment;
 pub use buffered::BufferedSegment;
 pub use direct::{AlignedBuf, DirectSegment, PAGE_SIZE};
 pub use error::SegmentError;
-pub use file::{FileName, parse_file_name, segment_path, spare_path, sync_dir};
+pub use file::{
+    FileName, list_dir, parse_file_name, remove_dir_all, segment_path, spare_path, sync_dir,
+};
 pub use io_mode::{IoMode, resolve_io_mode};
 pub use reader::SegmentReader;
 pub use segment::{Segment, SegmentKind};

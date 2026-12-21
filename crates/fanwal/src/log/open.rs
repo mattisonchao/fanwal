@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use fanwal_cache::{Cache, Chunk, ChunkKey};
 use fanwal_codec::{RecordWriter, decode_batch, log_number};
-use fanwal_segment::{AnySegment, FileName, Segment, parse_file_name, resolve_io_mode, spare_path};
+use fanwal_segment::{
+    AnySegment, FileName, Segment, list_dir, parse_file_name, resolve_io_mode, spare_path,
+};
 
 use crate::error::Error;
 use crate::log::Log;
@@ -29,9 +31,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
 
     let mut bases = Vec::new();
     let mut spares = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        match entry.file_name().to_str().and_then(parse_file_name) {
+    for name in list_dir(&dir).await? {
+        match name.to_str().and_then(parse_file_name) {
             Some(FileName::Segment(base)) => bases.push(base),
             Some(FileName::Spare(base)) => spares.push(base),
             None => {}

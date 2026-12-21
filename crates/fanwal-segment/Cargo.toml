@@ -14,11 +14,21 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-compio.workspace = true
 fanwal-codec.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-compio = { workspace = true, features = ["macros"] }
 tempfile.workspace = true
+
+[target.'cfg(not(compio_sim))'.dependencies]
+compio.workspace = true
+
+[target.'cfg(compio_sim)'.dependencies]
+compio-dst.workspace = true
+
+[target.'cfg(not(compio_sim))'.dev-dependencies]
+compio = { workspace = true, features = ["macros"] }
+
+[target.'cfg(compio_sim)'.dev-dependencies]
+compio-dst = { workspace = true, features = ["macros"] }
