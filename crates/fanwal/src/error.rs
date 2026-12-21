@@ -78,3 +78,6 @@ impl From<SegmentError> for Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

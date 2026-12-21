@@ -48,3 +48,6 @@ impl Errors {
         self.0[error_type(error)].add(1);
     }
 }
+
+#[cfg(test)]
+mod tests;

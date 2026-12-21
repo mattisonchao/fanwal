@@ -95,3 +95,6 @@ impl Latency {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

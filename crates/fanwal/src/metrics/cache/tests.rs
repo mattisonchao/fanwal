@@ -1,0 +1,53 @@
+use super::*;
+
+const CHUNK: usize = 32 << 10;
+
+fn chunk(index: u64) -> Rc<Chunk> {
+    Rc::new(Chunk::from_vec(ChunkKey::new(0, index), vec![0; CHUNK]))
+}
+
+#[test]
+fn inserting_counts_what_the_cache_evicted() {
+    let mut cache = LogCache::new(&Meter::default(), 2 * CHUNK, Duration::from_secs(1));
+    let now = Instant::now();
+    cache.insert(chunk(0), now);
+    cache.insert(chunk(1), now);
+    assert_eq!(cache.evicted, 0, "two chunks fit");
+    cache.insert(chunk(2), now);
+    assert_eq!(cache.evicted, 1, "the third evicted the first");
+    assert!(
+        cache.get(ChunkKey::new(0, 0)).is_none(),
+        "the earliest went"
+    );
+    assert!(cache.has_room(0) && !cache.has_room(1), "the cache is full");
+}
+
+#[test]
+fn removing_frees_room() {
+    let mut cache = LogCache::new(&Meter::default(), 4 * CHUNK, Duration::from_secs(1));
+    let now = Instant::now();
+    for index in 0..4 {
+        cache.insert(chunk(index), now);
+    }
+    assert!(!cache.has_room(CHUNK), "four chunks fill it");
+    assert!(
+        cache.remove(ChunkKey::new(0, 3)).is_some(),
+        "a cached chunk"
+    );
+    assert!(cache.has_room(CHUNK), "removing one makes room for one");
+    cache.remove_from(0, 1);
+    assert!(
+        cache.get(ChunkKey::new(0, 0)).is_some() && cache.get(ChunkKey::new(0, 1)).is_none(),
+        "remove_from keeps the chunks before the index"
+    );
+    cache.insert(chunk(5), now);
+    cache.remove_segment(0);
+    assert!(
+        cache.has_room(4 * CHUNK),
+        "the segment's chunks are all gone"
+    );
+    cache.insert(chunk(6), now);
+    cache.clear();
+    assert!(cache.get(ChunkKey::new(0, 6)).is_none(), "clear empties it");
+    assert_eq!(cache.evicted, 0, "removing isn't evicting");
+}

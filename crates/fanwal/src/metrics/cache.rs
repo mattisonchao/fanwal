@@ -75,3 +75,6 @@ impl LogCache {
             .set(i64::try_from(self.cache.used()).unwrap_or(i64::MAX));
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -165,3 +165,6 @@ impl Io {
         self.bytes.add(bytes);
     }
 }
+
+#[cfg(test)]
+mod tests;

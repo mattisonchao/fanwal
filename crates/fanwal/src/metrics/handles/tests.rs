@@ -1,0 +1,43 @@
+use super::*;
+
+#[test]
+fn handles_without_a_provider_record_nothing() {
+    let counter = Counter::new(None);
+    counter.add(5);
+    assert!(counter.0.is_none(), "no counter to add to");
+
+    let amount = Amount::new(None);
+    amount.add(7);
+    amount.set(11);
+    assert_eq!(
+        amount.value.get(),
+        0,
+        "nothing is remembered without a counter"
+    );
+
+    let histogram = Histogram::new(None);
+    histogram.record(3);
+    assert!(histogram.0.is_none(), "no histogram to record in");
+}
+
+#[test]
+fn a_latency_without_a_provider_reads_no_clock() {
+    let latency = Latency::new(None);
+    let started = latency.start();
+    assert!(
+        started.is_none(),
+        "no clock is read for a latency nobody records"
+    );
+    latency.finish(started);
+    latency.finish(Some(Instant::now()));
+}
+
+#[test]
+fn the_defaults_are_empty() {
+    assert!(Counter::default().0.is_none(), "a default counter");
+    assert!(Histogram::default().0.is_none(), "a default histogram");
+    assert!(Latency::default().start().is_none(), "a default latency");
+    let amount = Amount::default();
+    amount.add(1);
+    assert_eq!(amount.value.get(), 0, "a default amount");
+}

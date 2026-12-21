@@ -64,3 +64,6 @@ impl Scope {
         self.meter.latency(def, &self.attributes(&[]))
     }
 }
+
+#[cfg(test)]
+mod tests;

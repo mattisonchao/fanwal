@@ -49,3 +49,6 @@ impl Meter {
         Latency::new(self.scope.as_ref().map(|scope| scope.latency(def)))
     }
 }
+
+#[cfg(test)]
+mod tests;
