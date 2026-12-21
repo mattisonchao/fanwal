@@ -196,3 +196,37 @@ fn reading_resumes_from_a_fragment_in_a_later_block() {
     };
     assert_eq!(fragment.payload, b"later");
 }
+
+#[test]
+fn unchecked_reads_take_the_stored_chain_value_without_checking_it() {
+    let bytes = frame(3, &[b"hello"]);
+    let Step::Fragment(checked) = next_fragment(&bytes, 0, chain_seed(3), 3) else {
+        panic!("the fragment reads");
+    };
+    let Step::Fragment(unchecked) = next_fragment_unchecked(&bytes, 0, 3) else {
+        panic!("the fragment reads unchecked");
+    };
+    assert_eq!(
+        (
+            unchecked.kind,
+            unchecked.payload,
+            unchecked.size,
+            unchecked.crc
+        ),
+        (checked.kind, checked.payload, checked.size, checked.crc)
+    );
+    let mut flipped = bytes.clone();
+    flipped[HEADER_SIZE] ^= 1;
+    assert!(matches!(
+        next_fragment(&flipped, 0, chain_seed(3), 3),
+        Step::End(End::Corrupt)
+    ));
+    assert!(
+        matches!(next_fragment_unchecked(&flipped, 0, 3), Step::Fragment(_)),
+        "the payload isn't checked"
+    );
+    assert!(
+        matches!(next_fragment_unchecked(&bytes, 0, 4), Step::End(End::Stale)),
+        "the header still is"
+    );
+}

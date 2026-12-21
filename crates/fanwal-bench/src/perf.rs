@@ -172,10 +172,13 @@ pub(crate) fn read_command(args: &Args) -> Result<(), String> {
         })
 }
 
+/// The tail readers time the entries whose offset is a multiple of it.
+const SAMPLE_EVERY: u64 = 16;
+
 /// `perf-tail --dir D --format F --entry-bytes N --batch B --seconds S
 /// --readers R`: appends durable batches for S seconds while R cursors
 /// follow the head, and prints the writer's throughput and how long an
-/// entry took from its append to each cursor.
+/// entry took from its append to each cursor, timed on every 16th entry.
 pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
     let (dir, mode, format, segment_size) = perf_args(args)?;
     let entry_bytes: usize = args.get::<usize>("entry-bytes", 1024)?.max(8);
@@ -202,10 +205,14 @@ pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
                         while let Some(entry) =
                             cursor.next().await.map_err(|error| error.to_string())?
                         {
-                            let mut stamp = [0u8; 8];
-                            stamp.copy_from_slice(&entry[..8]);
-                            let appended = Duration::from_nanos(u64::from_le_bytes(stamp));
-                            delays.push(start.elapsed().saturating_sub(appended));
+                            // Every 16th entry, so the clock reads don't
+                            // weigh on the run; the Go harness does the same.
+                            if entry.offset() % SAMPLE_EVERY == 0 {
+                                let mut stamp = [0u8; 8];
+                                stamp.copy_from_slice(&entry[..8]);
+                                let appended = Duration::from_nanos(u64::from_le_bytes(stamp));
+                                delays.push(start.elapsed().saturating_sub(appended));
+                            }
                             seen.set(seen.get() + 1);
                         }
                         Ok::<Vec<Duration>, String>(delays)
@@ -217,9 +224,10 @@ pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
             let deadline = start + Duration::from_secs(seconds);
             while Instant::now() < deadline {
                 let mut pending = Vec::with_capacity(batch);
+                // One stamp for the batch: its entries are appended together.
+                let nanos = u64::try_from(start.elapsed().as_nanos()).expect("short run");
+                entry[..8].copy_from_slice(&nanos.to_le_bytes());
                 for _ in 0..batch {
-                    let nanos = u64::try_from(start.elapsed().as_nanos()).expect("short run");
-                    entry[..8].copy_from_slice(&nanos.to_le_bytes());
                     pending.push(log.append(&entry));
                 }
                 for append in pending {
@@ -247,7 +255,7 @@ pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
                 "entry_bytes={entry_bytes} entries={next} bytes={} seconds={:.3} delivered={} p50_us={} p99_us={} p999_us={}",
                 next * entry_bytes as u64,
                 elapsed.as_secs_f64(),
-                all.len(),
+                seen.iter().map(|seen| seen.get()).sum::<u64>(),
                 percentile(0.5),
                 percentile(0.99),
                 percentile(0.999),

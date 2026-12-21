@@ -49,6 +49,19 @@ pub enum Step<'a> {
 /// `bytes` starts at `position` and the chain value is `crc`.
 #[must_use]
 pub fn next_fragment(bytes: &[u8], position: u64, crc: u32, log_number: u32) -> Step<'_> {
+    parse(bytes, position, Some(crc), log_number)
+}
+
+/// Reads the fragment at `position` like [`next_fragment`], but takes its
+/// stored CRC without checking it: for bytes already checked, or written by
+/// this process. The header is still checked.
+#[must_use]
+pub fn next_fragment_unchecked(bytes: &[u8], position: u64, log_number: u32) -> Step<'_> {
+    parse(bytes, position, None, log_number)
+}
+
+/// `crc`: the chain value to check the fragment against, if any.
+fn parse(bytes: &[u8], position: u64, crc: Option<u32>, log_number: u32) -> Step<'_> {
     let left = block_remaining(position);
     if left <= HEADER_SIZE {
         return Step::Padding(left);
@@ -77,8 +90,10 @@ pub fn next_fragment(bytes: &[u8], position: u64, crc: u32, log_number: u32) -> 
     let Some(payload) = bytes.get(HEADER_SIZE..HEADER_SIZE + length) else {
         return Step::End(End::Incomplete);
     };
-    let actual = fragment_crc(crc, kind, log_number, payload);
-    if actual != unmask(stored) {
+    let actual = unmask(stored);
+    if let Some(crc) = crc
+        && fragment_crc(crc, kind, log_number, payload) != actual
+    {
         return Step::End(End::Corrupt);
     }
     Step::Fragment(Fragment {

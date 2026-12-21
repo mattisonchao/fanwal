@@ -274,3 +274,20 @@ fn clear_drops_every_chunk() {
     assert_eq!(cache.used(), 0);
     assert!(cache.has_room(10 * CHUNK));
 }
+
+#[test]
+fn cursors_marked_active_keep_their_refs() {
+    let mut cache = Cache::<()>::new(CHUNK, TTL);
+    let start = Instant::now();
+    let slot = Rc::new(CursorSlot::new(start));
+    cache.register(&slot);
+    slot.set_chunk(Some(cache.insert(chunk(1, 0), start)));
+    slot.mark_active();
+    cache.insert(chunk(1, 1), start + 2 * TTL);
+    assert!(slot.chunk().is_some(), "marked active since the last check");
+    cache.insert(chunk(1, 2), start + 3 * TTL - Duration::from_millis(1));
+    assert!(slot.chunk().is_some(), "idle for less than the TTL since");
+    cache.insert(chunk(1, 3), start + 3 * TTL);
+    assert!(slot.chunk().is_none(), "idle for the TTL since the check");
+    assert!(slot.take_released());
+}

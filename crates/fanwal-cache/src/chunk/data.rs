@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 
 use crate::chunk::buf::ChunkBuf;
@@ -35,6 +36,7 @@ impl ChunkKey {
 pub struct Chunk {
     key: ChunkKey,
     buf: ChunkBuf,
+    verified: Cell<usize>,
 }
 
 impl Chunk {
@@ -44,6 +46,7 @@ impl Chunk {
         Chunk {
             key,
             buf: ChunkBuf::with_capacity(capacity),
+            verified: Cell::new(0),
         }
     }
 
@@ -53,6 +56,7 @@ impl Chunk {
         Chunk {
             key,
             buf: ChunkBuf::from_vec(bytes),
+            verified: Cell::new(0),
         }
     }
 
@@ -94,6 +98,24 @@ impl Chunk {
     /// If they don't fit in the capacity.
     pub fn append(&self, bytes: &[u8]) {
         self.buf.append(bytes);
+    }
+
+    /// How many bytes from the start are known to check out: whole records
+    /// whose checksums were verified, or bytes the writer encoded itself.
+    /// Readers may skip checking the records inside them.
+    #[must_use]
+    pub fn verified(&self) -> usize {
+        self.verified.get()
+    }
+
+    /// Records that the bytes `from..to` check out. They extend the verified
+    /// bytes only if they start inside them or right after; otherwise there
+    /// would be a gap, and nothing changes.
+    pub fn mark_verified(&self, from: usize, to: usize) {
+        let verified = self.verified.get();
+        if from <= verified && to > verified {
+            self.verified.set(to.min(self.len()));
+        }
     }
 }
 

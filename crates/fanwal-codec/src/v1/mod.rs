@@ -10,4 +10,4 @@ mod record;
 mod test_support;
 
 pub use index::{INDEX_HEADER_SIZE, IndexError, decode_index, encode_index, index_position};
-pub use record::{HEADER_SIZE, Record, Step, checksum, encode, next_record};
+pub use record::{HEADER_SIZE, Record, Step, checksum, encode, next_record, next_record_unchecked};

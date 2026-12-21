@@ -411,11 +411,14 @@ func read(root string, size int32, readers int) error {
 	return nil
 }
 
+// sampleEvery: readers time the entries whose offset is a multiple of it.
+const sampleEvery = 16
+
 // tail appends durable batches for the given time while readers follow
 // the head, and prints the writer's throughput and how long an entry took
-// from its append to each reader (percentiles over every delivery). The Go
-// WAL has no wait for new entries, so a reader at the head polls every
-// 20 microseconds.
+// from its append to each reader (percentiles over the deliveries of every
+// 16th entry). The Go WAL has no wait for new entries, so a reader at the
+// head polls every 20 microseconds.
 func tail(root string, size int32, valueSize, batch, seconds, readers int) error {
 	w, err := open(root, size, &commit{offset: -1}, time.Hour)
 	if err != nil {
@@ -449,8 +452,11 @@ func tail(root string, size int32, valueSize, batch, seconds, readers int) error
 				if err != nil {
 					panic(err)
 				}
-				appended := start.Add(time.Duration(e.Timestamp))
-				delays[i] = append(delays[i], time.Since(appended))
+				// Every 16th entry, so the clock reads don't weigh on the run.
+				if e.Offset%sampleEvery == 0 {
+					appended := start.Add(time.Duration(e.Timestamp))
+					delays[i] = append(delays[i], time.Since(appended))
+				}
 				seen[i].Add(1)
 			}
 		}(i)
@@ -459,8 +465,10 @@ func tail(root string, size int32, valueSize, batch, seconds, readers int) error
 	entryBytes := 0
 	deadline := start.Add(time.Duration(seconds) * time.Second)
 	for time.Now().Before(deadline) {
+		// One stamp for the batch: its entries are appended together.
+		stamp := uint64(time.Since(start))
 		for i := 0; i < batch; i++ {
-			e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: uint64(time.Since(start))}
+			e := &proto.LogEntry{Term: 1, Offset: next, Value: value, Timestamp: stamp}
 			entryBytes = e.SizeVT()
 			if err := w.AppendAsync(e); err != nil {
 				return err
@@ -491,7 +499,7 @@ func tail(root string, size int32, valueSize, batch, seconds, readers int) error
 	delivered := int64(0)
 	for i := range delays {
 		all = append(all, delays[i]...)
-		delivered += int64(len(delays[i]))
+		delivered += seen[i].Load()
 	}
 	p50, p99, p999 := percentiles(all)
 	fmt.Printf("entry_bytes=%d entries=%d bytes=%d seconds=%.3f delivered=%d p50_us=%d p99_us=%d p999_us=%d\n",

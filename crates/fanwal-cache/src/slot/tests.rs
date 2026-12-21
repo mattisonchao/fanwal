@@ -61,3 +61,23 @@ fn set_pending_replaces_the_decoded_record() {
     slot.set_pending(None);
     assert!(slot.pending().is_none());
 }
+
+#[test]
+fn a_cursor_marked_active_counts_as_active_at_the_next_check() {
+    let start = Instant::now();
+    let slot = CursorSlot::<u32>::new(start);
+    assert_eq!(
+        slot.settle(start + Duration::from_secs(1)),
+        start,
+        "not marked"
+    );
+    slot.mark_active();
+    let check = start + Duration::from_secs(5);
+    assert_eq!(slot.settle(check), check);
+    assert_eq!(slot.last_active(), check);
+    assert_eq!(
+        slot.settle(check + Duration::from_secs(5)),
+        check,
+        "the mark counts once: idle since that check"
+    );
+}

@@ -65,3 +65,25 @@ fn debug_shows_the_key_and_sizes_not_the_bytes() {
     assert!(shown.contains("capacity: 8"), "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
 }
+
+#[test]
+fn verified_bytes_grow_only_without_a_gap() {
+    let chunk = Chunk::with_capacity(ChunkKey::new(0, 0), 64);
+    chunk.append(&[1; 40]);
+    assert_eq!(chunk.verified(), 0, "nothing is verified at first");
+    chunk.mark_verified(10, 20);
+    assert_eq!(chunk.verified(), 0, "a gap from the start");
+    chunk.mark_verified(0, 10);
+    chunk.mark_verified(10, 20);
+    assert_eq!(chunk.verified(), 20);
+    chunk.mark_verified(5, 15);
+    assert_eq!(chunk.verified(), 20, "never moves back");
+    chunk.mark_verified(20, 60);
+    assert_eq!(chunk.verified(), 40, "never past the filled bytes");
+}
+
+#[test]
+fn a_chunk_read_from_disk_starts_unverified() {
+    let chunk = Chunk::from_vec(ChunkKey::new(7, 1), b"read from disk".to_vec());
+    assert_eq!(chunk.verified(), 0);
+}

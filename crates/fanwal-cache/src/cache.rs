@@ -165,7 +165,7 @@ impl<P> Cache<P> {
     fn expire(&mut self, now: Instant) {
         self.slots.retain(|slot| slot.strong_count() > 0);
         for slot in self.slots.iter().filter_map(Weak::upgrade) {
-            if now.saturating_duration_since(slot.last_active()) >= self.ttl {
+            if now.saturating_duration_since(slot.settle(now)) >= self.ttl {
                 slot.release();
             }
         }

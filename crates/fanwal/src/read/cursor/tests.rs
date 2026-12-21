@@ -1,10 +1,11 @@
 use std::future::poll_fn;
+use std::path::PathBuf;
 
 use super::*;
-use crate::Log;
 use crate::testing::{
     CHUNK, WakeCount, append_all, builder, entry, read_all, shared, temp_dir, v1_builder,
 };
+use crate::{Log, LogBuilder};
 
 /// Payload sizes that put V1 record boundaries on and around chunk
 /// boundaries: a header that straddles the end of chunk 0, a header that
@@ -314,4 +315,75 @@ async fn debug_shows_the_offset() {
         "its offset only"
     );
     read_all(&log, 0, 3).await;
+}
+
+/// Reads from the start until reading fails; the entries read before.
+async fn entries_before_an_error(log: &Log) -> u64 {
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let mut read = 0;
+    loop {
+        match cursor.next().await {
+            Ok(Some(got)) => {
+                assert!(*got == *entry(read), "entry {read} is whole");
+                read += 1;
+            }
+            Ok(None) => panic!("the log closed"),
+            Err(error) => {
+                assert!(matches!(error, Error::Corrupt { .. }), "{error:?}");
+                return read;
+            }
+        }
+    }
+}
+
+/// The checks cursors share: the writer's chunk needs none, a chunk read
+/// from disk is checked once, and a damaged one fails every cursor.
+async fn checks_are_shared(builder: LogBuilder, path: PathBuf) {
+    let log = builder.open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    let key = ChunkKey::new(0, 0);
+    let cached = |log: &Log| shared(log).cache.borrow().get(key).expect("cached");
+    let chunk = cached(&log);
+    assert_eq!(chunk.verified(), chunk.len(), "the writer's bytes");
+    drop(chunk);
+
+    // Read from disk: the first cursor checks, so the chunk is verified.
+    shared(&log).cache.borrow_mut().clear();
+    read_all(&log, 0, 40).await;
+    let chunk = cached(&log);
+    assert_eq!(chunk.verified(), chunk.len(), "checked by the first read");
+    read_all(&log, 0, 40).await;
+    drop(chunk);
+
+    // A byte flipped on its way from disk: every cursor stops at it.
+    shared(&log).cache.borrow_mut().clear();
+    let mut bytes = std::fs::read(&path).expect("reads the segment");
+    let written = usize::try_from(log.shared().state.borrow().segments[&0].written).unwrap();
+    bytes.truncate(written);
+    bytes[written / 2] ^= 1;
+    let damaged = Rc::new(Chunk::from_vec(key, bytes));
+    shared(&log)
+        .cache
+        .borrow_mut()
+        .insert(damaged.clone(), std::time::Instant::now());
+    let first = entries_before_an_error(&log).await;
+    assert!(first < 40, "the damage is found");
+    assert!(damaged.verified() <= written / 2, "not past the damage");
+    assert_eq!(entries_before_an_error(&log).await, first, "again");
+}
+
+#[compio::test]
+async fn v2_cursors_share_their_checks() {
+    let dir = temp_dir();
+    checks_are_shared(builder(dir.path()), crate::testing::v2_path(dir.path(), 0)).await;
+}
+
+#[compio::test]
+async fn v1_cursors_share_their_checks() {
+    let dir = temp_dir();
+    checks_are_shared(
+        v1_builder(dir.path()),
+        crate::testing::v1_path(dir.path(), 0),
+    )
+    .await;
 }

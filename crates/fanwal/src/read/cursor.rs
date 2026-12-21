@@ -3,13 +3,12 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey, CursorSlot};
 use fanwal_codec::v1;
 use fanwal_codec::{
-    End, FragmentKind, HEADER_SIZE, RecordAssembler, Step, chain_seed, decode_batch, log_number,
-    next_fragment,
+    End, Fragment, FragmentKind, HEADER_SIZE, RecordAssembler, Step, chain_seed, decode_batch,
+    log_number, next_fragment, next_fragment_unchecked,
 };
 
 use crate::error::Error;
@@ -21,6 +20,47 @@ use crate::state::{IndexPoint, Pending, Shared, Status, Storage};
 /// How many entries a cursor returns in a row before it yields, so a cursor
 /// with a long backlog doesn't hold the thread.
 const BUDGET: u32 = 128;
+
+/// The most V1 records a cursor decodes at once.
+const V1_RUN: usize = 256;
+
+/// The fragment at `in_chunk` in `chunk`, where `bytes` starts. Its CRC is
+/// checked only if no reader checked it before, nor the writer wrote it.
+fn fragment_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8], place: Place) -> Step<'a> {
+    let log = log_number(place.segment);
+    let verified = chunk.verified();
+    if in_chunk < verified
+        && let Step::Fragment(fragment) = next_fragment_unchecked(bytes, place.position, log)
+        && in_chunk + fragment.size <= verified
+    {
+        return Step::Fragment(fragment);
+    }
+    let step = next_fragment(bytes, place.position, place.crc, log);
+    match step {
+        Step::Fragment(Fragment { size, .. }) | Step::Padding(size) => {
+            chunk.mark_verified(in_chunk, in_chunk + size);
+        }
+        Step::End(_) => {}
+    }
+    step
+}
+
+/// The V1 record at `in_chunk` in `chunk`, where `bytes` starts, checked
+/// like [`fragment_at`].
+fn v1_record_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8]) -> v1::Step<'a> {
+    let verified = chunk.verified();
+    if in_chunk < verified
+        && let v1::Step::Record(record) = v1::next_record_unchecked(bytes)
+        && in_chunk + record.size <= verified
+    {
+        return v1::Step::Record(record);
+    }
+    let step = v1::next_record(bytes);
+    if let v1::Step::Record(record) = step {
+        chunk.mark_verified(in_chunk, in_chunk + record.size);
+    }
+    step
+}
 
 /// A position in the log that reads forward. `!Send`; dropping it releases
 /// its memory.
@@ -100,7 +140,7 @@ impl Cursor {
     }
 
     fn poll_entry(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Entry>, Error>> {
-        self.slot.touch(Instant::now());
+        self.slot.mark_active();
         loop {
             {
                 let shared = self.shared.clone();
@@ -173,17 +213,18 @@ impl Cursor {
         let entry = {
             let pending = self.slot.pending();
             let pending = pending.as_ref()?;
-            let at = self.next_offset.checked_sub(pending.first_offset);
-            let range = at
-                .and_then(|at| usize::try_from(at).ok())
-                .and_then(|at| pending.entries.get(at));
-            range.map(|range| {
-                Entry::new(
+            let at = self
+                .next_offset
+                .checked_sub(pending.first_offset)
+                .and_then(|at| usize::try_from(at).ok());
+            at.and_then(|at| {
+                let range = pending.entries.get(at)?;
+                Some(Entry::new(
                     self.next_offset,
                     pending.storage.clone(),
                     range.clone(),
-                    pending.checksum,
-                )
+                    pending.checksums.get(at).copied(),
+                ))
             })
         };
         match entry {
@@ -296,7 +337,7 @@ impl Cursor {
                 }
             }
             let bytes = chunk.bytes().get(in_chunk..valid).unwrap_or_default();
-            match next_fragment(bytes, place.position, place.crc, log_number(place.segment)) {
+            match fragment_at(&chunk, in_chunk, bytes, place) {
                 Step::Padding(skip) => {
                     place.position += skip as u64;
                     self.place = Some(place);
@@ -414,19 +455,47 @@ impl Cursor {
             self.set_v1_record(place.segment, joining.start, storage, 0, len, crc);
             return Some(Ok(()));
         }
-        match v1::next_record(bytes) {
-            v1::Step::Record(record) => {
-                let start = IndexPoint {
-                    first_offset: place.offset,
-                    position: place.position,
-                    crc: record.previous,
-                };
-                let (crc, len, size) = (record.crc, record.payload.len(), record.size);
-                place.position += size as u64;
-                place.offset += 1;
+        match v1_record_at(chunk, in_chunk, bytes) {
+            v1::Step::Record(mut record) => {
+                // Takes the run of whole records here at once, rather than
+                // one record per call.
+                let first_offset = place.offset;
+                let mut entries = Vec::new();
+                let mut checksums = Vec::new();
+                let mut at = in_chunk;
+                let mut state = self.shared.state.borrow_mut();
+                let mut info = state.segments.get_mut(&place.segment);
+                loop {
+                    if let Some(info) = info.as_mut() {
+                        info.add_point(IndexPoint {
+                            first_offset: place.offset,
+                            position: place.position,
+                            crc: record.previous,
+                        });
+                    }
+                    let from = at + v1::HEADER_SIZE;
+                    entries.push(from..from + record.payload.len());
+                    checksums.push(record.crc);
+                    place.position += record.size as u64;
+                    place.offset += 1;
+                    at += record.size;
+                    if entries.len() == V1_RUN {
+                        break;
+                    }
+                    match v1_record_at(chunk, at, &bytes[at - in_chunk..]) {
+                        v1::Step::Record(next) => record = next,
+                        // The next call reads on from here.
+                        _ => break,
+                    }
+                }
+                drop(state);
                 self.place = Some(place);
-                let storage = Storage::Chunk(chunk.clone());
-                self.set_v1_record(place.segment, start, storage, in_chunk, len, crc);
+                self.slot.set_pending(Some(Pending {
+                    first_offset,
+                    entries,
+                    storage: Storage::Chunk(chunk.clone()),
+                    checksums,
+                }));
                 Some(Ok(()))
             }
             v1::Step::Continues(size) if runs_to_chunk_end => {
@@ -503,7 +572,7 @@ impl Cursor {
             first_offset: start.first_offset,
             entries: vec![entry],
             storage,
-            checksum: Some(crc),
+            checksums: vec![crc],
         }));
     }
 
@@ -539,7 +608,7 @@ impl Cursor {
             first_offset: batch.first_offset,
             entries,
             storage,
-            checksum: None,
+            checksums: Vec::new(),
         }));
         Ok(())
     }

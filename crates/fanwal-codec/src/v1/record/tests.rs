@@ -108,3 +108,26 @@ fn a_zero_size_ends_the_data_whatever_follows() {
     header.extend_from_slice(&[0xff; 8]);
     assert!(matches!(next_record(&header), Step::End));
 }
+
+#[test]
+fn unchecked_reads_take_the_stored_crc_without_checking_it() {
+    let mut bytes = Vec::new();
+    let crc = encode(7, b"hello", &mut bytes);
+    let Step::Record(read) = next_record_unchecked(&bytes) else {
+        panic!("a good record reads unchecked");
+    };
+    assert_eq!(
+        (read.payload, read.previous, read.crc),
+        (&b"hello"[..], 7, crc)
+    );
+    bytes[HEADER_SIZE] ^= 1;
+    assert!(matches!(next_record(&bytes), Step::Corrupt));
+    assert!(
+        matches!(next_record_unchecked(&bytes), Step::Record(_)),
+        "the payload isn't checked"
+    );
+    assert!(matches!(
+        next_record_unchecked(&bytes[..5]),
+        Step::Continues(_)
+    ));
+}

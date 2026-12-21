@@ -15,5 +15,5 @@ pub use block::{
     BLOCK_SIZE, FragmentKind, HEADER_SIZE, block_remaining, chain_seed, fragment_crc, log_number,
     mask, unmask,
 };
-pub use reader::{End, Fragment, Step, next_fragment};
+pub use reader::{End, Fragment, Step, next_fragment, next_fragment_unchecked};
 pub use writer::RecordWriter;

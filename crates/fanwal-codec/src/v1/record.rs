@@ -60,6 +60,18 @@ pub enum Step<'a> {
 /// previous CRC the record stores, not against the record before it.
 #[must_use]
 pub fn next_record(bytes: &[u8]) -> Step<'_> {
+    parse(bytes, true)
+}
+
+/// Reads the record at the start of `bytes` without checking its CRC: for
+/// bytes already checked, or written by this process. Never returns
+/// [`Step::Corrupt`].
+#[must_use]
+pub fn next_record_unchecked(bytes: &[u8]) -> Step<'_> {
+    parse(bytes, false)
+}
+
+fn parse(bytes: &[u8], verify: bool) -> Step<'_> {
     let Some(header) = bytes.get(..HEADER_SIZE) else {
         return Step::Continues(HEADER_SIZE);
     };
@@ -76,7 +88,7 @@ pub fn next_record(bytes: &[u8]) -> Step<'_> {
         return Step::Continues(total);
     };
     let (previous, crc) = (word(4), word(8));
-    if checksum(previous, payload) != crc {
+    if verify && checksum(previous, payload) != crc {
         return Step::Corrupt;
     }
     Step::Record(Record {

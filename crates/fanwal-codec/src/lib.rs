@@ -26,5 +26,6 @@ pub use v2::batch::{
 };
 pub use v2::record::{
     BLOCK_SIZE, End, Fragment, FragmentKind, HEADER_SIZE, RecordAssembler, RecordWriter, Step,
-    block_remaining, chain_seed, fragment_crc, log_number, mask, next_fragment, unmask,
+    block_remaining, chain_seed, fragment_crc, log_number, mask, next_fragment,
+    next_fragment_unchecked, unmask,
 };

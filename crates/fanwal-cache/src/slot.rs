@@ -16,6 +16,7 @@ pub struct CursorSlot<P> {
     chunk: RefCell<Option<Rc<Chunk>>>,
     pending: RefCell<Option<P>>,
     last_active: Cell<Instant>,
+    active: Cell<bool>,
     released: Cell<bool>,
 }
 
@@ -27,6 +28,7 @@ impl<P> CursorSlot<P> {
             chunk: RefCell::new(None),
             pending: RefCell::new(None),
             last_active: Cell::new(now),
+            active: Cell::new(false),
             released: Cell::new(false),
         }
     }
@@ -36,9 +38,26 @@ impl<P> CursorSlot<P> {
         self.last_active.set(now);
     }
 
-    /// When the cursor was last active.
+    /// Marks the cursor active without reading the clock, which costs too
+    /// much to read on every entry: the next idle check takes the time it
+    /// runs at instead, see [`CursorSlot::settle`].
+    pub fn mark_active(&self) {
+        self.active.set(true);
+    }
+
+    /// When the cursor was last active, as far as is known.
     #[must_use]
     pub fn last_active(&self) -> Instant {
+        self.last_active.get()
+    }
+
+    /// When the cursor was last active, checked at `now`: a cursor marked
+    /// active since the last check counts as active at `now`. So a cursor is
+    /// found idle at most one check later than it would be by its clock.
+    pub fn settle(&self, now: Instant) -> Instant {
+        if self.active.replace(false) {
+            self.last_active.set(now);
+        }
         self.last_active.get()
     }
 

@@ -401,7 +401,10 @@ impl Writer {
             let key = ChunkKey::new(base, index);
             let chunk = self.tail_chunk(shared, key, in_chunk, now);
             if let Some(chunk) = &chunk {
+                // The writer encoded these bytes: readers needn't check them.
+                let from = chunk.len();
                 chunk.append(&bytes[..take]);
+                chunk.mark_verified(from, chunk.len());
                 if chunk.len() == chunk_size {
                     self.tail = None;
                 }
