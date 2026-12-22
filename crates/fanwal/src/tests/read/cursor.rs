@@ -548,3 +548,352 @@ async fn forgotten_joined_records_are_pruned() {
         "{joined} joined records tracked after {records}, most held by no cursor"
     );
 }
+
+/// Makes `bytes` the only chunk with `key` in the log's cache, marked
+/// checked up to `verified` bytes.
+fn cache_only(log: &Log, key: ChunkKey, bytes: Vec<u8>, verified: usize) -> Rc<Chunk> {
+    let chunk = Rc::new(Chunk::from_vec(key, bytes));
+    chunk.mark_verified(0, verified);
+    let shared = shared(log);
+    let mut cache = shared.cache.borrow_mut();
+    cache.clear();
+    cache.insert(chunk.clone(), std::time::Instant::now());
+    chunk
+}
+
+/// The bytes of the cached chunk with `key`.
+fn cached_bytes(log: &Log, key: ChunkKey) -> Vec<u8> {
+    let chunk = shared(log).cache.borrow().get(key).expect("cached");
+    chunk.bytes().to_vec()
+}
+
+/// How far the segment with `base` is written.
+fn written(log: &Log, base: u64) -> u64 {
+    shared(log).state.borrow().segments[&base].written
+}
+
+/// Appends each payload, one record each: every append is awaited before
+/// the next.
+async fn append_each(log: &Log, payloads: &[Vec<u8>]) {
+    for (offset, payload) in (log.next_offset()..).zip(payloads) {
+        let got = log.append(payload).await.expect("appends").offset;
+        assert_eq!(got, offset, "offsets in order");
+    }
+}
+
+/// Reads `payloads` back from offset 0.
+async fn read_payloads(log: &Log, payloads: &[Vec<u8>]) {
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    for (offset, payload) in (0..).zip(payloads) {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "in order");
+        assert!(*read == **payload, "entry {offset} comes back whole");
+    }
+}
+
+#[compio::test]
+async fn a_cursor_at_the_head_of_a_failed_log_fails() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    shared(&log).state.borrow_mut().status = Status::Failed;
+    for offset in 0..3 {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "what was durable is still read");
+    }
+    assert!(
+        matches!(cursor.next().await, Err(Error::Failed)),
+        "at the head, the failure instead of a wait"
+    );
+}
+
+#[compio::test]
+async fn a_cursor_whose_segment_is_gone_finds_its_offset_trimmed() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_each(&log, &(0..5).map(entry).collect::<Vec<_>>()).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    for _ in 0..2 {
+        cursor.next().await.expect("reads").expect("an entry");
+    }
+    // The segment it reads goes without a new generation.
+    shared(&log).state.borrow_mut().segments.remove(&0);
+    assert!(
+        matches!(cursor.next().await, Err(Error::Trimmed { first: 0 })),
+        "no segment holds its offset any more"
+    );
+}
+
+#[compio::test]
+async fn a_chunk_that_fails_to_load_fails_the_read() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    shared(&log)
+        .state
+        .borrow_mut()
+        .segments
+        .get_mut(&0)
+        .expect("segment 0")
+        .reader = None;
+    shared(&log).cache.borrow_mut().clear();
+    std::fs::remove_file(crate::testing::v2_path(dir.path(), 0)).expect("removes");
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    assert!(
+        matches!(cursor.next().await, Err(Error::Io(_))),
+        "the segment file can't be opened"
+    );
+}
+
+#[compio::test]
+async fn a_cursor_skips_the_padding_at_the_end_of_a_block() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    // Three records of 10 896 + 25 bytes end 5 bytes before the block
+    // does: too few for a header, so the writer pads them.
+    let mut payloads: Vec<Vec<u8>> = (0..3).map(|at| vec![at; 10_896]).collect();
+    append_each(&log, &payloads).await;
+    assert_eq!(written(&log, 0), CHUNK as u64 - 5, "the plan");
+    payloads.push(vec![7; 100]);
+    log.append(&payloads[3]).await.expect("appends");
+    read_payloads(&log, &payloads).await;
+    shared(&log).cache.borrow_mut().clear();
+    read_payloads(&log, &payloads).await;
+}
+
+#[compio::test]
+async fn fragments_out_of_order_are_corrupt() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_joined_record(&log, 1).await;
+    let key = ChunkKey::new(0, 0);
+    let mut bytes = cached_bytes(&log, key);
+    assert_eq!(
+        FragmentKind::from_byte(bytes[6]),
+        Some(FragmentKind::First),
+        "the record starts with its first fragment"
+    );
+    // A middle fragment with no first before it; checked, so only the
+    // order can fail.
+    bytes[6] = FragmentKind::Middle.as_byte();
+    let len = bytes.len();
+    cache_only(&log, key, bytes, len);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    assert!(
+        matches!(
+            cursor.next().await,
+            Err(Error::Corrupt {
+                segment: 0,
+                position: 0
+            })
+        ),
+        "a record can't start in its middle"
+    );
+}
+
+#[compio::test]
+async fn a_record_that_is_not_a_batch_is_corrupt() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    // A whole fragment whose 3 bytes are too few for a batch.
+    let mut bytes = vec![0; 4];
+    bytes.extend_from_slice(&3_u16.to_le_bytes());
+    bytes.push(FragmentKind::Full.as_byte());
+    bytes.extend_from_slice(&log_number(0).to_le_bytes());
+    bytes.extend_from_slice(&[1, 2, 3]);
+    let len = bytes.len();
+    cache_only(&log, ChunkKey::new(0, 0), bytes, len);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    assert!(
+        matches!(
+            cursor.next().await,
+            Err(Error::Corrupt {
+                segment: 0,
+                position: 0
+            })
+        ),
+        "the batch doesn't decode"
+    );
+}
+
+/// A cached chunk of the segment being written that holds less than was
+/// durable when the cursor reads it: the cursor reads the chunk again.
+async fn a_stale_chunk_is_read_again(builder: LogBuilder) {
+    let log = builder.open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    let key = ChunkKey::new(0, 0);
+    let mut bytes = cached_bytes(&log, key);
+    let written = usize::try_from(written(&log, 0)).expect("small");
+    assert!(written < CHUNK, "the entries fit the first chunk");
+    bytes.truncate(written / 2 + 3);
+    let len = bytes.len();
+    let stale = cache_only(&log, key, bytes, len);
+    read_all(&log, 0, 40).await;
+    let chunk = shared(&log).cache.borrow().get(key).expect("cached again");
+    assert!(!Rc::ptr_eq(&chunk, &stale), "the stale chunk was dropped");
+    assert!(chunk.len() >= written, "the durable bytes were read");
+}
+
+#[compio::test]
+async fn a_stale_v2_chunk_is_read_again() {
+    let dir = temp_dir();
+    a_stale_chunk_is_read_again(builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_stale_v1_chunk_is_read_again() {
+    let dir = temp_dir();
+    a_stale_chunk_is_read_again(v1_builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_stale_chunk_in_a_v1_record_being_joined_is_read_again() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let payloads = [payload(0, 35_000), payload(1, 100)];
+    append_each(&log, &payloads).await;
+    let disk = std::fs::read(crate::testing::v1_path(dir.path(), 0)).expect("reads");
+    // The second chunk holds less than the rest of the first record.
+    let stale = disk[CHUNK..CHUNK + 1000].to_vec();
+    cache_only(&log, ChunkKey::new(0, 1), stale, 0);
+    read_payloads(&log, &payloads).await;
+}
+
+#[compio::test]
+async fn a_short_chunk_of_a_sealed_v1_segment_is_corrupt() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let payloads: Vec<Vec<u8>> = (0..12).map(|offset| payload(offset, 15_000)).collect();
+    append_each(&log, &payloads).await;
+    assert!(
+        !shared(&log).state.borrow().segments[&0].active,
+        "segment 0 is sealed"
+    );
+    let disk = std::fs::read(crate::testing::v1_path(dir.path(), 0)).expect("reads");
+    // Cut in the middle of the third record, which runs into chunk 1.
+    cache_only(&log, ChunkKey::new(0, 0), disk[..31_000].to_vec(), 0);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    for (offset, payload) in payloads.iter().take(2).enumerate() {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert!(*read == **payload, "entry {offset} is whole");
+    }
+    assert!(
+        matches!(cursor.next().await, Err(Error::Corrupt { segment: 0, .. })),
+        "a sealed segment has no more bytes to come"
+    );
+}
+
+#[compio::test]
+async fn a_damaged_v1_record_joined_across_chunks_is_corrupt() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_each(&log, &[payload(0, 35_000), payload(1, 100)]).await;
+    let disk = std::fs::read(crate::testing::v1_path(dir.path(), 0)).expect("reads");
+    let mut damaged = disk[CHUNK..2 * CHUNK].to_vec();
+    damaged[100] ^= 1;
+    cache_only(&log, ChunkKey::new(0, 1), damaged, 0);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    assert!(
+        matches!(
+            cursor.next().await,
+            Err(Error::Corrupt {
+                segment: 0,
+                position: 0
+            })
+        ),
+        "the joined record's CRC doesn't match"
+    );
+}
+
+#[compio::test]
+async fn a_cursor_decodes_v1_records_in_runs() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let count = V1_RUN + 44;
+    let appends: Vec<_> = (0..count)
+        .map(|at| log.append(&payload(at as u64, 10)))
+        .collect();
+    for append in appends {
+        append.await.expect("appends");
+    }
+    assert!(
+        written(&log, 0) < CHUNK as u64,
+        "every record is in the first chunk"
+    );
+    let payloads: Vec<Vec<u8>> = (0..count).map(|at| payload(at as u64, 10)).collect();
+    read_payloads(&log, &payloads).await;
+    shared(&log).cache.borrow_mut().clear();
+    read_payloads(&log, &payloads).await;
+}
+
+#[compio::test]
+async fn a_joined_record_from_another_chain_is_not_shared() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_joined_record(&log, 1).await;
+    let mut first = log.cursor(0).expect("a cursor");
+    let mut second = log.cursor(0).expect("a cursor");
+    let joined = first.next().await.expect("reads").expect("an entry");
+    for joined in shared(&log).state.borrow_mut().joined.values_mut() {
+        joined.start_crc ^= 1;
+    }
+    let read = second.next().await.expect("reads").expect("an entry");
+    assert!(*read == *joined, "the same entry");
+    assert_ne!(
+        read.as_ptr(),
+        joined.as_ptr(),
+        "joined again: the shared one starts from another CRC"
+    );
+}
+
+/// A cursor that holds a stale chunk another reader already dropped from
+/// the cache reads the chunk again, and leaves the cache as it is.
+async fn a_stale_chunk_no_longer_cached_is_read_again(builder: LogBuilder) {
+    let log = builder.open().await.expect("opens");
+    let payloads: Vec<Vec<u8>> = (0..10).map(|offset| payload(offset, 100)).collect();
+    append_each(&log, &payloads[..1]).await;
+    let record = usize::try_from(written(&log, 0)).expect("small");
+    append_each(&log, &payloads[1..]).await;
+    let key = ChunkKey::new(0, 0);
+    let mut bytes = cached_bytes(&log, key);
+    // Cut in the middle of the sixth record.
+    bytes.truncate(5 * record + record / 2);
+    cache_only(&log, key, bytes, 0);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    for offset in 0..5 {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "in order");
+    }
+    shared(&log).cache.borrow_mut().clear();
+    for (offset, payload) in (5..).zip(&payloads[5..]) {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "in order");
+        assert!(*read == **payload, "entry {offset} read again from disk");
+    }
+}
+
+#[compio::test]
+async fn a_stale_v2_chunk_no_longer_cached_is_read_again() {
+    let dir = temp_dir();
+    a_stale_chunk_no_longer_cached_is_read_again(builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_stale_v1_chunk_no_longer_cached_is_read_again() {
+    let dir = temp_dir();
+    a_stale_chunk_no_longer_cached_is_read_again(v1_builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_v1_record_across_three_chunks_reads_back() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    // The second record starts in chunk 0, fills chunk 1 and ends in 2.
+    let sizes = [30_000, 40_000, 100];
+    append_sizes(&log, &sizes).await;
+    read_sizes(&log, &sizes, 0).await;
+    shared(&log).cache.borrow_mut().clear();
+    read_sizes(&log, &sizes, 0).await;
+}
