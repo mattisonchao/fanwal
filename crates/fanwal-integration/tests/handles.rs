@@ -71,7 +71,7 @@ async fn wait_durable_agrees_with_append_under_truncates_resets_and_close() {
         if compio_sim::rand::chance(0.3) {
             let offset = log.next_offset() + compio_sim::rand::range(0..30);
             let waiter = log.wait_durable(offset);
-            ahead.push(compio::runtime::spawn(async move { waiter.await }));
+            ahead.push(compio::runtime::spawn(waiter));
         }
         if compio_sim::rand::chance(0.2) {
             let before = log.head();
@@ -148,7 +148,7 @@ async fn wait_durable_fails_with_a_failed_disk() {
                 let offset = log.next_offset();
                 let append = appender.append();
                 let waiter = log.wait_durable(offset);
-                waiters.push((offset, compio::runtime::spawn(async move { waiter.await })));
+                waiters.push((offset, compio::runtime::spawn(waiter)));
                 append
             })
             .collect();

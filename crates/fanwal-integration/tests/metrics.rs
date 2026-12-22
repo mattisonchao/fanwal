@@ -436,7 +436,7 @@ async fn a_cloned_append_is_counted_once() {
     let tasks: Vec<_> = (0..4)
         .map(|_| {
             let clone = append.clone();
-            compio::runtime::spawn(async move { clone.await })
+            compio::runtime::spawn(clone)
         })
         .collect();
     assert!(
