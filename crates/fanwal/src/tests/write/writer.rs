@@ -405,24 +405,50 @@ async fn truncate_inside_a_record_writes_back_the_entries_before() {
         assert_eq!(state.generation, 1, "a truncate starts a generation");
         assert_eq!(state.ended_heads, [50], "the old head, for older appends");
         assert!(!state.truncating, "the truncate is over");
+        assert!(!state.segments[&0].active, "the cut segment is sealed");
+        assert!(state.segments[&10].active, "a segment at the cut batch");
     }
-    let batches = v2_batches(&log, 0).await;
-    let firsts: Vec<u64> = batches.iter().map(|(_, first, _)| *first).collect();
-    assert_eq!(firsts, [0, 10], "the cut record was written again, shorter");
+    // The entries the cut batch keeps are written again in a segment of
+    // their own, at its first offset; the old segment ends before it.
+    let firsts: Vec<u64> = v2_batches(&log, 0)
+        .await
+        .iter()
+        .map(|(_, first, _)| *first)
+        .collect();
+    assert_eq!(firsts, [0], "the old segment ends before the cut batch");
+    let batches = v2_batches(&log, 10).await;
+    assert_eq!(batches.len(), 1, "one batch in the new segment");
+    assert_eq!(batches[0].1, 10, "at the cut batch's first offset");
     assert_eq!(
-        batches[1].2.len(),
+        batches[0].2.len(),
         15,
         "with the entries before the new head"
     );
-    let written = shared.state.borrow().segments[&0].written;
     assert!(
-        shared.state.borrow().segments[&0]
-            .index
-            .iter()
-            .all(|point| point.position < written),
-        "no index point past the cut"
+        !dir.path().join("cut.seg").exists(),
+        "the file was renamed into place"
     );
     read_all(&log, 0, 25).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 25, "the truncate is durable");
+    read_all(&log, 0, 25).await;
+}
+
+#[compio::test]
+async fn truncate_inside_the_first_record_of_a_segment_replaces_it() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    log.truncate(4).await.expect("truncates");
+    assert_eq!(bases(&log), [0], "one segment still");
+    let batches = v2_batches(&log, 0).await;
+    assert_eq!(batches.len(), 1, "the new file holds one batch");
+    assert_eq!(batches[0].2.len(), 4, "the entries before the new head");
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 4, "the truncate is durable");
+    read_all(&log, 0, 4).await;
 }
 
 #[compio::test]

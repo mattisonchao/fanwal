@@ -496,3 +496,48 @@ async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
     let entry = cursor.next().await.expect("reads").expect("an entry");
     assert!(*entry == [1; 1000], "the last entry left");
 }
+
+#[compio::test]
+async fn a_reset_cut_short_is_finished_when_opening() {
+    for v1 in [false, true] {
+        let dir = temp_dir();
+        let make = |dir: &Path| if v1 { v1_builder(dir) } else { builder(dir) };
+        let log = make(dir.path()).open().await.expect("opens");
+        append_all(&log, 0..400).await;
+        log.close().await.expect("closes");
+        // What a crash leaves when it lands after a reset to 1000 made its
+        // segment and before the old ones were all gone.
+        let format = if v1 { Format::V1 } else { Format::V2 };
+        std::fs::write(format.reset_path(dir.path(), 1000), vec![0; 4096]).expect("writes");
+        let log = make(dir.path()).open().await.expect("reopens");
+        assert_eq!(
+            (log.first_offset(), log.head()),
+            (1000, 1000),
+            "the reset is finished"
+        );
+        assert_eq!(
+            segments(&log),
+            [(1000, format, true)],
+            "only its segment is left"
+        );
+        log.close().await.expect("closes");
+        let names = file_names(dir.path());
+        assert!(
+            !names.iter().any(|name| name.starts_with("reset-")),
+            "{names:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_cut_file_left_behind_is_removed() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    log.close().await.expect("closes");
+    // The truncate that wrote it never took effect.
+    std::fs::write(dir.path().join("cut.seg"), vec![1; 4096]).expect("writes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 10, "the log is as it was");
+    assert!(!dir.path().join("cut.seg").exists(), "the file is gone");
+}

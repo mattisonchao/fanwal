@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use fanwal_segment::{segment_path, v1_segment_path};
+use fanwal_segment::{reset_path, segment_path, v1_reset_path, v1_segment_path};
 
 /// The format of the segments a log writes. A log reads segments of either
 /// format; see [`LogBuilder::format`](crate::LogBuilder::format) for how a
@@ -28,6 +28,15 @@ impl Format {
         match self {
             Format::V1 => v1_segment_path(dir, base),
             Format::V2 => segment_path(dir, base),
+        }
+    }
+
+    /// Where a reset makes the segment with `base` offset in `dir`, before
+    /// the old segments are gone and it takes its name.
+    pub(crate) fn reset_path(self, dir: &Path, base: u64) -> PathBuf {
+        match self {
+            Format::V1 => v1_reset_path(dir, base),
+            Format::V2 => reset_path(dir, base),
         }
     }
 

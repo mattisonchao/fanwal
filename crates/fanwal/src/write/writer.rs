@@ -6,8 +6,8 @@ use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
 use fanwal_segment::{
-    AnySegment, Segment, SegmentReader, end_marker_len, remove_file_if_exists, segment_path,
-    spare_path, sync_dir, v1_index_path, write_index_file,
+    AnySegment, Segment, SegmentReader, cut_path, end_marker_len, remove_file_if_exists,
+    segment_path, spare_path, sync_dir, v1_index_path, write_index_file,
 };
 
 use crate::error::Error;
@@ -640,6 +640,20 @@ impl Writer {
     /// reusing a V2 spare file when one is kept. A V1 segment chains from
     /// `chain`.
     async fn start_segment(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
+        let path = shared.options.format.segment_path(&shared.dir, base);
+        let segment = self.create_segment(shared, base, &path).await?;
+        self.adopt(shared, base, segment);
+        Ok(())
+    }
+
+    /// Creates a segment file with `base` offset at `path`, reusing a V2
+    /// spare file when one is kept; its name is durable.
+    async fn create_segment(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        path: &std::path::Path,
+    ) -> Result<AnySegment, Error> {
         let dir = shared.dir.clone();
         let format = shared.options.format;
         let mut spare = None;
@@ -660,18 +674,16 @@ impl Writer {
             spare = Some(spare_path(&dir, candidate));
             break;
         }
-        let segment = AnySegment::create(
+        Ok(AnySegment::create(
             &dir,
-            &format.segment_path(&dir, base),
+            path,
             base,
             format.file_len(shared.options.segment_size),
             shared.direct,
             shared.options.sync,
             spare.as_deref(),
         )
-        .await?;
-        self.adopt(shared, base, segment);
-        Ok(())
+        .await?)
     }
 
     /// Starts the segment being written at `base` in the file made ready
@@ -843,10 +855,22 @@ impl Writer {
 
     /// Removes every segment and starts the log at `head`, a V1 chain from
     /// `seed`.
+    ///
+    /// The new segment is made first, under its reset name, durable: from
+    /// then on the reset is decided, and opening the log after a crash
+    /// finishes it. The old segments go next, newest first, and the new
+    /// one takes its name last. A crash before that leaves the old
+    /// entries, or fewer of them; never an empty directory, which would
+    /// reopen as a new log at 0.
     async fn clear(&mut self, shared: &Rc<Shared>, head: u64, seed: u32) -> Result<(), Error> {
+        let format = shared.options.format;
+        let pending = format.reset_path(&shared.dir, head);
+        let segment = self.create_segment(shared, head, &pending).await?;
         self.remove_segments(shared, 0, true).await?;
+        compio::fs::rename(&pending, format.segment_path(&shared.dir, head)).await?;
+        self.sync_dir(shared).await?;
         self.chain = seed;
-        self.start_segment(shared, head).await?;
+        self.adopt(shared, head, segment);
         shared.state.borrow_mut().first_offset = head;
         Ok(())
     }
@@ -1062,6 +1086,9 @@ impl Writer {
         shared.metrics.disk_read(reads, bytes);
 
         self.remove_segments(shared, base, false).await?;
+        if !kept.is_empty() {
+            return self.cut_keeping(shared, base, cut, &kept, end).await;
+        }
         let mut segment = match self.active.take() {
             Some(active) if active.base_offset() == base => active,
             _ => {
@@ -1093,12 +1120,89 @@ impl Writer {
         self.format = Format::V2;
         self.reopen_at(shared, &segment, base, cut.position).await?;
         self.active = Some(segment);
-        if !kept.is_empty() {
-            let mut batch = BatchBuilder::new(cut.first_offset);
-            for entry in &kept {
-                batch.push(entry);
+        Ok(())
+    }
+
+    /// Truncates inside the batch at `cut` in the segment with `base`,
+    /// keeping `kept`, the batch's entries before the new head.
+    ///
+    /// The batch stays on disk until they are durable in a file of their
+    /// own: a segment starting at the batch's first offset, written at
+    /// [`cut_path`] and then renamed into place. Readers move on to the
+    /// next segment at its base, so the old batch is never read again;
+    /// when the batch starts its segment, the new file replaces that one.
+    /// A crash before the rename leaves the batch whole: the truncate
+    /// didn't happen, and opening the log removes the file. Once the new
+    /// segment has its name, the old one is zeroed from the batch on (up to
+    /// `end`, where its data ends), so that removing the new one later never
+    /// shows the old batch again.
+    async fn cut_keeping(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        cut: IndexPoint,
+        kept: &[Vec<u8>],
+        end: u64,
+    ) -> Result<(), Error> {
+        let first = cut.first_offset;
+        let pending = cut_path(&shared.dir);
+        remove_file_if_exists(&pending).await?;
+        let segment = self.create_segment(shared, first, &pending).await?;
+        // The old segment ends before the batch from here on: sealed, or
+        // replaced when the batch starts it.
+        let old = match self.active.take() {
+            Some(active) if active.base_offset() == base => Some(active),
+            other => {
+                self.active = other;
+                None
             }
-            self.write_batch(shared, &mut batch).await?;
+        };
+        if old.is_some() {
+            self.tail = None;
+        }
+        {
+            let chunk = cut.position / shared.options.chunk_size_u64();
+            let mut cache = shared.cache.borrow_mut();
+            let mut state = shared.state.borrow_mut();
+            if first == base {
+                cache.remove_segment(base);
+            } else {
+                cache.remove_from(base, chunk);
+                if let Some(info) = state.segments.get_mut(&base) {
+                    info.active = false;
+                    info.index.retain(|point| point.position < cut.position);
+                }
+            }
+            state.head = first;
+            state.next_offset = first;
+        }
+        self.adopt(shared, first, segment);
+        let mut batch = BatchBuilder::new(first);
+        for entry in kept {
+            batch.push(entry);
+        }
+        self.write_batch(shared, &mut batch).await?;
+        compio::fs::rename(&pending, segment_path(&shared.dir, first)).await?;
+        self.sync_dir(shared).await?;
+        if first > base {
+            let mut old = match old {
+                Some(old) => old,
+                None => {
+                    AnySegment::open(
+                        &segment_path(&shared.dir, base),
+                        base,
+                        shared.options.segment_size,
+                        shared.direct,
+                        shared.options.sync,
+                    )
+                    .await?
+                }
+            };
+            let zeros =
+                usize::try_from(end.saturating_sub(cut.position)).expect("inside a segment");
+            let zeros = zeros.max(end_marker_len(cut.position));
+            old.truncate(cut.position, zeros, Some(first - 1)).await?;
+            old.seal();
         }
         Ok(())
     }
