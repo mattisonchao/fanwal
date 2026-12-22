@@ -63,12 +63,14 @@ passing `fanwal.log` names the log yourself.
 | Attribute | On | Values |
 |---|---|---|
 | `fanwal.log` | everything | the log's directory, or the name you gave it |
-| `error.type` | `fanwal.append.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format` |
+| `error.type` | `fanwal.append.errors`, `fanwal.trim.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format`; on `fanwal.trim.errors` also `before_trim` |
+| `fanwal.trim.trigger` | `fanwal.trims` | `manual` (`Log::trim`), `auto` (a sealed segment, with a `Commit`) |
 | `disk.io.direction` | `fanwal.disk.io`, `fanwal.disk.operations` | `read`, `write` |
 | `fanwal.cache.result` | `fanwal.cache.lookups` | `hit`, `miss` |
 
 Every series exists, at zero, from the moment the log opens: each `error.type`
-of `fanwal.append.errors` included.
+of `fanwal.append.errors` and `fanwal.trim.errors`, and both triggers of
+`fanwal.trims`, included.
 
 ## Appends
 
@@ -135,7 +137,8 @@ Chunks dropped by `trim`, `truncate` or `close` are not evictions.
 
 | Metric | Instrument | Unit | What it measures |
 |---|---|---|---|
-| `fanwal.trims` | counter | `{trim}` | Trims that succeeded |
+| `fanwal.trims` | counter | `{trim}` | Trims that succeeded, by `fanwal.trim.trigger` |
+| `fanwal.trim.errors` | counter | `{error}` | Automatic trims that failed, by `error.type`: `before_trim` when the hook failed and the trim was skipped, or the error removing files (`io`). A manual trim returns its error instead |
 | `fanwal.truncates` | counter | `{truncate}` | Truncates that succeeded |
 | `fanwal.recovery.duration` | histogram | s | Time `open` takes, the scan of the last segment included |
 

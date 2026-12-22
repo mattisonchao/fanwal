@@ -1,6 +1,6 @@
 ---
 name: getting-started
-description: Open a fanwal log, append entries, read them with cursors, trim and truncate. Use when starting with fanwal.
+description: Open a fanwal log, append entries, read them with cursors, trim it (by hand or up to a commit offset) and truncate. Use when starting with fanwal.
 ---
 
 # Getting started
@@ -60,9 +60,56 @@ while let Some(entry) = cursor.next().await? {
 
 A cursor is also a `futures_core::Stream`. An `Entry` points into the shared cache without a copy and keeps its chunk in memory while you hold it, so drop entries promptly.
 
-## Delete and rewind
+## Trimming
 
-- `log.trim(before)` deletes whole segments below `before`; fanwal never deletes on its own.
+A log keeps everything until it is trimmed. Trimming is by whole segments: a segment goes once every entry in it may go.
+
+Give the log your commit offset through the `Commit` trait and it trims itself:
+
+```rust
+use fanwal::Commit;
+
+struct Applied(Rc<Db>);
+
+impl Commit for Applied {
+    /// The highest committed offset, `None` when nothing is committed.
+    async fn commit_offset(&self) -> Option<u64> {
+        self.0.applied()
+    }
+
+    /// Runs before the entries up to `offset` leave the log.
+    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
+        self.0.flush().await   // make what they did durable first
+    }
+}
+
+let log = Log::builder("/data/wal").commit(Applied(db.clone())).open().await?;
+```
+
+```mermaid
+sequenceDiagram
+  participant W as Writer
+  participant T as Trim task
+  participant A as Your Commit
+  W->>W: segment full, start the next
+  W->>T: spawn (one at a time)
+  T->>A: commit_offset()
+  T->>A: before_trim(offset)
+  T->>W: trim the sealed segments <= offset
+  W->>W: delete or recycle the files
+```
+
+- The log asks when a segment is sealed, never on a timer. The sealed segments whose entries are all at or below the commit offset go. One still holding uncommitted entries waits for the next segment to be sealed, so expect up to about one segment more on disk than the commit offset needs.
+- `commit_offset` and `before_trim` run in a task of their own, so appends go on while your hook flushes. Both futures may be `!Send`: the log lives on one thread.
+- `before_trim` gets the last offset that leaves (at most the commit offset). If it fails, that trim is skipped and counted in `fanwal.trim.errors`; the log goes on and the next sealed segment tries again. It does nothing by default.
+- A truncate, reset or close while a trim's hook runs skips that trim.
+- Cursors below the new first offset get `Err(Trimmed)` on their next read.
+- Without a `Commit` nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one.
+
+In V1 the commit offset also decides what opening does with a damaged record at the end of the last segment: past the commit offset it is discarded, otherwise the open fails (see [formats](../formats/SKILL.md)).
+
+## Rewind and delete
+
 - `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot.
 - `log.close()` writes what is pending; `log.delete()` also removes the directory.
 

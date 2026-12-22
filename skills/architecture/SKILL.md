@@ -1,6 +1,6 @@
 ---
 name: architecture
-description: How fanwal writes, caches and reads - the writer coroutine, batches, segment files, the shared cache and its eviction, cursors - and which settings to tune. Use when sizing a fanwal log or debugging its memory or latency.
+description: How fanwal writes, trims, caches and reads - the writer coroutine, batches, segment files, automatic trims, the shared cache and its eviction, cursors - and which settings to tune. Use when sizing a fanwal log or debugging its memory or latency.
 ---
 
 # Architecture
@@ -30,6 +30,13 @@ flowchart LR
 - A segment is 32 KiB blocks of fragments. Each fragment's CRC continues the chain from the one before, so a torn, missing or stale fragment ends the data. On open the last segment is scanned to where the chain ends; a sealed segment that breaks elsewhere is `Error::Corrupt`.
 - `trim` keeps up to `recycle_segments` (2) deleted files as `free-*.seg` and reuses them for new segments: overwriting already-written blocks needs no file-system metadata update, so each durable write is cheaper.
 - There is no index file: names give each segment's offsets, and each segment builds a small index in memory as it is read.
+
+## Trimming
+
+- Trimming is by whole segments, run by the writer between batches like every change to the files, so it never races an append, a truncate or a reset. A segment goes from the log's state before its file is removed (or renamed to a spare), and the directory is synced after. A file that can't be removed puts its segment back and ends the trim there, so the files on disk never have a hole.
+- `log.trim(before)` trims by hand. With a `Commit` set on the builder, the log also trims itself, reactively: the only moment a segment can become trimmable is when it is sealed, so each roll-over spawns one short task (at most one in flight) that awaits `commit_offset()`, picks the sealed segments wholly at or below it, awaits `before_trim(offset)`, then queues the trim for the writer. No timer, no task between roll-overs.
+- The hook runs beside the writer, so a slow flush never holds up appends. The task records the log's generation when it starts; a truncate or reset bumps it and the trim is skipped. A failed hook skips the trim; the next roll-over tries again.
+- A segment not yet committed when the next one starts waits for the roll-over after: about one segment more stays on disk than the commit offset needs.
 
 ## The cache
 

@@ -13,14 +13,23 @@ A log writes its segments in one format, set with `LogBuilder::format` (default 
 Both go through the same writer, cache and cursors: in V1 a batch becomes several records written in one write.
 
 ```rust
-use fanwal::{Format, Log};
+use fanwal::{Commit, Format, Log};
+
+struct Committed(Option<u64>);
+
+impl Commit for Committed {
+    async fn commit_offset(&self) -> Option<u64> {
+        self.0
+    }
+}
 
 # async fn example() -> Result<(), fanwal::Error> {
 let log = Log::builder("/data/wal")
     .format(Format::V1)
     // In V1, a damaged record past the commit offset is a write a crash cut
-    // short and is discarded; without this, it fails the open.
-    .commit_offset(|| Some(41))
+    // short and is discarded; without a `Commit`, it fails the open. With
+    // one, the log also trims itself up to it (see getting-started).
+    .commit(Committed(Some(41)))
     .open()
     .await?;
 let offset = log.append(b"entry").await?;
