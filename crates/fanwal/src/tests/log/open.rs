@@ -265,6 +265,26 @@ async fn an_empty_v1_segment_is_removed_when_moving_to_v2() {
 }
 
 #[compio::test]
+async fn an_empty_v1_segment_left_beside_the_v2_one_is_removed() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    log.reset(50, 0).await.expect("resets");
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("moves to V2");
+    log.close().await.expect("closes");
+    // What a crash leaves when it lands between making the V2 segment and
+    // removing the empty V1 one.
+    std::fs::write(v1_path(dir.path(), 50), vec![0; 4096]).expect("writes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 50, "the head stays");
+    assert_eq!(segments(&log), [(50, Format::V2, true)], "only V2 is left");
+    assert!(
+        !v1_path(dir.path(), 50).exists(),
+        "the leftover V1 file is gone"
+    );
+}
+
+#[compio::test]
 async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
     let dir = temp_dir();
     let log = v1_builder(dir.path()).open().await.expect("opens");

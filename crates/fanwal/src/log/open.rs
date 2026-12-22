@@ -74,6 +74,14 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     listing.v1.sort_unstable();
     listing.v2.sort_unstable();
     listing.spares.sort_unstable();
+    // A V1 segment at or after the first V2 one is the empty one a
+    // migration to V2 was removing when it crashed (see `migrate`).
+    while let (Some(&v1), Some(&v2)) = (listing.v1.last(), listing.v2.first())
+        && v1 >= v2
+    {
+        remove_empty_v1(&dir, v1).await?;
+        listing.v1.pop();
+    }
     while listing.spares.len() > options.recycle_segments {
         let base = listing.spares.pop().expect("more spares than kept");
         compio::fs::remove_file(spare_path(&dir, base)).await?;
@@ -254,14 +262,27 @@ async fn migrate(
         info.active = false;
         segments.insert(base, info);
         drop(segment);
-    } else {
-        // Its reader shares the file; dropping both closes it.
-        drop(info);
-        drop(segment);
-        remove_file_if_exists(&v1_index_path(dir, base)).await?;
-        compio::fs::remove_file(Format::V1.segment_path(dir, base)).await?;
+        return recover_v2(dir, head, false, options, direct, metrics).await;
     }
-    recover_v2(dir, head, false, options, direct, metrics).await
+    // The V2 segment is made, its name durable, before the empty V1 one
+    // goes: a crash in between leaves both at the same base, and the next
+    // open removes the V1 one. The other way round, a crash could leave no
+    // segment at all, and the log would forget its head.
+    let v2 = recover_v2(dir, head, false, options, direct, metrics).await?;
+    // Its reader shares the file; dropping both closes it.
+    drop(info);
+    drop(segment);
+    remove_empty_v1(dir, base).await?;
+    Ok(v2)
+}
+
+/// Removes the V1 segment at `base`, which holds no entry, and its index,
+/// durably.
+async fn remove_empty_v1(dir: &std::path::Path, base: u64) -> Result<(), Error> {
+    remove_file_if_exists(&v1_index_path(dir, base)).await?;
+    compio::fs::remove_file(Format::V1.segment_path(dir, base)).await?;
+    sync_dir(dir).await?;
+    Ok(())
 }
 
 #[cfg(test)]

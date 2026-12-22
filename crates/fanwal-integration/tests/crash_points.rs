@@ -550,7 +550,6 @@ async fn a_truncate_whose_removal_fails_keeps_the_segment_readable() {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: opening an empty V1 log as V2 removes the V1 segment before it makes the V2 one; a crash in between can empty the directory, and the log reopens at 0"]
 async fn a_crash_opening_an_empty_v1_log_as_v2_keeps_its_head() {
     let settings = Settings::draw();
     let disk = Disk::current();
