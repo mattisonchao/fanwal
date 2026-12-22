@@ -1,6 +1,7 @@
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
+use compio::runtime::JoinHandle;
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
@@ -40,6 +41,9 @@ pub(crate) struct Writer {
     /// The next segment file, made ready once the segment being written is
     /// half full, so that a roll-over only renames it.
     next: Option<Preparing>,
+    /// The directory sync that makes a roll-over's rename durable, running
+    /// beside the first write in the new segment.
+    dir_sync: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 /// Where the segment being written stands when the writer takes it over.
@@ -68,6 +72,7 @@ impl Writer {
             tail,
             framed: Vec::new(),
             next: None,
+            dir_sync: None,
         }
     }
 
@@ -103,6 +108,11 @@ impl Writer {
 
     /// Runs a command; `true` once the log is closed.
     async fn handle(&mut self, shared: &Rc<Shared>, command: Command) -> bool {
+        // The first write after a roll-over waits for its directory sync;
+        // nothing else may run before it is done.
+        if let Err(error) = self.dir_synced().await {
+            self.fail(shared, &error);
+        }
         match command {
             Command::Close { delete, reply } => {
                 let mut result = if shared.state.borrow().status == Status::Open {
@@ -242,6 +252,31 @@ impl Writer {
         Ok(())
     }
 
+    /// Waits for the directory sync of the last roll-over, if it is still
+    /// running.
+    async fn dir_synced(&mut self) -> Result<(), Error> {
+        let Some(sync) = self.dir_sync.take() else {
+            return Ok(());
+        };
+        match sync.await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(Error::Io(std::io::Error::other(
+                "the directory sync stopped",
+            ))),
+        }
+    }
+
+    /// The result of a write, once the directory sync it ran beside (after
+    /// a roll-over) is done too: an entry in a new segment is acknowledged
+    /// only once the segment's name is durable.
+    async fn after_write(
+        &mut self,
+        written: Result<(), fanwal_segment::SegmentError>,
+    ) -> Result<(), Error> {
+        let synced = self.dir_synced().await;
+        written.map_err(Error::from).and(synced)
+    }
+
     fn active(&mut self) -> &mut AnySegment {
         self.active
             .as_mut()
@@ -374,6 +409,9 @@ impl Writer {
         let result = self.active().append(&framed, last).await;
         if result.is_ok() {
             shared.metrics.disk_write_duration.finish(started);
+        }
+        let result = self.after_write(result).await;
+        if result.is_ok() {
             shared.metrics.disk_written(framed.len());
             self.chain = crc;
             self.positions.extend_from_slice(&positions);
@@ -395,7 +433,7 @@ impl Writer {
             shared.head.notify();
         }
         self.framed = framed;
-        Ok(result?)
+        result
     }
 
     /// Frames `batch` as one record and writes it at the end of the segment.
@@ -420,6 +458,9 @@ impl Writer {
         let result = self.active().append(&framed, last).await;
         if result.is_ok() {
             shared.metrics.disk_write_duration.finish(started);
+        }
+        let result = self.after_write(result).await;
+        if result.is_ok() {
             shared.metrics.disk_written(framed.len());
             let base = self.active().base_offset();
             let written = self.active().written();
@@ -434,7 +475,7 @@ impl Writer {
             shared.head.notify();
         }
         self.framed = framed;
-        Ok(result?)
+        result
     }
 
     /// Copies written bytes into the cache, into the chunk being filled.
@@ -595,7 +636,7 @@ impl Writer {
     }
 
     /// Starts the segment being written at `base` in the file made ready
-    /// for it: renames it and makes the name durable.
+    /// for it: renames it, and syncs the directory beside the first write.
     async fn install(
         &mut self,
         shared: &Rc<Shared>,
@@ -604,7 +645,10 @@ impl Writer {
     ) -> Result<(), Error> {
         let path = shared.options.format.segment_path(&shared.dir, base);
         let segment = file.install(&path, base).await?;
-        sync_dir(&shared.dir).await?;
+        // Runs beside the new segment's first write, which waits for it
+        // before anything in the segment is acknowledged.
+        let dir = shared.dir.clone();
+        self.dir_sync = Some(compio::runtime::spawn(async move { sync_dir(&dir).await }));
         self.adopt(shared, base, segment);
         Ok(())
     }

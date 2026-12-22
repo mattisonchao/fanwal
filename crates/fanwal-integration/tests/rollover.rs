@@ -6,6 +6,7 @@
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use compio_sim::fs::{CrashPoint, Disk, DiskOp, OpFilter};
 use fanwal::{Format, Log};
@@ -161,4 +162,68 @@ async fn a_failed_preparation_falls_back_and_the_log_goes_on() {
 #[compio_sim::test]
 async fn v1_a_failed_preparation_falls_back_and_the_log_goes_on() {
     failed_preparation(Format::V1).await;
+}
+
+/// The bases of the segment files in `dir`, both formats.
+async fn segment_bases(dir: &Path) -> Vec<u64> {
+    let mut bases: Vec<u64> = common::file_names(dir)
+        .await
+        .iter()
+        .filter_map(|name| {
+            let digits = name
+                .strip_suffix(".txnx")
+                .or_else(|| name.strip_suffix(".seg").filter(|stem| stem.len() == 20))?;
+            digits.parse().ok()
+        })
+        .collect();
+    bases.sort_unstable();
+    bases
+}
+
+/// Holds the directory sync of the first roll-over: while it is held, no
+/// entry of the new segment is acknowledged, though its first write is
+/// done; once it completes, they are.
+async fn held_dir_sync(format: Format) {
+    let dir = Path::new(DIR);
+    let log = Settings::draw()
+        .builder(dir)
+        .format(format)
+        .open()
+        .await
+        .expect("opens");
+    let hold = Duration::from_secs(2);
+    Disk::current().pause_at(1, hold, OpFilter::any().under(DIR).kinds([DiskOp::DirSync]));
+    let appender = Appender::new(&log);
+    compio::runtime::spawn(async move {
+        while appender.append().await.is_ok() {
+            pause(2).await;
+        }
+    })
+    .detach();
+    let base = loop {
+        let bases = segment_bases(dir).await;
+        if bases.len() > 1 {
+            break bases[bases.len() - 1];
+        }
+        pause(2).await;
+    };
+    compio::time::sleep(hold / 2).await;
+    assert!(
+        log.head() <= base,
+        "head {} passed the new segment's base {base} before its name was durable",
+        log.head()
+    );
+    compio::time::sleep(hold).await;
+    assert!(log.head() > base, "acknowledged once the sync is done");
+    check_range(&log, log.first_offset(), log.head()).await;
+}
+
+#[compio_sim::test]
+async fn nothing_in_a_new_segment_is_acknowledged_before_its_name_is_durable() {
+    held_dir_sync(Format::V2).await;
+}
+
+#[compio_sim::test]
+async fn v1_nothing_in_a_new_segment_is_acknowledged_before_its_name_is_durable() {
+    held_dir_sync(Format::V1).await;
 }
