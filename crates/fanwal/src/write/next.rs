@@ -100,3 +100,7 @@ pub(crate) async fn discard(shared: &Rc<Shared>, preparing: Preparing) {
     }
     shared.files_changed();
 }
+
+#[cfg(test)]
+#[path = "../tests/write/next.rs"]
+mod tests;
