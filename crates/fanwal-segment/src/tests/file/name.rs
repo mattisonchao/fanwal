@@ -113,3 +113,31 @@ fn the_next_file_is_no_segment_of_either_format() {
         "the Go WAL lists only `*.txnx` files"
     );
 }
+
+#[test]
+fn reset_names_parse_back() {
+    let dir = Path::new("/log");
+    for base in [0, 50, u64::MAX] {
+        let v2 = reset_path(dir, base);
+        let v2 = v2.file_name().unwrap().to_str().unwrap();
+        assert_eq!(parse_file_name(v2), Some(FileName::Reset(base)), "{v2}");
+        let v1 = v1_reset_path(dir, base);
+        let v1 = v1.file_name().unwrap().to_str().unwrap();
+        assert_eq!(parse_file_name(v1), Some(FileName::V1Reset(base)), "{v1}");
+    }
+    assert_eq!(
+        reset_path(dir, 7),
+        Path::new("/log/reset-00000000000000000007.seg")
+    );
+    assert_eq!(v1_reset_path(dir, 7), Path::new("/log/reset-7.txnx"));
+    for name in ["reset-7.seg", "reset-.txnx", "reset-x.txnx", "reset-7.idxx"] {
+        assert_eq!(parse_file_name(name), None, "{name}");
+    }
+}
+
+#[test]
+fn the_cut_file_is_not_a_segment() {
+    let cut = cut_path(Path::new("/log"));
+    assert_eq!(cut, Path::new("/log/cut.seg"));
+    assert_eq!(parse_file_name("cut.seg"), None, "cut.seg is no segment");
+}

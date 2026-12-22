@@ -18,6 +18,12 @@ pub enum FileName {
     /// A segment or index of the format before V1 (`.txn`, `.idx`), which
     /// fanwal doesn't read.
     BeforeV1(u64),
+    /// The V2 segment a reset made at this base offset, waiting for the old
+    /// segments to go before it is named (`reset-<base>.seg`). Once it
+    /// exists, the reset is decided: opening the log finishes it.
+    Reset(u64),
+    /// The same for a V1 segment (`reset-<base>.txnx`).
+    V1Reset(u64),
 }
 
 /// The path of the V2 segment with `base` offset: the offset zero-padded to
@@ -41,6 +47,29 @@ pub fn next_path(dir: &Path) -> PathBuf {
     dir.join("next.seg")
 }
 
+/// The path of the V2 segment a reset makes at `base` before the old
+/// segments are gone (see [`FileName::Reset`]).
+#[must_use]
+pub fn reset_path(dir: &Path, base: u64) -> PathBuf {
+    dir.join(format!("reset-{base:020}.seg"))
+}
+
+/// The path of the V1 segment a reset makes at `base` before the old
+/// segments are gone (see [`FileName::V1Reset`]).
+#[must_use]
+pub fn v1_reset_path(dir: &Path, base: u64) -> PathBuf {
+    dir.join(format!("reset-{base}.txnx"))
+}
+
+/// The path where a truncate writes back the entries it keeps of the batch
+/// it cuts (`cut.seg`), before renaming the file into place. Neither
+/// format lists it as a segment, and opening a log removes one left
+/// behind: the truncate it belonged to never happened.
+#[must_use]
+pub fn cut_path(dir: &Path) -> PathBuf {
+    dir.join("cut.seg")
+}
+
 /// The path of the V1 segment with `base` offset: the offset in decimal.
 #[must_use]
 pub fn v1_segment_path(dir: &Path, base: u64) -> PathBuf {
@@ -57,21 +86,25 @@ pub fn v1_index_path(dir: &Path, base: u64) -> PathBuf {
 #[must_use]
 pub fn parse_file_name(name: &str) -> Option<FileName> {
     if let Some(stem) = name.strip_suffix(".seg") {
-        let (spare, digits) = match stem.strip_prefix("free-") {
-            Some(digits) => (true, digits),
-            None => (false, stem),
-        };
+        let (kind, digits): (fn(u64) -> FileName, &str) =
+            if let Some(digits) = stem.strip_prefix("free-") {
+                (FileName::Spare, digits)
+            } else if let Some(digits) = stem.strip_prefix("reset-") {
+                (FileName::Reset, digits)
+            } else {
+                (FileName::Segment, stem)
+            };
         if digits.len() != 20 {
             return None;
         }
-        let base = decimal(digits)?;
-        return Some(if spare {
-            FileName::Spare(base)
-        } else {
-            FileName::Segment(base)
-        });
+        return Some(kind(decimal(digits)?));
     }
     let (stem, extension) = name.rsplit_once('.')?;
+    if extension == "txnx"
+        && let Some(digits) = stem.strip_prefix("reset-")
+    {
+        return Some(FileName::V1Reset(decimal(digits)?));
+    }
     let base = decimal(stem)?;
     match extension {
         "txnx" => Some(FileName::V1Segment(base)),
