@@ -224,7 +224,7 @@ pub(crate) enum Storage {
     Chunk(Rc<Chunk>),
     /// Copied together from fragments in several blocks, or from a V1
     /// record across chunks.
-    Owned(Rc<[u8]>),
+    Owned(Rc<Vec<u8>>),
 }
 
 impl Storage {

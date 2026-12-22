@@ -356,7 +356,7 @@ impl Cursor {
                         } else {
                             match self.assembler.push(fragment.kind, fragment.payload) {
                                 Ok(true) => {
-                                    let bytes: Rc<[u8]> = Rc::from(self.assembler.take());
+                                    let bytes = Rc::new(self.assembler.take());
                                     let len = bytes.len();
                                     Some((Storage::Owned(bytes), 0, len))
                                 }
@@ -450,7 +450,7 @@ impl Cursor {
             };
             place.offset += 1;
             self.place = Some(place);
-            let storage = Storage::Owned(Rc::from(joining.bytes));
+            let storage = Storage::Owned(Rc::new(joining.bytes));
             let mut start = joining.start;
             start.crc = previous;
             self.set_v1_record(place.segment, start, storage, 0, len, crc);

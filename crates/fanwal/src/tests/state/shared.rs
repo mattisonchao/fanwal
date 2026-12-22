@@ -157,7 +157,7 @@ fn storage_bytes_are_the_chunk_or_the_copy() {
         std::ptr::eq(shared.bytes(), chunk.bytes()),
         "storage in a chunk points into the chunk"
     );
-    let owned = Storage::Owned(Rc::from(&[4, 5][..]));
+    let owned = Storage::Owned(Rc::new(vec![4, 5]));
     assert_eq!(owned.bytes(), [4, 5], "a copy's own bytes");
 }
 

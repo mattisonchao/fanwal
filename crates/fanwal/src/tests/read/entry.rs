@@ -39,7 +39,7 @@ fn an_entry_carries_its_v1_checksums() {
 
 #[test]
 fn an_entry_in_a_copy_reads_the_copy() {
-    let storage = Storage::Owned(Rc::from(&b"joined across blocks"[..]));
+    let storage = Storage::Owned(Rc::new(b"joined across blocks".to_vec()));
     let entry = Entry::new(EntryMeta::new(1, None), storage, 0..6);
     assert_eq!(&*entry, b"joined", "a copied record's bytes");
 }
