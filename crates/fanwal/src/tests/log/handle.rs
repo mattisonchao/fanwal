@@ -195,3 +195,16 @@ async fn an_append_after_a_truncate_is_called_fails_until_it_is_done() {
         assert_eq!(next.offset, to, "from the new head");
     }
 }
+
+#[compio::test]
+async fn deleting_a_closed_log_is_refused() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let handle = log.clone();
+    log.close().await.expect("closes");
+    assert!(
+        matches!(handle.delete().await, Err(Error::Closed)),
+        "a closed log is not deleted"
+    );
+    assert!(dir.path().exists(), "its directory stays");
+}
