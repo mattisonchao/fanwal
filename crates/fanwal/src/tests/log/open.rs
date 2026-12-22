@@ -365,3 +365,114 @@ async fn a_sealed_v1_segment_that_cant_be_read_fails_only_its_reads() {
     );
     read_all(&log, bases[1], 1200).await;
 }
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_file_name_that_isnt_utf8_is_left_alone() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = temp_dir();
+    let stranger = dir.path().join(OsStr::from_bytes(b"segment-\xff"));
+    std::fs::write(&stranger, b"not ours").expect("writes");
+    let log = builder(dir.path()).open().await.expect("opens");
+    assert_eq!(segments(&log), [(0, Format::V2, true)], "a new log");
+    log.close().await.expect("closes");
+    assert!(stranger.exists(), "the file is neither read nor removed");
+}
+
+#[compio::test]
+async fn a_last_v1_segment_after_an_empty_one_is_removed() {
+    let dir = temp_dir();
+    let zeros = vec![0; usize::try_from(SEGMENT).expect("small") + 1];
+    std::fs::write(v1_path(dir.path(), 0), &zeros).expect("writes");
+    std::fs::write(v1_path(dir.path(), 100), &zeros).expect("writes");
+    std::fs::write(v1_index_path(dir.path(), 100), b"stale").expect("writes");
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(
+        segments(&log),
+        [(0, Format::V1, true)],
+        "the empty segment is the one written"
+    );
+    assert_eq!(log.head(), 0, "and holds no entry");
+    log.close().await.expect("closes");
+    assert!(
+        !v1_path(dir.path(), 100).exists() && !v1_index_path(dir.path(), 100).exists(),
+        "the segment after it was never acknowledged, and goes with its index"
+    );
+}
+
+#[compio::test]
+async fn a_damaged_v1_segment_before_the_last_fails_the_open() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    drop(log);
+    let path = v1_path(dir.path(), 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let V1Step::Record(first) = v1::next_record(&bytes) else {
+        panic!("the first record is whole");
+    };
+    let first = first.size;
+    bytes[first + v1::HEADER_SIZE] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("writes");
+    let zeros = vec![0; usize::try_from(SEGMENT).expect("small") + 1];
+    std::fs::write(v1_path(dir.path(), 10), &zeros).expect("writes");
+    let opened = v1_builder(dir.path()).open().await;
+    assert!(
+        matches!(opened, Err(Error::Corrupt { segment: 0, position }) if position == first as u64),
+        "the damaged record of the segment that seeds the last: {opened:?}"
+    );
+}
+
+#[compio::test]
+async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    for _ in 0..30 {
+        log.append(&[1; 1000]).await.expect("appends");
+    }
+    log.append(&[2; 40_000]).await.expect("appends");
+    drop(log);
+    // Damage the large record: recovery reads the three chunks it spans
+    // before dropping it, and keeps the last two.
+    let path = v1_path(dir.path(), 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let mut at = 0;
+    for _ in 0..30 {
+        let V1Step::Record(record) = v1::next_record(&bytes[at..]) else {
+            panic!("the small records are whole");
+        };
+        at += record.size;
+    }
+    assert!(
+        at < CHUNK && at + 40_000 > 2 * CHUNK,
+        "the large record starts in chunk 0 and ends in chunk 2"
+    );
+    bytes[at + v1::HEADER_SIZE] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("writes");
+
+    let commit = TestCommit::new(dir.path());
+    commit.commit(None);
+    let log = v1_builder(dir.path())
+        .memory_limit(2 * CHUNK)
+        .commit(commit)
+        .open()
+        .await
+        .expect("the damaged tail is discarded");
+    assert_eq!(log.head(), 30, "up to the damaged record");
+    let shared = shared(&log);
+    let tail = shared
+        .cache
+        .borrow()
+        .get(ChunkKey::new(0, 0))
+        .expect("the tail chunk is cached");
+    assert_eq!(tail.len(), at, "up to where the data ends");
+    assert!(
+        shared.cache.borrow().get(ChunkKey::new(0, 1)).is_none(),
+        "chunks past the end are not cached"
+    );
+    let mut cursor = log.cursor(29).expect("a cursor");
+    let entry = cursor.next().await.expect("reads").expect("an entry");
+    assert!(*entry == [1; 1000], "the last entry left");
+}

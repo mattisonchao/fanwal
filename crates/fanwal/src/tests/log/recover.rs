@@ -301,3 +301,95 @@ async fn a_v1_tail_resumes_its_chain_and_index() {
         .collect();
     assert_eq!(recovered.resume.positions, positions, "an index entry each");
 }
+
+#[compio::test]
+async fn a_sealed_v1_segment_that_cant_be_opened_fails() {
+    let dir = temp_dir();
+    let options = options(Format::V1);
+    let loaded = load_sealed_v1(
+        dir.path(),
+        0,
+        &options,
+        direct(dir.path()).await,
+        &metrics(),
+    )
+    .await;
+    assert!(
+        matches!(loaded, Err(SealedError::Failed(Error::Io(_)))),
+        "a missing segment file is an I/O error, not an empty segment"
+    );
+}
+
+#[test]
+fn a_v1_position_past_4_gib_is_corrupt() {
+    assert_eq!(
+        position_bytes(3, 0x0102_0304).ok(),
+        Some([1, 2, 3, 4]),
+        "big-endian, as the index stores it"
+    );
+    let position = u64::from(u32::MAX) + 1;
+    assert!(
+        matches!(
+            position_bytes(3, position),
+            Err(Error::Corrupt { segment: 3, position: at }) if at == position
+        ),
+        "an index position is 32 bits"
+    );
+}
+
+/// Writes segment `base` in `dir` as V2 records holding `batches`, each a
+/// first offset and a count of one-byte entries, then zeros.
+fn write_v2_segment(dir: &Path, base: u64, batches: &[(u64, usize)]) {
+    let mut writer = RecordWriter::new(log_number(base));
+    let mut bytes = Vec::new();
+    for (first, count) in batches {
+        let mut batch = fanwal_codec::BatchBuilder::new(*first);
+        for _ in 0..*count {
+            batch.push(b"x");
+        }
+        writer.write(batch.finish(), &mut bytes);
+    }
+    bytes.resize(usize::try_from(SEGMENT).expect("small"), 0);
+    std::fs::write(Format::V2.segment_path(dir, base), bytes).expect("writes");
+}
+
+#[compio::test]
+async fn a_v2_batch_out_of_place_or_empty_is_corrupt() {
+    for (case, batches) in [
+        ("a gap before the second batch", [(10, 2), (13, 1)]),
+        ("an offset repeated", [(10, 2), (11, 1)]),
+        ("an empty batch", [(10, 2), (12, 0)]),
+    ] {
+        let dir = temp_dir();
+        write_v2_segment(dir.path(), 10, &batches);
+        let direct = direct(dir.path()).await;
+        let options = options(Format::V2);
+        let result = recover_v2(dir.path(), 10, true, &options, direct, &metrics()).await;
+        assert!(
+            matches!(result, Err(Error::Corrupt { segment: 10, position }) if position > 0),
+            "{case}: the second record is corrupt"
+        );
+    }
+    let dir = temp_dir();
+    write_v2_segment(dir.path(), 10, &[(11, 1)]);
+    let direct = direct(dir.path()).await;
+    let result = recover_v2(
+        dir.path(),
+        10,
+        true,
+        &options(Format::V2),
+        direct,
+        &metrics(),
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Corrupt {
+                segment: 10,
+                position: 0
+            })
+        ),
+        "the first batch starts at the base"
+    );
+}
