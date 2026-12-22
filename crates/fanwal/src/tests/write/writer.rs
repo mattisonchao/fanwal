@@ -1091,3 +1091,47 @@ async fn an_automatic_trim_that_cant_remove_its_segments_leaves_them() {
     log.trim(head).await.expect("a later trim removes it");
     assert!(log.first_offset() > 0, "trimmed");
 }
+
+/// Flips a byte at `at` in the file at `path`.
+fn damage(path: &Path, at: usize) {
+    let mut bytes = std::fs::read(path).expect("reads");
+    bytes[at] ^= 0xff;
+    std::fs::write(path, bytes).expect("writes");
+}
+
+#[compio::test]
+async fn a_truncate_into_a_damaged_segment_fails() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_tens(&log, 0, 800).await;
+    let batches = v2_batches(&log, 0).await;
+    log.close().await.expect("closes");
+    // A byte of the third batch's payload, in a segment sealed before the
+    // log is opened again: only a truncate into it reads it.
+    let third = usize::try_from(batches[2].0.position).expect("small");
+    damage(&v2_path(dir.path(), 0), third + 20);
+    let log = builder(dir.path()).open().await.expect("reopens");
+    let truncated = log.truncate(batches[3].1 + 1).await;
+    assert!(
+        matches!(truncated, Err(Error::Corrupt { segment: 0, .. })),
+        "the truncate finds the damage: {truncated:?}"
+    );
+}
+
+#[compio::test]
+async fn a_truncate_into_a_damaged_v1_record_fails() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_tens(&log, 0, 600).await;
+    log.close().await.expect("closes");
+    // The record of entry 9, the last one a truncate to 10 keeps.
+    let path = v1_path(dir.path(), 0);
+    let records = v1_records(&std::fs::read(&path).expect("reads"));
+    damage(&path, records[9].0 + 14);
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    let truncated = log.truncate(10).await;
+    assert!(
+        matches!(truncated, Err(Error::Corrupt { segment: 0, .. })),
+        "the truncate finds the damage: {truncated:?}"
+    );
+}
