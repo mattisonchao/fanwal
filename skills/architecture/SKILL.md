@@ -39,6 +39,12 @@ flowchart LR
 - The hook runs beside the writer, so a slow flush never holds up appends. The task records the log's generation when it starts; a truncate or reset bumps it and the trim is skipped. A failed hook skips the trim; the next roll-over tries again.
 - A segment not yet committed when the next one starts waits for the roll-over after: about one segment more stays on disk than the commit offset needs.
 
+## Truncating and resetting
+
+- Both run on the writer, after the appends made before them. Segments after the new head go newest first, so a crash leaves a shorter log, never a hole. A truncate or reset that fails part way leaves the running log at what the disk holds, as reopening it would.
+- A truncate at a batch boundary cuts the segment there and zeroes every old byte after the cut, so a record written there again can't chain on to the old ones. A truncate inside a batch first writes the entries it keeps into `cut.seg`, which a rename makes the segment starting at that batch (or the one it replaces, when the batch starts its segment); only then is the old segment zeroed from the batch on. A crash before the rename leaves the batch whole; opening the log removes `cut.seg`.
+- A reset (or a truncate to or below the first offset) makes its new segment first, durable, as `reset-<base>.seg` (`reset-<base>.txnx` in V1); then the old segments go and it takes its name. Once that file exists the reset is decided: opening the log after a crash finishes it, so the log never forgets its head.
+
 ## The cache
 
 - One cache per log, of `chunk_size` (256 KiB) chunks, up to `memory_limit` (64 MiB). Written bytes go into it; a cursor that misses loads the chunk from disk and prefetches `prefetch` (1) more while there is room. Every cursor reads the same copy.
