@@ -786,3 +786,68 @@ async fn truncate_and_reset_keep_a_ready_file_for_the_next_roll_over() {
     let log = builder(dir.path()).open().await.expect("reopens");
     assert_eq!((log.first_offset(), log.head()), (500, next));
 }
+
+#[compio::test]
+async fn v1_index_is_written_beside_the_writer_and_before_close() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let next = roll_over(&log, 0).await;
+    let sealed = bases(&log)[0];
+    let index = dir.path().join(format!("{sealed}.idxx"));
+    // Readers use the positions in memory, written or not.
+    read_all(&log, 0, next).await;
+    log.close().await.expect("closes");
+    let file = std::fs::read(&index).expect("close leaves the sealed segment's index");
+    let positions = v1::decode_index(&file).expect("a whole index");
+    assert_eq!(
+        positions.len() / 4,
+        usize::try_from(bases_after_close(dir.path())[1] - sealed).expect("small"),
+        "one position per entry of the sealed segment"
+    );
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    read_all(&log, 0, next).await;
+}
+
+/// The bases of the V1 segment files in `dir`.
+fn bases_after_close(dir: &Path) -> Vec<u64> {
+    let mut bases: Vec<u64> = file_names(dir)
+        .iter()
+        .filter_map(|name| name.strip_suffix(".txnx")?.parse().ok())
+        .collect();
+    bases.sort_unstable();
+    bases
+}
+
+#[compio::test]
+async fn v1_trim_and_truncate_right_after_a_roll_over_leave_no_stray_index() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let mut next = roll_over(&log, 0).await;
+    next = roll_over(&log, next).await;
+    // Trimmed while its index may still be being written.
+    let second = bases(&log)[1];
+    log.trim(second).await.expect("trims");
+    assert!(
+        !file_names(dir.path()).contains(&"0.idxx".to_owned()),
+        "the trimmed segment's index is gone: {:?}",
+        file_names(dir.path())
+    );
+    next = roll_over(&log, next).await;
+    // Truncated into the segment sealed last, its index maybe in flight.
+    let last_sealed = bases(&log)[bases(&log).len() - 2];
+    log.truncate(last_sealed + 1).await.expect("truncates");
+    log.close().await.expect("closes");
+    let names = file_names(dir.path());
+    for name in &names {
+        if let Some(base) = name.strip_suffix(".idxx") {
+            assert!(
+                names.contains(&format!("{base}.txnx")),
+                "no index without its segment: {names:?}"
+            );
+        }
+    }
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), last_sealed + 1);
+    read_all(&log, second, last_sealed + 1).await;
+    let _ = next;
+}

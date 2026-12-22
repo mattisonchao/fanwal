@@ -227,3 +227,49 @@ async fn nothing_in_a_new_segment_is_acknowledged_before_its_name_is_durable() {
 async fn v1_nothing_in_a_new_segment_is_acknowledged_before_its_name_is_durable() {
     held_dir_sync(Format::V1).await;
 }
+
+/// Loses power right after a V1 roll-over, while the sealed segment's
+/// index may not be written yet: reopening rebuilds it, and closing leaves
+/// an index next to every sealed segment, as the Go WAL reads them.
+#[compio_sim::test]
+async fn v1_power_lost_before_a_sealed_index_is_written() {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let log = settings
+        .builder(dir)
+        .format(Format::V1)
+        .sync(true)
+        .open()
+        .await
+        .expect("opens");
+    let appender = Appender::new(&log);
+    let mut acked = None;
+    let rolled = compio_sim::rand::range(1..4);
+    while segment_bases(dir).await.len() <= usize::try_from(rolled).expect("small") {
+        acked = Some(appender.append().await.expect("appends succeed").offset);
+    }
+    let disk = Disk::current();
+    disk.power_loss();
+    drop(log);
+    disk.restart();
+
+    let log = settings
+        .builder(dir)
+        .format(Format::V1)
+        .open()
+        .await
+        .expect("reopens");
+    let acked = acked.expect("appends were acknowledged");
+    assert!(log.head() > acked, "every acknowledged entry is there");
+    check_range(&log, log.first_offset(), log.head()).await;
+    append_until_failure(&log, 100).await;
+    log.close().await.expect("closes");
+    let names = common::file_names(dir).await;
+    let bases = segment_bases(dir).await;
+    for base in &bases[..bases.len() - 1] {
+        assert!(
+            names.contains(&format!("{base}.idxx")),
+            "sealed segment {base} has its index: {names:?}"
+        );
+    }
+}

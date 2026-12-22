@@ -44,6 +44,8 @@ pub(crate) struct Writer {
     /// The directory sync that makes a roll-over's rename durable, running
     /// beside the first write in the new segment.
     dir_sync: Option<JoinHandle<std::io::Result<()>>>,
+    /// V1: writes the index of the segment sealed last.
+    index_write: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 /// Where the segment being written stands when the writer takes it over.
@@ -73,6 +75,7 @@ impl Writer {
             framed: Vec::new(),
             next: None,
             dir_sync: None,
+            index_write: None,
         }
     }
 
@@ -108,16 +111,28 @@ impl Writer {
 
     /// Runs a command; `true` once the log is closed.
     async fn handle(&mut self, shared: &Rc<Shared>, command: Command) -> bool {
-        // The first write after a roll-over waits for its directory sync;
-        // nothing else may run before it is done.
-        if let Err(error) = self.dir_synced().await {
-            self.fail(shared, &error);
+        // What the last roll-over left running beside the writer ends
+        // before a command: the first write after it waits for its
+        // directory sync, and a V1 index is on disk before its segment is
+        // trimmed or cut, or the log closes.
+        let settled = match self.dir_synced().await {
+            Ok(()) => self.index_written().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &settled {
+            self.fail(shared, error);
         }
         match command {
             Command::Close { delete, reply } => {
-                let mut result = if shared.state.borrow().status == Status::Open {
+                let mut result = if let Err(error) = settled {
+                    Err(error)
+                } else if shared.state.borrow().status == Status::Open {
+                    // Writing the open batch may roll over once more.
                     match self.flush(shared).await {
-                        Ok(()) => self.write_index(shared).await,
+                        Ok(()) => match self.index_written().await {
+                            Ok(()) => self.write_index(shared).await,
+                            Err(error) => Err(error),
+                        },
                         Err(error) => Err(error),
                     }
                 } else {
@@ -263,6 +278,18 @@ impl Writer {
             Err(_) => Err(Error::Io(std::io::Error::other(
                 "the directory sync stopped",
             ))),
+        }
+    }
+
+    /// Waits for the index of the V1 segment sealed last, if it is still
+    /// being written.
+    async fn index_written(&mut self) -> Result<(), Error> {
+        let Some(write) = self.index_write.take() else {
+            return Ok(());
+        };
+        match write.await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(Error::Io(std::io::Error::other("the index write stopped"))),
         }
     }
 
@@ -555,9 +582,21 @@ impl Writer {
         Ok(())
     }
 
-    /// Seals the segment being written, with its index in V1.
+    /// Seals the segment being written. A V1 segment's index is written
+    /// beside the writer (once the one before is done): readers and recovery
+    /// don't need it, and commands wait for it.
     async fn seal_active(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
-        self.write_index(shared).await?;
+        self.index_written().await?;
+        if self.format == Format::V1
+            && !self.positions.is_empty()
+            && let Some(base) = self.active.as_ref().map(Segment::base_offset)
+        {
+            let file = v1::encode_index(&self.positions);
+            let path = v1_index_path(&shared.dir, base);
+            self.index_write = Some(compio::runtime::spawn(async move {
+                write_index_file(&path, file).await
+            }));
+        }
         let mut old = self.active.take().expect("a segment being written");
         old.seal();
         if let Some(info) = shared
@@ -694,6 +733,8 @@ impl Writer {
         base: u64,
         including: bool,
     ) -> Result<(), Error> {
+        // A V1 index being written goes on disk before its segment goes.
+        self.index_written().await?;
         let bases: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
             state
@@ -1026,6 +1067,8 @@ impl Writer {
     /// and the trim stops there: a later trim removes it before the segments
     /// after it, so the files on disk never have a hole.
     async fn trim(&mut self, shared: &Rc<Shared>, before: u64) -> Result<(), Error> {
+        // A V1 index being written goes on disk before its segment goes.
+        self.index_written().await?;
         let victims: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
             state
