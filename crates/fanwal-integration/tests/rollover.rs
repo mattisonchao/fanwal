@@ -39,9 +39,9 @@ async fn append_until_failure(log: &Log, batches: usize) -> Option<u64> {
         let mut failed = false;
         for append in pending {
             match append.await {
-                Ok(offset) => {
+                Ok(meta) => {
                     assert!(!failed, "no append succeeds after one fails");
-                    acked = Some(offset);
+                    acked = Some(meta.offset);
                 }
                 Err(_) => failed = true,
             }
