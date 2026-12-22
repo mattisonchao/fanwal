@@ -22,6 +22,7 @@ fn state_with(bases: &[u64]) -> State {
             .map(|base| (*base, SegmentInfo::sealed(Format::V2)))
             .collect(),
         spares: Vec::new(),
+        next_file: false,
         commands: VecDeque::new(),
         generation: 0,
         ended_heads: Vec::new(),

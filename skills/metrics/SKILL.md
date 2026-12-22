@@ -95,7 +95,7 @@ append waiting for it resolves to `failed`, and so is counted under `failed`.
 | `fanwal.disk.operations` | counter | `{operation}` | Reads and writes of segment files, by `disk.io.direction` |
 | `fanwal.disk.write.duration` | histogram | s | Time a write of a record takes, its sync included |
 | `fanwal.disk.sync.duration` | histogram | s | Time a sync of the log's directory takes after `trim` or `truncate` removes or renames segment files |
-| `fanwal.disk.size` | up-down counter | By | Bytes of the log's segment files, spares included |
+| `fanwal.disk.size` | up-down counter | By | Bytes of the log's segment files, spares and the next file made ready included |
 | `fanwal.segments` | up-down counter | `{segment}` | Segments the log holds, spares not included |
 
 - Writes are the records the writer appends, framed: what `append` wrote plus
@@ -105,7 +105,9 @@ append waiting for it resolves to `failed`, and so is counted under `failed`.
   `O_DSYNC` on Linux, a full fsync right after the write on macOS. That time is
   in `fanwal.disk.write.duration`; there is no separate data sync to time.
 - Segment files are created at `segment_size`, so `fanwal.disk.size` is
-  `(segments + spares) × segment_size`.
+  `(segments + spares + next) × segment_size`, where `next` is 1 while the
+  next segment file is made ready (from when the segment being written is half
+  full until the roll-over takes it).
 
 ## Cursors
 

@@ -102,3 +102,14 @@ fn malformed_v1_names_are_not_a_logs() {
         assert_eq!(parse_file_name(name), None, "{name:?}");
     }
 }
+
+#[test]
+fn the_next_file_is_no_segment_of_either_format() {
+    let next = next_path(Path::new("/log"));
+    assert_eq!(next, Path::new("/log/next.seg"));
+    assert_eq!(parse_file_name("next.seg"), None, "fanwal lists no segment");
+    assert!(
+        !"next.seg".ends_with(".txnx"),
+        "the Go WAL lists only `*.txnx` files"
+    );
+}

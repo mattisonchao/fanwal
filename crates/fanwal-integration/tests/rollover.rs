@@ -1,0 +1,164 @@
+//! A roll-over takes the next segment file made ready beside the writer
+//! and renames it. Power is lost at each of the file operations around it,
+//! and the preparation fails, and no acknowledged entry is ever lost.
+#![cfg(all(compio_sim, target_os = "linux"))]
+
+mod common;
+
+use std::path::Path;
+
+use compio_sim::fs::{CrashPoint, Disk, DiskOp, OpFilter};
+use fanwal::{Format, Log};
+
+use common::{Appender, Settings, check_range, pause};
+
+const DIR: &str = "/wal";
+
+/// The file operations of a roll-over and of making the next file ready,
+/// not the data writes.
+fn roll_over_ops() -> OpFilter {
+    OpFilter::any().under(DIR).kinds([
+        DiskOp::Open,
+        DiskOp::Truncate,
+        DiskOp::Rename,
+        DiskOp::DirSync,
+        DiskOp::Unlink,
+        DiskOp::Stat,
+    ])
+}
+
+/// Appends batches until an append fails or `batches` were acknowledged;
+/// returns the last offset acknowledged.
+async fn append_until_failure(log: &Log, batches: usize) -> Option<u64> {
+    let appender = Appender::new(log);
+    let mut acked = None;
+    for _ in 0..batches {
+        let pending: Vec<_> = (0..compio_sim::rand::range(1..8))
+            .map(|_| appender.append())
+            .collect();
+        let mut failed = false;
+        for append in pending {
+            match append.await {
+                Ok(offset) => {
+                    assert!(!failed, "no append succeeds after one fails");
+                    acked = Some(offset);
+                }
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            break;
+        }
+        pause(2).await;
+    }
+    acked
+}
+
+/// Reopens the log in `dir` and checks it holds every entry up to `acked`,
+/// then rolls it over a few more times.
+async fn reopen_and_check(settings: Settings, format: Format, acked: Option<u64>) {
+    let dir = Path::new(DIR);
+    let log = settings
+        .builder(dir)
+        .format(format)
+        .open()
+        .await
+        .expect("the log opens after the crash");
+    if let Some(acked) = acked {
+        assert!(
+            log.head() > acked,
+            "head {} is past the last acknowledged offset {acked}",
+            log.head()
+        );
+    }
+    check_range(&log, log.first_offset(), log.head()).await;
+    let more = append_until_failure(&log, 60).await;
+    assert!(more.is_some(), "the reopened log takes appends");
+    check_range(&log, log.first_offset(), log.head()).await;
+    log.close().await.expect("closes");
+}
+
+/// Loses power before or after one of the first file operations of
+/// roll-overs, picked by the seed, while appending.
+async fn crash_during_roll_overs(format: Format) {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let log = settings
+        .builder(dir)
+        .format(format)
+        .sync(true)
+        .open()
+        .await
+        .expect("opens");
+    let point = if compio_sim::rand::chance(0.5) {
+        CrashPoint::Before
+    } else {
+        CrashPoint::After
+    };
+    Disk::current().crash_at(compio_sim::rand::range(1..60), point, roll_over_ops());
+    let acked = append_until_failure(&log, 400).await;
+    drop(log);
+    let disk = Disk::current();
+    disk.stop_failing();
+    if disk.is_crashed() {
+        disk.restart();
+    } else {
+        disk.power_loss();
+        disk.restart();
+    }
+    reopen_and_check(settings, format, acked).await;
+}
+
+#[compio_sim::test]
+async fn power_lost_around_a_roll_over_loses_no_acknowledged_entry() {
+    crash_during_roll_overs(Format::V2).await;
+}
+
+#[compio_sim::test]
+async fn v1_power_lost_around_a_roll_over_loses_no_acknowledged_entry() {
+    crash_during_roll_overs(Format::V1).await;
+}
+
+/// Fails one operation on the next file while it is made ready: the
+/// roll-over creates the segment as it would without one, and the log goes
+/// on.
+async fn failed_preparation(format: Format) {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let log = settings
+        .builder(dir)
+        .format(format)
+        .recycle_segments(0)
+        .open()
+        .await
+        .expect("opens");
+    let filter = OpFilter::any()
+        .under(Path::new(DIR).join("next.seg"))
+        .kinds([DiskOp::Open, DiskOp::Truncate, DiskOp::Stat, DiskOp::Unlink]);
+    for _ in 0..compio_sim::rand::range(1..4) {
+        Disk::current().fail_at(compio_sim::rand::range(1..12), libc::EIO, filter.clone());
+    }
+    let before = log.head();
+    let acked = append_until_failure(&log, 300)
+        .await
+        .expect("appends are acknowledged");
+    assert_eq!(log.head(), acked + 1, "no append failed");
+    assert!(
+        acked + 1 - before > 0,
+        "the log went on through the failed preparations"
+    );
+    Disk::current().stop_failing();
+    check_range(&log, log.first_offset(), log.head()).await;
+    log.close().await.expect("closes");
+    reopen_and_check(settings, format, Some(acked)).await;
+}
+
+#[compio_sim::test]
+async fn a_failed_preparation_falls_back_and_the_log_goes_on() {
+    failed_preparation(Format::V2).await;
+}
+
+#[compio_sim::test]
+async fn v1_a_failed_preparation_falls_back_and_the_log_goes_on() {
+    failed_preparation(Format::V1).await;
+}

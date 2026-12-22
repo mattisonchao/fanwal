@@ -73,7 +73,7 @@ impl AnySegment {
         Ok(AnySegment::from_file(file, base, direct, sync))
     }
 
-    fn from_file(file: File, base: u64, direct: bool, sync: bool) -> AnySegment {
+    pub(crate) fn from_file(file: File, base: u64, direct: bool, sync: bool) -> AnySegment {
         if direct {
             AnySegment::Direct(DirectSegment::new(file, base, sync))
         } else {

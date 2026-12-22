@@ -617,3 +617,172 @@ async fn a_segment_whose_file_cant_be_removed_stays_in_the_log() {
         "all sealed segments go"
     );
 }
+
+/// The bytes written to the segment being written.
+fn active_written(log: &Log) -> u64 {
+    let shared = shared(log);
+    let state = shared.state.borrow();
+    state
+        .segments
+        .values()
+        .find(|info| info.active)
+        .expect("a segment being written")
+        .written
+}
+
+/// Appends one entry at a time from `next` until the segment being written
+/// is at least half full, lets the preparation run, and returns the next
+/// offset.
+async fn fill_to_half(log: &Log, mut next: u64) -> u64 {
+    while active_written(log) < SEGMENT / 2 {
+        append_all(log, next..next + 1).await;
+        next += 1;
+    }
+    // The preparation runs on the disk, beside the writer.
+    compio::time::sleep(std::time::Duration::from_millis(100)).await;
+    next
+}
+
+/// Appends one entry at a time from `next` until a new segment starts.
+async fn roll_over(log: &Log, mut next: u64) -> u64 {
+    let before = bases(log).len();
+    while bases(log).len() == before {
+        append_all(log, next..next + 1).await;
+        next += 1;
+    }
+    next
+}
+
+const NEXT: &str = "next.seg";
+
+#[compio::test]
+async fn a_new_file_is_made_ready_at_half_and_a_roll_over_renames_it() {
+    for v1 in [false, true] {
+        let dir = temp_dir();
+        let log = if v1 {
+            v1_builder(dir.path())
+        } else {
+            builder(dir.path()).recycle_segments(0)
+        }
+        .open()
+        .await
+        .expect("opens");
+        append_all(&log, 0..2).await;
+        assert!(
+            !file_names(dir.path()).contains(&NEXT.to_owned()),
+            "nothing is made ready before half"
+        );
+        let next = fill_to_half(&log, 2).await;
+        assert!(
+            file_names(dir.path()).contains(&NEXT.to_owned()),
+            "the next file is ready at half"
+        );
+        let next = roll_over(&log, next).await;
+        if active_written(&log) < SEGMENT / 2 {
+            assert!(
+                !file_names(dir.path()).contains(&NEXT.to_owned()),
+                "the roll-over took it: {:?}",
+                file_names(dir.path())
+            );
+        }
+        read_all(&log, 0, next).await;
+        log.close().await.expect("closes");
+        assert!(
+            !file_names(dir.path()).contains(&NEXT.to_owned()),
+            "close removes a ready file"
+        );
+        let log = if v1 {
+            v1_builder(dir.path())
+        } else {
+            builder(dir.path())
+        }
+        .open()
+        .await
+        .expect("reopens");
+        assert_eq!(log.head(), next, "every entry is there");
+        read_all(&log, 0, next).await;
+    }
+}
+
+#[compio::test]
+async fn a_v2_spare_is_made_ready_in_place_and_kept_by_close() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .recycle_segments(2)
+        .open()
+        .await
+        .expect("opens");
+    let mut next = roll_over(&log, 0).await;
+    let first_sealed = bases(&log)[1];
+    log.trim(first_sealed).await.expect("trims");
+    let spares = shared(&log).state.borrow().spares.clone();
+    assert_eq!(spares, [0], "the trimmed segment is a spare");
+    next = fill_to_half(&log, next).await;
+    assert!(
+        shared(&log).state.borrow().spares.is_empty(),
+        "the preparation took the spare"
+    );
+    let names = file_names(dir.path());
+    assert!(
+        names.contains(&"free-00000000000000000000.seg".to_owned())
+            && !names.contains(&NEXT.to_owned()),
+        "a spare is made ready under its own name: {names:?}"
+    );
+    log.close().await.expect("closes");
+    let log = builder(dir.path())
+        .recycle_segments(2)
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!(
+        shared(&log).state.borrow().spares,
+        [0],
+        "the spare is still kept"
+    );
+    // This time the roll-over takes it.
+    next = fill_to_half(&log, next).await;
+    next = roll_over(&log, next).await;
+    let names = file_names(dir.path());
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("free-") || name == NEXT),
+        "the spare became the new segment: {names:?}"
+    );
+    read_all(&log, first_sealed, next).await;
+}
+
+#[compio::test]
+async fn open_removes_a_next_file_left_behind() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    log.close().await.expect("closes");
+    std::fs::write(dir.path().join(NEXT), vec![1; 4096]).expect("writes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert!(!file_names(dir.path()).contains(&NEXT.to_owned()));
+    let next = fill_to_half(&log, 10).await;
+    let next = roll_over(&log, next).await;
+    read_all(&log, 0, next).await;
+}
+
+#[compio::test]
+async fn truncate_and_reset_keep_a_ready_file_for_the_next_roll_over() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .recycle_segments(0)
+        .open()
+        .await
+        .expect("opens");
+    let next = fill_to_half(&log, 0).await;
+    log.truncate(next / 2).await.expect("truncates");
+    log.reset(500, 0).await.expect("resets");
+    let mut next = 500;
+    next = fill_to_half(&log, next).await;
+    assert!(file_names(dir.path()).contains(&NEXT.to_owned()));
+    next = roll_over(&log, next).await;
+    read_all(&log, 500, next).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!((log.first_offset(), log.head()), (500, next));
+}

@@ -82,7 +82,7 @@ pub(crate) const DISK_SYNC_DURATION: Def = Def {
 pub(crate) const DISK_SIZE: Def = Def {
     name: "fanwal.disk.size",
     unit: "By",
-    description: "Bytes of the log's segment files, spares included",
+    description: "Bytes of the log's segment files, spares and the next file made ready included",
 };
 pub(crate) const SEGMENTS: Def = Def {
     name: "fanwal.segments",

@@ -15,6 +15,7 @@ use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::Signal;
 use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::write::next::{self, Preparing};
 use crate::write::trimmer;
 
 /// The log's one writer: it owns the segment being written and runs every
@@ -36,6 +37,9 @@ pub(crate) struct Writer {
     /// The chunk being filled, pinned so it is never evicted.
     tail: Option<Rc<Chunk>>,
     framed: Vec<u8>,
+    /// The next segment file, made ready once the segment being written is
+    /// half full, so that a roll-over only renames it.
+    next: Option<Preparing>,
 }
 
 /// Where the segment being written stands when the writer takes it over.
@@ -63,6 +67,7 @@ impl Writer {
             positions: resume.positions,
             tail,
             framed: Vec::new(),
+            next: None,
         }
     }
 
@@ -90,6 +95,7 @@ impl Writer {
                 }
                 continue;
             }
+            self.prepare_next(&shared);
             drop(shared);
             self.work.changed(seen).await;
         }
@@ -107,6 +113,9 @@ impl Writer {
                 } else {
                     Ok(())
                 };
+                if let Some(preparing) = self.next.take() {
+                    next::discard(shared, preparing).await;
+                }
                 self.active = None;
                 self.tail = None;
                 {
@@ -278,6 +287,7 @@ impl Writer {
             shared.state.borrow_mut().open_batch = Some(rest);
         }
         self.write_batch(shared, &mut batch).await?;
+        self.prepare_next(shared);
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
     }
@@ -305,6 +315,7 @@ impl Writer {
         }
         self.write_batch_v1(shared, &batch, checksums.as_deref())
             .await?;
+        self.prepare_next(shared);
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
     }
@@ -528,7 +539,16 @@ impl Writer {
     /// sealed segment may start an automatic trim.
     async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
         self.seal_active(shared).await?;
-        let result = self.start_segment(shared, base).await;
+        // A preparation still running is awaited: it has done part of what
+        // creating the segment here would do.
+        let prepared = match self.next.take() {
+            Some(preparing) => next::take(shared, preparing, base).await,
+            None => None,
+        };
+        let result = match prepared {
+            Some(file) => self.install(shared, base, file).await,
+            None => self.start_segment(shared, base).await,
+        };
         shared.files_changed();
         if result.is_ok() {
             trimmer::segment_sealed(shared);
@@ -570,6 +590,29 @@ impl Writer {
             spare.as_deref(),
         )
         .await?;
+        self.adopt(shared, base, segment);
+        Ok(())
+    }
+
+    /// Starts the segment being written at `base` in the file made ready
+    /// for it: renames it and makes the name durable.
+    async fn install(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        file: fanwal_segment::PreparedFile,
+    ) -> Result<(), Error> {
+        let path = shared.options.format.segment_path(&shared.dir, base);
+        let segment = file.install(&path, base).await?;
+        sync_dir(&shared.dir).await?;
+        self.adopt(shared, base, segment);
+        Ok(())
+    }
+
+    /// Makes `segment`, new at `base` in the log's format, the one being
+    /// written.
+    fn adopt(&mut self, shared: &Rc<Shared>, base: u64, segment: AnySegment) {
+        let format = shared.options.format;
         let mut info = SegmentInfo::sealed(format);
         info.reader = Some(segment.reader());
         info.active = true;
@@ -579,7 +622,22 @@ impl Writer {
         self.positions.clear();
         self.active = Some(segment);
         self.tail = None;
-        Ok(())
+    }
+
+    /// Starts making the next segment file ready once the segment being
+    /// written is half full: late enough that the automatic trim of the
+    /// last roll-over has left its spare, early enough to be done by the
+    /// next roll-over.
+    fn prepare_next(&mut self, shared: &Rc<Shared>) {
+        if self.next.is_some() || shared.state.borrow().status != Status::Open {
+            return;
+        }
+        let Some(active) = &self.active else {
+            return;
+        };
+        if active.written() >= shared.options.segment_size / 2 {
+            self.next = Some(next::prepare(shared));
+        }
     }
 
     /// Removes the segments from `base` on (or after it, without

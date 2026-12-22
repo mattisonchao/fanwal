@@ -58,6 +58,9 @@ pub(crate) struct State {
     pub(crate) segments: BTreeMap<u64, SegmentInfo>,
     /// Base offsets of the spare files kept for reuse.
     pub(crate) spares: Vec<u64>,
+    /// The next segment file is ready and waits for a roll-over: a spare
+    /// taken from `spares`, or a new file.
+    pub(crate) next_file: bool,
     pub(crate) commands: VecDeque<Command>,
     /// Bumped by each truncate and reset; appends, cursors and automatic
     /// trims from an older generation check what changed.
@@ -259,7 +262,7 @@ impl Shared {
         let state = self.state.borrow();
         self.metrics.files(
             state.segments.len(),
-            state.spares.len(),
+            state.spares.len() + usize::from(state.next_file),
             self.options.segment_size,
         );
     }

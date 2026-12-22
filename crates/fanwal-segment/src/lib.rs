@@ -22,6 +22,7 @@ mod direct;
 mod error;
 mod file;
 mod io_mode;
+mod prepared;
 mod reader;
 mod segment;
 
@@ -34,10 +35,11 @@ pub use buffered::BufferedSegment;
 pub use direct::{AlignedBuf, DirectSegment, PAGE_SIZE};
 pub use error::SegmentError;
 pub use file::{
-    FileName, create_dir_durable, list_dir, parse_file_name, read_index_file, remove_dir_all,
-    remove_file_if_exists, segment_path, spare_path, sync_dir, v1_index_path, v1_segment_path,
-    write_index_file,
+    FileName, create_dir_durable, list_dir, next_path, parse_file_name, read_index_file,
+    remove_dir_all, remove_file_if_exists, segment_path, spare_path, sync_dir, v1_index_path,
+    v1_segment_path, write_index_file,
 };
 pub use io_mode::{IoMode, resolve_io_mode};
+pub use prepared::PreparedFile;
 pub use reader::SegmentReader;
 pub use segment::{Segment, SegmentKind, end_marker_len};

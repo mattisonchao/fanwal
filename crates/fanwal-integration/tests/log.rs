@@ -72,13 +72,12 @@ async fn segments_roll_over_and_trim_keeps_spares() {
         matches!(log.cursor(0), Err(Error::Trimmed { first: f }) if f == first),
         "a cursor below the first offset is refused"
     );
-    let (_, spares) = segment_files(dir).await;
-    assert_eq!(spares, 2, "two trimmed files kept as spares");
+    assert_eq!(free_files(dir).await, 2, "two trimmed files kept as spares");
     read_all(&log, first, 3000).await;
 
     // New segments reuse the spares.
     append_all(&log, 3000..4500).await;
-    let (_, spares) = segment_files(dir).await;
+    let spares = free_files(dir).await;
     assert!(spares < 2, "{spares} spares left");
     read_all(&log, first, 4500).await;
     log.close().await.expect("closes");
@@ -362,4 +361,14 @@ async fn delete_removes_the_directory() {
     log.delete().await.expect("deletes");
     assert!(!exists(dir).await, "the directory is gone");
     assert!(exists(Path::new("/data")).await, "its parent stays");
+}
+
+/// The spare files in `dir` (not the next file the log may have made
+/// ready).
+async fn free_files(dir: &Path) -> usize {
+    common::file_names(dir)
+        .await
+        .iter()
+        .filter(|name| name.starts_with("free-"))
+        .count()
 }

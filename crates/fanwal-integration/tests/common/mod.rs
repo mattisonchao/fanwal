@@ -185,12 +185,13 @@ pub async fn file_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The V2 segment files in `dir`, and the spare ones.
+/// The V2 segment files in `dir`, and the others the log keeps: spares
+/// and the next segment file it made ready.
 pub async fn segment_files(dir: &Path) -> (usize, usize) {
     let names = file_names(dir).await;
     let spares = names
         .iter()
-        .filter(|name| name.starts_with("free-"))
+        .filter(|name| name.starts_with("free-") || *name == "next.seg")
         .count();
     let segments = names.iter().filter(|name| name.ends_with(".seg")).count() - spares;
     (segments, spares)

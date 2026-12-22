@@ -359,6 +359,7 @@ async fn appends_count_their_entries_bytes_and_writes() {
     let dir = Path::new(DIR);
     let log = run.builder(dir, &[]).open().await.expect("opens");
     append_all(&log, 0..500).await;
+    settle().await;
     let points = run.collect(DIR);
     assert_eq!(get(&points, "fanwal.append.entries", &[]), 500, "entries");
     assert_eq!(
@@ -564,6 +565,7 @@ async fn trims_and_truncates_are_counted_with_the_files_they_leave() {
         .expect("opens");
     append_all(&log, 0..2000).await;
     log.trim(1500).await.expect("trims");
+    settle().await;
     let points = run.collect(DIR);
     assert_eq!(get(&points, "fanwal.trims", &[]), 1, "one trim");
     assert_eq!(
@@ -581,7 +583,12 @@ async fn trims_and_truncates_are_counted_with_the_files_they_leave() {
         "none automatic"
     );
     let (segments, spares) = files(dir).await;
-    assert_eq!(spares, 1, "one spare kept");
+    let free = common::file_names(dir)
+        .await
+        .iter()
+        .filter(|name| name.starts_with("free-"))
+        .count();
+    assert_eq!(free, 1, "one spare kept");
     assert_eq!(get(&points, "fanwal.segments", &[]), segments, "segments");
     assert_eq!(
         get(&points, "fanwal.disk.size", &[]),
@@ -591,6 +598,7 @@ async fn trims_and_truncates_are_counted_with_the_files_they_leave() {
 
     log.truncate(1800).await.expect("truncates");
     assert!(log.truncate(5000).await.is_err(), "past the head");
+    settle().await;
     let points = run.collect(DIR);
     assert_eq!(
         get(&points, "fanwal.truncates", &[]),
@@ -757,4 +765,10 @@ async fn a_failed_before_trim_is_counted_and_skips_the_trim() {
     assert_eq!(log.first_offset(), 0, "every segment kept");
     log.append(&entry(2000)).await.expect("the log goes on");
     log.close().await.expect("closes");
+}
+
+/// Lets the log's background work finish (the next segment file it makes
+/// ready), so that its files on disk and its metrics agree.
+async fn settle() {
+    compio::time::sleep(Duration::from_millis(100)).await;
 }

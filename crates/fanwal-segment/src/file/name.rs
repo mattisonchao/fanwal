@@ -33,6 +33,14 @@ pub fn spare_path(dir: &Path, base: u64) -> PathBuf {
     dir.join(format!("free-{base:020}.seg"))
 }
 
+/// The path of the next segment file, made ready ahead of time while it
+/// waits to be named after its base offset (`next.seg`). Neither format
+/// lists it as a segment, and opening a log removes one left behind.
+#[must_use]
+pub fn next_path(dir: &Path) -> PathBuf {
+    dir.join("next.seg")
+}
+
 /// The path of the V1 segment with `base` offset: the offset in decimal.
 #[must_use]
 pub fn v1_segment_path(dir: &Path, base: u64) -> PathBuf {

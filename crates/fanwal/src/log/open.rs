@@ -6,8 +6,8 @@ use std::rc::Rc;
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_segment::{
-    FileName, Segment, list_dir, parse_file_name, remove_file_if_exists, resolve_io_mode,
-    spare_path, sync_dir, v1_index_path, write_index_file,
+    FileName, Segment, list_dir, next_path, parse_file_name, remove_file_if_exists,
+    resolve_io_mode, spare_path, sync_dir, v1_index_path, write_index_file,
 };
 
 use crate::error::Error;
@@ -59,6 +59,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             Some(FileName::V1Index(_)) | None => {}
         }
     }
+    // A next segment file a crash left behind was never named after a
+    // segment: nothing in it was acknowledged.
+    remove_file_if_exists(&next_path(&dir)).await?;
     if options.format == Format::V1 && !(listing.v2.is_empty() && listing.spares.is_empty()) {
         return Err(Error::InvalidOption {
             name: "format",
@@ -196,6 +199,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             open_checksums: None,
             segments,
             spares: listing.spares,
+            next_file: false,
             commands: VecDeque::new(),
             generation: 0,
             ended_heads: Vec::new(),
