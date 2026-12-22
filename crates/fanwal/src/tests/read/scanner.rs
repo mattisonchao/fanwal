@@ -1,9 +1,11 @@
 use std::path::Path;
 
-use fanwal_codec::decode_batch;
+use fanwal_codec::{BLOCK_SIZE, FragmentKind, HEADER_SIZE, RecordWriter, decode_batch};
 
 use super::*;
-use crate::testing::{CHUNK, SEGMENT, append_all, builder, entry, shared, temp_dir, v2_path};
+use crate::testing::{
+    CHUNK, SEGMENT, append_all, builder, entry, io_mode, shared, temp_dir, v2_path,
+};
 
 /// Writes `count` entries to a new log in `dir`, a batch of `batch` at a
 /// time, closes it and returns whether it used direct I/O.
@@ -232,4 +234,97 @@ async fn an_unwritten_segment_has_no_records() {
         "a fresh segment ends at once"
     );
     assert_eq!(scanner.end(), (0, IndexPoint::start(0).crc), "at its start");
+}
+
+/// Writes `payloads` as the records of segment 0 in `dir`, then zeros, and
+/// returns whether to read it with direct I/O.
+async fn write_records(dir: &Path, payloads: &[&[u8]]) -> bool {
+    let mut writer = RecordWriter::new(log_number(0));
+    let mut bytes = Vec::new();
+    for payload in payloads {
+        writer.write(payload, &mut bytes);
+    }
+    bytes.resize(usize::try_from(SEGMENT).expect("small"), 0);
+    std::fs::write(v2_path(dir, 0), bytes).expect("writes");
+    fanwal_segment::resolve_io_mode(dir, io_mode())
+        .await
+        .expect("the I/O mode resolves")
+}
+
+#[compio::test]
+async fn padding_at_the_end_of_a_block_is_skipped() {
+    let dir = temp_dir();
+    // The first record leaves 5 bytes in its block: too few for a header.
+    let first = vec![1; BLOCK_SIZE - HEADER_SIZE - 5];
+    let second = vec![2; 100];
+    let direct = write_records(dir.path(), &[&first, &second]).await;
+    let mut scanner = scanner(dir.path(), direct, IndexPoint::start(0), 0).await;
+    let read = scanner
+        .next_record()
+        .await
+        .expect("reads")
+        .expect("a record");
+    assert!(read.payload == first, "the first record");
+    let read = scanner
+        .next_record()
+        .await
+        .expect("reads")
+        .expect("a record");
+    assert_eq!(
+        read.start.position, BLOCK_SIZE as u64,
+        "the second record starts in the next block"
+    );
+    assert!(read.payload == second, "the second record");
+    assert!(
+        scanner.next_record().await.expect("reads").is_none(),
+        "then the data ends"
+    );
+}
+
+#[compio::test]
+async fn the_scan_stops_at_the_segment_size() {
+    let dir = temp_dir();
+    let direct = write_records(dir.path(), &[&[1; 100], &[2; 100]]).await;
+    let mut scanner = scanner(dir.path(), direct, IndexPoint::start(0), 0).await;
+    scanner
+        .next_record()
+        .await
+        .expect("reads")
+        .expect("a record");
+    let end = scanner.end().0;
+    let reader = SegmentReader::open(&v2_path(dir.path(), 0), direct)
+        .await
+        .expect("the segment opens");
+    let mut scanner = Scanner::new(reader, 0, CHUNK, end, IndexPoint::start(0), 0);
+    assert!(
+        scanner.next_record().await.expect("reads").is_some(),
+        "the record before the size"
+    );
+    assert!(
+        scanner.next_record().await.expect("reads").is_none(),
+        "nothing is read at or past the size"
+    );
+}
+
+#[compio::test]
+async fn a_scan_starting_inside_a_split_record_reads_nothing() {
+    let dir = temp_dir();
+    let split = vec![3; BLOCK_SIZE + 100];
+    let direct = write_records(dir.path(), &[&split]).await;
+    let bytes = std::fs::read(v2_path(dir.path(), 0)).expect("reads");
+    let start = IndexPoint::start(0);
+    let Step::Fragment(first) = next_fragment(&bytes, 0, start.crc, log_number(0)) else {
+        panic!("the segment starts with a fragment");
+    };
+    assert_eq!(first.kind, FragmentKind::First, "the record is split");
+    let from = IndexPoint {
+        first_offset: 0,
+        position: first.size as u64,
+        crc: first.crc,
+    };
+    let mut scanner = scanner(dir.path(), direct, from, 0).await;
+    assert!(
+        scanner.next_record().await.expect("reads").is_none(),
+        "a last fragment without its first ends the data"
+    );
 }

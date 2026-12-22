@@ -1,7 +1,7 @@
 use super::*;
 use crate::Log;
 use crate::testing::{
-    CHUNK, SEGMENT, append_all, builder, shared, temp_dir, v1_builder, v1_path, v2_path,
+    CHUNK, SEGMENT, append_all, builder, shared, temp_dir, v1_builder, v1_path, v2_path, yield_now,
 };
 
 /// Waits for `slot`'s load to finish.
@@ -195,5 +195,84 @@ async fn prefetch_waits_for_room_in_the_cache() {
         shared.state.borrow().loading.is_empty(),
         "no prefetch while {} chunks fill the cache",
         held.len()
+    );
+}
+
+/// Forgets the reader of sealed segment 0, as a log does for a segment it
+/// listed but hasn't read since opening.
+fn forget_reader(shared: &Shared) {
+    let mut state = shared.state.borrow_mut();
+    let info = state.segments.get_mut(&0).expect("segment 0");
+    assert!(!info.active, "segment 0 is sealed");
+    info.reader = None;
+}
+
+#[compio::test]
+async fn a_load_opens_the_segment_and_keeps_its_reader() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    forget_reader(&shared);
+    finished(&start_load(&shared, ChunkKey::new(0, 0)))
+        .await
+        .expect("the load succeeds");
+    assert!(
+        shared.state.borrow().segments[&0].reader.is_some(),
+        "the reader opened is kept for the next load"
+    );
+}
+
+#[compio::test]
+async fn a_segment_file_that_cant_be_opened_fails_the_load() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    forget_reader(&shared);
+    std::fs::remove_file(v2_path(dir.path(), 0)).expect("removes the file");
+    let result = finished(&start_load(&shared, ChunkKey::new(0, 0))).await;
+    assert!(
+        matches!(&result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound),
+        "the open's error: {result:?}"
+    );
+    assert!(
+        shared.state.borrow().loading.is_empty(),
+        "a failed load is no longer in progress"
+    );
+}
+
+#[compio::test]
+async fn a_chunk_of_a_segment_trimmed_during_its_load_is_not_cached() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    forget_reader(&shared);
+    let key = ChunkKey::new(0, 1);
+    let slot = start_load(&shared, key);
+    // Let the load start opening the file, then let the segment go.
+    yield_now().await;
+    assert!(slot.result().is_none(), "the load is still reading");
+    shared.state.borrow_mut().segments.remove(&0);
+    let chunk = finished(&slot).await.expect("the bytes read are returned");
+    let file = std::fs::read(v2_path(dir.path(), 0)).expect("the segment reads");
+    assert!(
+        chunk.bytes() == &file[CHUNK..2 * CHUNK],
+        "the chunk holds the file's bytes"
+    );
+    assert!(
+        shared.cache.borrow().get(key).is_none(),
+        "a chunk of a segment the log no longer has isn't cached"
+    );
+}
+
+#[compio::test]
+async fn a_load_that_outlives_its_log_fails_as_closed() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let slot = start_load(&shared(&log), ChunkKey::new(0, 0));
+    drop(log);
+    let result = finished(&slot).await;
+    assert!(
+        matches!(result, Err(Error::Closed)),
+        "the log is gone: {result:?}"
     );
 }
