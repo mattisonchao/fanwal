@@ -120,7 +120,8 @@ jobs:
       - run: just no-default-features
 
   # fanwal-integration on compio-sim (Linux only): lint under the cfg, then
-  # the simulated tests, each seed run twice to check that it replays.
+  # the simulated tests, each seed run twice to check that it replays. Every
+  # test file runs even after one fails, so one failure hides no other.
   sim:
     name: compio-sim, 512 seeds
     needs: changes
@@ -136,7 +137,7 @@ jobs:
           tool: just@1.40.0
       - uses: Swatinem/rust-cache@v2
       - run: just sim-lint
-      - run: COMPIO_SIM_JOBS=0 just sim-test 512
+      - run: COMPIO_SIM_JOBS=0 just sim-test 512 --no-fail-fast
 
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
