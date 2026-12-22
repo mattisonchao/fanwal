@@ -49,7 +49,11 @@ fn payload(offset: u64, size: usize) -> Vec<u8> {
 /// Appends a payload of each size, one at a time.
 async fn append_sizes(log: &Log, sizes: &[usize]) {
     for (offset, size) in (0..).zip(sizes) {
-        let got = log.append(&payload(offset, *size)).await.expect("appends");
+        let got = log
+            .append(&payload(offset, *size))
+            .await
+            .expect("appends")
+            .offset;
         assert_eq!(got, offset, "offsets in order");
     }
 }
@@ -120,7 +124,7 @@ async fn a_v1_header_straddling_a_chunk_is_joined_as_the_writer_fills_it() {
             .await
             .expect("reading succeeds")
             .expect("the log is open");
-        assert_eq!(appended.await.expect("appends"), offset, "in order");
+        assert_eq!(appended.await.expect("appends").offset, offset, "in order");
         assert!(
             *read == *payload(offset, *size),
             "the record of {offset} comes back whole"
@@ -216,7 +220,7 @@ async fn a_cursor_finds_its_place_again_after_a_truncate() {
     );
     for offset in 20..40 {
         let appended = log.append(format!("new {offset}").as_bytes());
-        assert_eq!(appended.await.expect("appends"), offset, "in order");
+        assert_eq!(appended.await.expect("appends").offset, offset, "in order");
     }
     for offset in 10..20 {
         let read = behind.next().await.expect("reads").expect("an entry");

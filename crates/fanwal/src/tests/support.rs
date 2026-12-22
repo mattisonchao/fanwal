@@ -77,7 +77,7 @@ pub(crate) async fn append_all(log: &Log, offsets: Range<u64>) {
         .map(|offset| log.append(&entry(offset)))
         .collect();
     for (append, offset) in appends.into_iter().zip(offsets) {
-        let got = append.await.expect("the append succeeds");
+        let got = append.await.expect("the append succeeds").offset;
         assert_eq!(got, offset, "appends get offsets in call order");
     }
 }

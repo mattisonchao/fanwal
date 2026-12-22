@@ -32,10 +32,11 @@ let log = Log::builder("/data/wal")
     .commit(Committed(Some(41)))
     .open()
     .await?;
-let offset = log.append(b"entry").await?;
-let mut cursor = log.cursor(offset)?;
+// In V1 an append resolves to its record's CRC too.
+let appended = log.append(b"entry").await?;
+let mut cursor = log.cursor(appended.offset)?;
 let entry = cursor.next().await?.expect("the entry");
-assert!(entry.checksum().is_some());
+assert_eq!(entry.checksum(), appended.checksum);
 // Start over at an offset, the V1 chain from a given CRC.
 log.reset(1000, entry.checksum().unwrap_or(0)).await?;
 # Ok(())

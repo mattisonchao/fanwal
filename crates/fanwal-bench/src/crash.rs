@@ -134,7 +134,8 @@ pub(crate) fn child_command(args: &Args) -> Result<(), String> {
                             let append = log.append(&entry(next_offset(&log), SIZE));
                             append.await
                         };
-                        let Ok(offset) = offset else { break };
+                        let Ok(appended) = offset else { break };
+                        let offset = appended.offset;
                         let mut out = std::io::stdout().lock();
                         if writeln!(out, "{offset}")
                             .and_then(|()| out.flush())

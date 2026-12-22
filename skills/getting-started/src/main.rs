@@ -55,9 +55,9 @@ async fn main() -> Result<(), Error> {
     let third = log.append(b"third");
     println!(
         "durable at {}, {}, {}",
-        first.await?,
-        second.await?,
-        third.await?
+        first.await?.offset,
+        second.await?.offset,
+        third.await?.offset
     );
     reader.await.expect("the reader task")?;
 
@@ -94,7 +94,7 @@ async fn main() -> Result<(), Error> {
         .await?;
     let entry = [7; 1000];
     for _ in 0..300 {
-        let offset = log.append(&entry).await?;
+        let offset = log.append(&entry).await?.offset;
         applied.set(Some(offset));
     }
     // The trim runs beside the writer; give it a moment.

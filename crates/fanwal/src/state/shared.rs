@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::log::{Format, Options};
 use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
-use crate::state::{Reply, Signal};
+use crate::state::{Checksums, Reply, Signal};
 
 /// What every handle of a log shares: the state, the cache, and the signals
 /// between the writer coroutine, appends and cursors.
@@ -52,6 +52,9 @@ pub(crate) struct State {
     pub(crate) next_offset: u64,
     /// Appends not taken by the writer yet.
     pub(crate) open_batch: Option<BatchBuilder>,
+    /// In V1, the CRCs of the open batch's records, for its appends; set and
+    /// cleared with `open_batch`.
+    pub(crate) open_checksums: Option<Rc<Checksums>>,
     pub(crate) segments: BTreeMap<u64, SegmentInfo>,
     /// Base offsets of the spare files kept for reuse.
     pub(crate) spares: Vec<u64>,

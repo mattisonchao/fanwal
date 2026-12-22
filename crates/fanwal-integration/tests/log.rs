@@ -201,7 +201,11 @@ async fn a_waiting_cursor_wakes_on_append_and_ends_on_close() {
         (first.offset(), first.to_vec(), end.is_none())
     });
     compio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(log.append(b"hello").await.expect("appends"), 0, "offset 0");
+    assert_eq!(
+        log.append(b"hello").await.expect("appends").offset,
+        0,
+        "offset 0"
+    );
     compio::time::sleep(Duration::from_millis(10)).await;
     log.clone().close().await.expect("closes");
     let (offset, bytes, ended) = reader.await.expect("the reader finishes");
@@ -294,7 +298,7 @@ async fn entries_larger_than_a_block_are_read_whole() {
         .collect();
     let appends: Vec<_> = big.iter().map(|entry| log.append(entry)).collect();
     for (offset, append) in (0..).zip(appends) {
-        assert_eq!(append.await.expect("appends"), offset, "in order");
+        assert_eq!(append.await.expect("appends").offset, offset, "in order");
     }
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     for expected in &big {
@@ -328,7 +332,7 @@ async fn bad_input_is_refused() {
         "a cursor past the head"
     );
     assert_eq!(
-        log.append(b"still fine").await.expect("appends"),
+        log.append(b"still fine").await.expect("appends").offset,
         0,
         "the log goes on"
     );

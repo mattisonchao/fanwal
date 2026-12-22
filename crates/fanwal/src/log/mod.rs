@@ -10,7 +10,7 @@ mod handle;
 mod open;
 mod recover;
 
-pub use append::Append;
+pub use append::{Append, Appended};
 pub use builder::LogBuilder;
 pub(crate) use builder::Options;
 pub use commit::Commit;

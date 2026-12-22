@@ -177,7 +177,7 @@ async fn truncates_racing_appends_and_cursors() {
         for (offset, append) in pending {
             match append.await {
                 Ok(got) => {
-                    assert_eq!(got, offset, "the offset handed out");
+                    assert_eq!(got.offset, offset, "the offset handed out");
                     acked += 1;
                 }
                 Err(Error::OutOfRange { .. }) => {}
@@ -233,7 +233,7 @@ async fn end_while_busy(log: &Log, delete: bool) -> Option<u64> {
             let mut acked = None;
             loop {
                 match appender.append().await {
-                    Ok(offset) => acked = Some(offset),
+                    Ok(appended) => acked = Some(appended.offset),
                     Err(Error::Closed) => return acked,
                     Err(other) => panic!("an append ends with Closed, not {other:?}"),
                 }

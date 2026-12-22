@@ -20,11 +20,15 @@ async fn append_hands_out_offsets_in_call_order_into_one_batch() {
         );
     }
     assert_eq!(
-        second.await.expect("appends"),
+        second.await.expect("appends").offset,
         1,
         "the second call's offset"
     );
-    assert_eq!(first.await.expect("appends"), 0, "the first call's offset");
+    assert_eq!(
+        first.await.expect("appends").offset,
+        0,
+        "the first call's offset"
+    );
 }
 
 #[compio::test]
@@ -40,7 +44,8 @@ async fn an_entry_too_large_is_refused_without_an_offset() {
     assert_eq!(
         log.append(&vec![1; max])
             .await
-            .expect("the largest entry fits"),
+            .expect("the largest entry fits")
+            .offset,
         0,
         "the refused entry took no offset"
     );

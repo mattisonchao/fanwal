@@ -34,9 +34,9 @@ async fn a_failed_write_stops_the_log_and_reopening_recovers() {
         let mut failed = None;
         for append in pending {
             match append.await {
-                Ok(offset) => {
+                Ok(appended) => {
                     assert!(failed.is_none(), "no append succeeds after one fails");
-                    acked = Some(offset);
+                    acked = Some(appended.offset);
                 }
                 Err(error) => failed = Some(error),
             }

@@ -24,7 +24,8 @@ async fn roll(log: &Log) {
         let got = log
             .append(&entry(offset))
             .await
-            .expect("the append succeeds");
+            .expect("the append succeeds")
+            .offset;
         assert_eq!(got, offset, "offsets in order");
     }
 }

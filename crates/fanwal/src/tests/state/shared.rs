@@ -16,6 +16,7 @@ fn state_with(bases: &[u64]) -> State {
         head: 0,
         next_offset: 0,
         open_batch: None,
+        open_checksums: None,
         segments: bases
             .iter()
             .map(|base| (*base, SegmentInfo::sealed(Format::V2)))

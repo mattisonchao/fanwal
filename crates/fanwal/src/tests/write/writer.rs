@@ -548,7 +548,8 @@ async fn close_writes_the_open_batch_first() {
         assert_eq!(
             append
                 .await
-                .expect("an append made before close is written"),
+                .expect("an append made before close is written")
+                .offset,
             offset,
             "in order"
         );

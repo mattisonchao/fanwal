@@ -8,10 +8,10 @@ use fanwal_codec::BatchBuilder;
 
 use crate::error::Error;
 use crate::log::Append;
-use crate::log::LogBuilder;
+use crate::log::{Format, LogBuilder};
 use crate::read::Cursor;
 use crate::state::Reply;
-use crate::state::{Command, Shared, Status};
+use crate::state::{Checksums, Command, Shared, Status};
 
 /// A log on one compio thread. Cheap to clone (a handle); `!Send`.
 ///
@@ -40,9 +40,10 @@ impl Log {
     }
 
     /// Copies `entry` into the open batch at once and returns a future that
-    /// resolves to its offset when the batch is durable. The future borrows
-    /// nothing, and dropping it doesn't cancel the write. Entries get
-    /// offsets in the order `append` is called.
+    /// resolves, when the batch is durable, to the entry's
+    /// [`Appended`](crate::Appended): its offset and, in V1, its record's CRC.
+    /// The future borrows nothing, and dropping it doesn't cancel the write.
+    /// Entries get offsets in the order `append` is called.
     ///
     /// The future fails with [`Error::EntryTooLarge`] (nothing written),
     /// [`Error::Failed`] after a failed write, or [`Error::Closed`].
@@ -67,10 +68,16 @@ impl Log {
             .open_batch
             .get_or_insert_with(|| BatchBuilder::new(offset))
             .push(entry);
+        let checksums = (self.shared.options.format == Format::V1).then(|| {
+            state
+                .open_checksums
+                .get_or_insert_with(|| Rc::new(Checksums::new(offset)))
+                .clone()
+        });
         let generation = state.generation;
         drop(state);
         self.shared.work.notify();
-        Append::waiting(self.shared.clone(), offset, generation, started)
+        Append::waiting(self.shared.clone(), offset, generation, checksums, started)
     }
 
     /// An append that failed with `error` before it was taken, counted.

@@ -74,7 +74,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
         let seen = seen.clone();
         compio::runtime::spawn(async move {
             loop {
-                let offset = appender.append().await.expect("appends succeed");
+                let offset = appender.append().await.expect("appends succeed").offset;
                 if seen.acked.get().is_none_or(|acked| offset > acked) {
                     seen.acked.set(Some(offset));
                 }

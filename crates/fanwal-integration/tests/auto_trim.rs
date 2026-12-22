@@ -108,7 +108,7 @@ async fn trims_follow_the_commit_offset(format: Format) {
             .collect();
         let mut acked = None;
         for append in pending {
-            acked = Some(append.await.expect("appends succeed"));
+            acked = Some(append.await.expect("appends succeed").offset);
         }
         // The application commits some of what was acknowledged.
         if let Some(acked) = acked
@@ -254,7 +254,10 @@ async fn disk_errors_during_automatic_trims_keep_the_log_running() {
             .map(|_| appender.append())
             .collect();
         for append in pending {
-            let offset = append.await.expect("a failed trim doesn't fail appends");
+            let offset = append
+                .await
+                .expect("a failed trim doesn't fail appends")
+                .offset;
             acked.set(Some(offset));
         }
         pause(5).await;

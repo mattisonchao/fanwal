@@ -194,6 +194,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             head,
             next_offset: head,
             open_batch: None,
+            open_checksums: None,
             segments,
             spares: listing.spares,
             commands: VecDeque::new(),

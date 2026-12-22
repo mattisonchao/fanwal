@@ -14,7 +14,7 @@ use crate::log::Format;
 use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::Signal;
-use crate::state::{Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
 use crate::write::trimmer;
 
 /// The log's one writer: it owns the segment being written and runs every
@@ -113,6 +113,7 @@ impl Writer {
                     let mut state = shared.state.borrow_mut();
                     state.status = Status::Closed;
                     state.open_batch = None;
+                    state.open_checksums = None;
                     for command in state.commands.drain(..) {
                         match command {
                             Command::Truncate { reply, .. } | Command::Trim(_, reply) => {
@@ -207,6 +208,7 @@ impl Writer {
         let mut state = shared.state.borrow_mut();
         state.status = Status::Failed;
         state.open_batch = None;
+        state.open_checksums = None;
         drop(state);
         shared.head.notify();
     }
@@ -282,8 +284,12 @@ impl Writer {
     /// Writes the open batch's entries that fit in the V1 segment, one record
     /// each. An entry whose record doesn't fit starts the next segment.
     async fn write_next_v1(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
-        let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
-            return Ok(());
+        let (mut batch, checksums) = {
+            let mut state = shared.state.borrow_mut();
+            let Some(batch) = state.open_batch.take() else {
+                return Ok(());
+            };
+            (batch, state.open_checksums.take())
         };
         let mut count = self.v1_fitting(shared, &batch);
         if count == 0 {
@@ -292,9 +298,12 @@ impl Writer {
         }
         if count < batch.len() {
             let rest = batch.split_off(count);
-            shared.state.borrow_mut().open_batch = Some(rest);
+            let mut state = shared.state.borrow_mut();
+            state.open_batch = Some(rest);
+            state.open_checksums.clone_from(&checksums);
         }
-        self.write_batch_v1(shared, &batch).await?;
+        self.write_batch_v1(shared, &batch, checksums.as_deref())
+            .await?;
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
     }
@@ -317,11 +326,13 @@ impl Writer {
     }
 
     /// Frames `batch` as one V1 record per entry and writes them at the end
-    /// of the segment, in one write.
+    /// of the segment, in one write; once written, each record's CRC goes to
+    /// `checksums`, for the batch's appends.
     async fn write_batch_v1(
         &mut self,
         shared: &Rc<Shared>,
         batch: &BatchBuilder,
+        checksums: Option<&Checksums>,
     ) -> Result<(), Error> {
         let first = batch.first_offset();
         let last = batch
@@ -333,6 +344,7 @@ impl Writer {
         let mut crc = self.chain;
         let mut positions = Vec::with_capacity(4 * batch.len());
         let mut points = Vec::new();
+        let mut crcs = Vec::with_capacity(batch.len());
         for (entry_offset, entry) in (first..).zip(batch.entries()) {
             let position = start + framed.len() as u64;
             let index = u32::try_from(position).expect("a V1 segment is smaller than 4 GiB");
@@ -343,6 +355,7 @@ impl Writer {
                 crc,
             });
             crc = v1::encode(crc, entry, &mut framed);
+            crcs.push(crc);
         }
         let started = shared.metrics.disk_write_duration.start();
         let result = self.active().append(&framed, last).await;
@@ -351,6 +364,9 @@ impl Writer {
             shared.metrics.disk_written(framed.len());
             self.chain = crc;
             self.positions.extend_from_slice(&positions);
+            if let Some(checksums) = checksums {
+                checksums.extend(&crcs);
+            }
             let base = self.active().base_offset();
             let written = self.active().written();
             self.cache_bytes(shared, base, start, &framed);
@@ -649,6 +665,7 @@ impl Writer {
         state.ended_heads.push(head);
         state.generation += 1;
         state.open_batch = None;
+        state.open_checksums = None;
         state.head = new_head;
         state.next_offset = new_head;
         Ok(())

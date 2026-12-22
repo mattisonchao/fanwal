@@ -20,7 +20,7 @@
 //! let log = Log::builder("/data/wal").memory_limit(64 << 20).open().await?;
 //!
 //! // Copied now; resolves once durable.
-//! let offset = log.append(encoded).await?;
+//! let offset = log.append(encoded).await?.offset;
 //!
 //! let mut cursor = log.cursor(from)?;
 //! while let Some(entry) = cursor.next().await? {
@@ -61,5 +61,5 @@ mod write;
 
 pub use error::Error;
 pub use fanwal_segment::IoMode;
-pub use log::{Append, Commit, Format, Log, LogBuilder};
+pub use log::{Append, Appended, Commit, Format, Log, LogBuilder};
 pub use read::{Cursor, Entry};

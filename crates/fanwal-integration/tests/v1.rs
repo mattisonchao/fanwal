@@ -58,7 +58,7 @@ async fn append_all(log: &Log, offsets: Range<u64>) {
         .map(|offset| log.append(&entry(offset)))
         .collect();
     for (append, offset) in appends.into_iter().zip(offsets) {
-        assert_eq!(append.await.expect("appends"), offset, "in order");
+        assert_eq!(append.await.expect("appends").offset, offset, "in order");
     }
 }
 
@@ -727,4 +727,44 @@ async fn v1_empty_segment_is_dropped_when_migrating() {
         .expect("moves to V2");
     assert_eq!(files(dir).await, (vec![], vec![]), "no V1 file left");
     log.append(b"v2").await.expect("appends");
+}
+
+#[compio_sim::test]
+async fn v1_appends_resolve_to_the_crcs_read_back() {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let log = builder(&settings, dir).open().await.expect("opens");
+    let appender = common::Appender::new(&log);
+    // Several tasks append at once, so batches are mixed and split across
+    // segments.
+    let tasks: Vec<_> = (0..compio_sim::rand::range(1..5))
+        .map(|_| {
+            let appender = appender.clone();
+            compio::runtime::spawn(async move {
+                let mut appended = Vec::new();
+                for _ in 0..compio_sim::rand::range(50..300) {
+                    let pending: Vec<_> = (0..compio_sim::rand::range(1..10))
+                        .map(|_| appender.append())
+                        .collect();
+                    for append in pending {
+                        appended.push(append.await.expect("appends"));
+                    }
+                    common::pause(3).await;
+                }
+                appended
+            })
+        })
+        .collect();
+    let mut appended = Vec::new();
+    for task in tasks {
+        appended.extend(task.await.expect("a task finishes"));
+    }
+    appended.sort_by_key(|appended| appended.offset);
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    for (offset, got) in (0..).zip(&appended) {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(got.offset, offset, "every offset once");
+        assert_eq!(got.checksum, read.checksum(), "entry {offset}");
+    }
+    log.close().await.expect("closes");
 }
