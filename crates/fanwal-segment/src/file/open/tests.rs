@@ -58,3 +58,33 @@ async fn opening_a_missing_file_read_only_fails() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }
+
+// On macOS direct I/O is `F_NOCACHE`, set after opening, and there is no
+// getter for it: check that `IoMode::Direct` resolves and that a file opened
+// for direct I/O round-trips a page.
+#[cfg(target_os = "macos")]
+#[compio::test]
+async fn a_direct_file_round_trips_a_page_on_macos() {
+    use compio::io::AsyncReadAtExt;
+
+    use crate::io_mode::{IoMode, resolve_io_mode};
+
+    let dir = temp_dir();
+    assert!(
+        resolve_io_mode(dir.path(), IoMode::Direct).await.unwrap(),
+        "IoMode::Direct resolves on macOS"
+    );
+    let path = dir.path().join("segment");
+    let mut file = open_segment_file(&path, true, true, true).await.unwrap();
+    let BufResult(written, _) = file.write_all_at(page(9), 0).await;
+    written.unwrap();
+    file.close().await.unwrap();
+
+    let file = open_read_only(&path, true).await.unwrap();
+    let BufResult(read, buf) = file
+        .read_exact_at(AlignedBuf::with_capacity(PAGE_SIZE), 0)
+        .await;
+    read.unwrap();
+    assert_eq!(buf.as_slice(), &[9; PAGE_SIZE][..], "the page reads back");
+    file.close().await.unwrap();
+}

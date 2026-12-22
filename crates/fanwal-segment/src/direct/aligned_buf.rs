@@ -12,7 +12,7 @@ use compio::buf::{IoBuf, IoBufMut, SetLen};
 pub const PAGE_SIZE: usize = 4096;
 
 /// A byte buffer whose address and capacity are multiples of [`PAGE_SIZE`],
-/// as `O_DIRECT` needs. Its capacity is fixed when it is made.
+/// as direct I/O needs. Its capacity is fixed when it is made.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,

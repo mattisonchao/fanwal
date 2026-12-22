@@ -10,7 +10,8 @@ pub enum IoMode {
     /// Direct I/O where the file system supports it, else buffered.
     #[default]
     Auto,
-    /// Direct I/O (`O_DIRECT`); opening fails where it isn't supported.
+    /// Direct I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS); opening fails
+    /// where it isn't supported.
     Direct,
     /// Buffered I/O through the page cache.
     Buffered,

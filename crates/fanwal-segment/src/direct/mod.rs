@@ -1,6 +1,6 @@
-//! Direct I/O (`O_DIRECT`): segments written in whole aligned pages, the
-//! aligned buffer they use, and the probe that finds whether a file system
-//! supports it.
+//! Direct I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS): segments written
+//! in whole aligned pages, the aligned buffer they use, and the probe that
+//! finds whether a file system supports it.
 
 mod aligned_buf;
 mod probe;

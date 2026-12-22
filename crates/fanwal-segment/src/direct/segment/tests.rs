@@ -4,9 +4,10 @@ use super::*;
 use crate::file::open_segment_file;
 use crate::test_support::{SEGMENT_SIZE, direct_io, pattern, temp_dir};
 
-/// A direct segment over a new file in `dir`. The file is opened with
-/// `O_DIRECT` unless `FANWAL_IO_MODE=buffered` or the file system doesn't
-/// support it; the segment writes whole aligned pages either way.
+/// A direct segment over a new file in `dir`. The file is opened for direct
+/// I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS) unless
+/// `FANWAL_IO_MODE=buffered` or the file system doesn't support it; the
+/// segment writes whole aligned pages either way.
 async fn create(dir: &Path, name: &str, base: u64) -> DirectSegment {
     let direct = direct_io(dir).await;
     let file = open_segment_file(&dir.join(name), true, direct, true)

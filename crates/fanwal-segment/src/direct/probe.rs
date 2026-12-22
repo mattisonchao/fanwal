@@ -3,28 +3,24 @@ use std::path::Path;
 use crate::error::SegmentError;
 
 /// Whether the file system holding `dir` supports direct I/O: opens a file
-/// with `O_DIRECT` there and writes one page to it.
-#[cfg(target_os = "linux")]
+/// there for direct I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS) and
+/// writes one page to it, then removes it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn probe(dir: &Path) -> Result<bool, SegmentError> {
     use compio::BufResult;
-    use compio::fs::OpenOptions;
     use compio::io::AsyncWriteAtExt;
 
     use crate::direct::{AlignedBuf, PAGE_SIZE};
+    use crate::file::open_segment_file;
 
     fn unsupported(error: &std::io::Error) -> bool {
-        matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
+        error
+            .raw_os_error()
+            .is_some_and(|code| [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code))
     }
 
     let path = dir.join(".fanwal-probe");
-    let opened = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(&path)
-        .await;
-    let result = match opened {
+    let result = match open_segment_file(&path, true, true, false).await {
         Err(error) if unsupported(&error) => Ok(false),
         Err(error) => Err(SegmentError::Io(error)),
         Ok(mut file) => {
@@ -46,8 +42,8 @@ pub(crate) async fn probe(dir: &Path) -> Result<bool, SegmentError> {
     result
 }
 
-/// No direct I/O outside Linux.
-#[cfg(not(target_os = "linux"))]
+/// No direct I/O outside Linux and macOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) async fn probe(_dir: &Path) -> Result<bool, SegmentError> {
     Ok(false)
 }

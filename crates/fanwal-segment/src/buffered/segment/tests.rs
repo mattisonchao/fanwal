@@ -5,7 +5,7 @@ use crate::file::open_segment_file;
 use crate::test_support::{SEGMENT_SIZE, pattern, temp_dir};
 
 /// A buffered segment over a new file in `dir`. The buffered fallback writes
-/// unaligned bytes, so its file is never opened with `O_DIRECT`, whatever
+/// unaligned bytes, so its file is never opened for direct I/O, whatever
 /// `FANWAL_IO_MODE` says.
 async fn create(dir: &Path, base: u64) -> BufferedSegment {
     let file = open_segment_file(&dir.join("segment"), true, false, true)

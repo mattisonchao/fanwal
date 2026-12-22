@@ -8,8 +8,9 @@ use crate::file::sync_after_write;
 use crate::reader::SegmentReader;
 use crate::segment::{Segment, SegmentKind};
 
-/// A segment file written with direct I/O (`O_DIRECT`, plus `O_DSYNC` when
-/// writes must be durable).
+/// A segment file written with direct I/O (`O_DIRECT` on Linux, `F_NOCACHE`
+/// on macOS), with each write made durable when it must be (`O_DSYNC` on
+/// Linux, `F_FULLFSYNC` on macOS).
 ///
 /// Direct writes must cover whole pages, so the segment keeps the last
 /// partial page in memory and rewrites it, followed by the new bytes, in one
