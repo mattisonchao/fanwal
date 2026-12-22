@@ -134,8 +134,9 @@ async fn trims_follow_the_commit_offset(format: Format) {
     if hooks.get() >= failures.get() + 2 {
         assert!(log.first_offset() > 0, "a hook succeeded, so a trim ran");
     }
-    let (first, head) = (log.first_offset(), log.head());
+    // A trim queued before the close runs before it: read the log after.
     log.clone().close().await.expect("closes");
+    let (first, head) = (log.first_offset(), log.head());
     for reader in readers {
         reader.await.expect("a reader finishes");
     }
@@ -206,8 +207,10 @@ async fn truncates_and_resets_race_automatic_trims() {
         }
         check_live(&log).await;
     }
+    // A trim queued before the close runs before it: read the log after.
+    log.clone().close().await.expect("closes");
     let (first, head) = (log.first_offset(), log.head());
-    log.close().await.expect("closes");
+    drop(log);
     let log = settings
         .builder(Path::new(DIR))
         .open()
