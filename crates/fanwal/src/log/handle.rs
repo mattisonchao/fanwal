@@ -230,7 +230,12 @@ impl Log {
         make: impl FnOnce(Rc<Reply<Result<(), Error>>>) -> Command,
     ) -> Result<(), Error> {
         let reply = Rc::new(Reply::new());
-        let command = make(reply.clone());
+        self.send(make(reply.clone()))?;
+        reply.wait().await
+    }
+
+    /// Queues `command` for the writer, unless the log is closed.
+    fn send(&self, command: Command) -> Result<(), Error> {
         {
             let mut state = self.shared.state.borrow_mut();
             if state.status == Status::Closed {
@@ -242,7 +247,7 @@ impl Log {
             state.commands.push_back(command);
         }
         self.shared.work.notify();
-        reply.wait().await
+        Ok(())
     }
 }
 
