@@ -686,7 +686,8 @@ impl Writer {
 
     /// Removes the segments from `base` on (or after it, without
     /// `including`), with their cached chunks. A V1 segment's index goes
-    /// first.
+    /// first. The newest goes first: a crash part way through leaves the
+    /// older segments, never a hole between segments.
     async fn remove_segments(
         &mut self,
         shared: &Rc<Shared>,
@@ -702,7 +703,7 @@ impl Writer {
                 .filter(|(candidate, _)| including || *candidate != base)
                 .collect()
         };
-        for (base, format) in &bases {
+        for (base, format) in bases.iter().rev() {
             if self.active.as_ref().map(Segment::base_offset) == Some(*base) {
                 self.active = None;
                 self.tail = None;
