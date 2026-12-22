@@ -63,4 +63,5 @@ impl fmt::Debug for CommitOffset {
 }
 
 #[cfg(test)]
+#[path = "../tests/log/format.rs"]
 mod tests;

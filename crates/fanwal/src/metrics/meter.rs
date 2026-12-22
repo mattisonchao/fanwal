@@ -51,4 +51,5 @@ impl Meter {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/meter.rs"]
 mod tests;

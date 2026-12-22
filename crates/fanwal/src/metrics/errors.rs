@@ -50,4 +50,5 @@ impl Errors {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/errors.rs"]
 mod tests;

@@ -183,4 +183,5 @@ pub fn decode_batch(payload: &[u8]) -> Result<DecodedBatch, CodecError> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/batch/format.rs"]
 mod tests;

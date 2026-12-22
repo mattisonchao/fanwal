@@ -80,4 +80,5 @@ impl From<SegmentError> for Error {
 }
 
 #[cfg(test)]
+#[path = "tests/error.rs"]
 mod tests;

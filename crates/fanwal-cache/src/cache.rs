@@ -173,4 +173,5 @@ impl<P> Cache<P> {
 }
 
 #[cfg(test)]
+#[path = "tests/cache.rs"]
 mod tests;

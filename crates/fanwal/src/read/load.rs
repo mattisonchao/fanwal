@@ -149,4 +149,5 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
 }
 
 #[cfg(test)]
+#[path = "../tests/read/load.rs"]
 mod tests;

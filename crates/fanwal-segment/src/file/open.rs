@@ -75,4 +75,5 @@ fn set_no_cache(file: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/file/open.rs"]
 mod tests;

@@ -49,4 +49,5 @@ pub(crate) async fn probe(_dir: &Path) -> Result<bool, SegmentError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/direct/probe.rs"]
 mod tests;

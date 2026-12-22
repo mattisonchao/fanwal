@@ -112,4 +112,5 @@ impl SegmentReader {
 }
 
 #[cfg(test)]
+#[path = "tests/reader.rs"]
 mod tests;

@@ -83,4 +83,5 @@ impl<T> Reply<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/state/signal.rs"]
 mod tests;

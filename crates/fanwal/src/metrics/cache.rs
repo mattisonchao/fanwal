@@ -77,4 +77,5 @@ impl LogCache {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/cache.rs"]
 mod tests;

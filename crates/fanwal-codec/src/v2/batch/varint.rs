@@ -34,4 +34,5 @@ pub fn decode_varint(bytes: &[u8]) -> Option<(u64, usize)> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/batch/varint.rs"]
 mod tests;

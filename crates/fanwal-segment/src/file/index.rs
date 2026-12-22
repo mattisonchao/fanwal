@@ -56,4 +56,5 @@ pub async fn remove_file_if_exists(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/file/index.rs"]
 mod tests;

@@ -97,4 +97,5 @@ impl Latency {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/handles.rs"]
 mod tests;

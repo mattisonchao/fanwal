@@ -155,4 +155,5 @@ impl Segment for DirectSegment {
 }
 
 #[cfg(test)]
+#[path = "../tests/direct/segment.rs"]
 mod tests;

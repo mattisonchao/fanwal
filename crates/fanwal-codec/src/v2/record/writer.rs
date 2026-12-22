@@ -123,4 +123,5 @@ impl RecordWriter {
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/record/writer.rs"]
 mod tests;

@@ -52,4 +52,5 @@ fn full_fsync(file: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/file/sync.rs"]
 mod tests;

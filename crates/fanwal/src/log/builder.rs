@@ -300,4 +300,5 @@ impl LogBuilder {
 }
 
 #[cfg(test)]
+#[path = "../tests/log/builder.rs"]
 mod tests;

@@ -66,4 +66,5 @@ impl Scope {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/otel.rs"]
 mod tests;

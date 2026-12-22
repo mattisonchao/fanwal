@@ -257,4 +257,5 @@ async fn migrate(
 }
 
 #[cfg(test)]
+#[path = "../tests/log/open.rs"]
 mod tests;

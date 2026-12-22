@@ -88,4 +88,5 @@ pub fn end_marker_len(position: u64) -> usize {
 }
 
 #[cfg(test)]
+#[path = "tests/segment.rs"]
 mod tests;

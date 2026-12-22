@@ -104,4 +104,5 @@ impl Future for Append {
 }
 
 #[cfg(test)]
+#[path = "../tests/log/append.rs"]
 mod tests;

@@ -100,4 +100,5 @@ pub fn block_remaining(position: u64) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/record/block.rs"]
 mod tests;

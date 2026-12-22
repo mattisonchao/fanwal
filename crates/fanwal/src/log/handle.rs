@@ -228,4 +228,5 @@ impl fmt::Debug for Log {
 }
 
 #[cfg(test)]
+#[path = "../tests/log/handle.rs"]
 mod tests;

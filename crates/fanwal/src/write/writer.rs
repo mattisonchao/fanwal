@@ -928,4 +928,5 @@ impl Writer {
 }
 
 #[cfg(test)]
+#[path = "../tests/write/writer.rs"]
 mod tests;

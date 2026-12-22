@@ -91,4 +91,5 @@ pub async fn create_dir_durable(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/file/dir.rs"]
 mod tests;

@@ -164,4 +164,5 @@ impl Segment for AnySegment {
 }
 
 #[cfg(test)]
+#[path = "tests/any.rs"]
 mod tests;

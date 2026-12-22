@@ -167,4 +167,5 @@ impl Io {
 }
 
 #[cfg(test)]
+#[path = "../tests/metrics/log_metrics.rs"]
 mod tests;

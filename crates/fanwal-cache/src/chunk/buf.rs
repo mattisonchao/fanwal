@@ -77,4 +77,5 @@ impl Drop for ChunkBuf {
 }
 
 #[cfg(test)]
+#[path = "../tests/chunk/buf.rs"]
 mod tests;

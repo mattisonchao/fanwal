@@ -214,4 +214,5 @@ impl Shared {
 }
 
 #[cfg(test)]
+#[path = "../tests/state/shared.rs"]
 mod tests;

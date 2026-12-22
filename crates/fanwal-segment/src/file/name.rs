@@ -81,4 +81,5 @@ fn decimal(digits: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "../tests/file/name.rs"]
 mod tests;

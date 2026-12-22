@@ -306,4 +306,5 @@ pub(crate) async fn recover_v2(
 }
 
 #[cfg(test)]
+#[path = "../tests/log/recover.rs"]
 mod tests;

@@ -160,4 +160,5 @@ impl IoBufMut for AlignedBuf {
 }
 
 #[cfg(test)]
+#[path = "../tests/direct/aligned_buf.rs"]
 mod tests;

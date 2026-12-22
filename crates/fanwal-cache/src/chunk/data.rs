@@ -130,4 +130,5 @@ impl fmt::Debug for Chunk {
 }
 
 #[cfg(test)]
+#[path = "../tests/chunk/data.rs"]
 mod tests;

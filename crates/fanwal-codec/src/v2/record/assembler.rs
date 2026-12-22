@@ -72,4 +72,5 @@ impl RecordAssembler {
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/record/assembler.rs"]
 mod tests;

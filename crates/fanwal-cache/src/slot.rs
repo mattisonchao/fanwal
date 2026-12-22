@@ -98,4 +98,5 @@ impl<P> CursorSlot<P> {
 }
 
 #[cfg(test)]
+#[path = "tests/slot.rs"]
 mod tests;

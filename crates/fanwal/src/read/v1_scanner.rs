@@ -177,4 +177,5 @@ impl V1Scanner {
 }
 
 #[cfg(test)]
+#[path = "../tests/read/v1_scanner.rs"]
 mod tests;

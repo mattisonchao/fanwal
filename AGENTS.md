@@ -13,7 +13,7 @@ All tasks run through [`just`](https://github.com/casey/just); `just` lists them
 - **One owner per piece of state.** The log's state is owned by one state machine (events and the current time in, actions out), run by a thin driver task. Other tasks send it commands or read what it publishes. Never hold a `RefCell` borrow across an `.await`.
 - **The writer comes first.** Nothing a reader does may block or slow the writer.
 - **Two kinds of tests:**
-  - **Unit tests live in the source**, next to the code they test: each module's tests in `<module>/tests.rs`, declared with `#[cfg(test)] mod tests;`. Every module with behaviour has them. They run on the real file system (`just test`).
+  - **Unit tests live in the source**, next to the code they test: each module's tests in `src/tests/`, at the module's path (`src/read/cursor.rs` → `src/tests/read/cursor.rs`), declared in the module with `#[cfg(test)] #[path = "../tests/read/cursor.rs"] mod tests;` so they see its private items. Every module with behaviour has them. They run on the real file system (`just test`).
   - **Integration tests run on compio-sim**, in `fanwal-integration`: the public API end to end, under many seeds, with crashes, power loss and disk faults (`just sim-test`). The library crates have no `tests/` directory.
 - **Every I/O path is tested twice:** with direct I/O, and with the buffered fallback (`just test` and `just test-buffered` for unit tests; the seed picks the mode in integration tests).
 - **Errors** use `thiserror`.
@@ -40,7 +40,7 @@ In short:
 - **Names:** `new`, `try_new`, `from_*` constructors; `foo`/`foo_mut`/`set_foo`/`take_foo`/`with_foo` accessors; builder setters without a prefix; extension traits end in `Ext`; no abbreviations a newcomer wouldn't know. The full getter, setter, builder and field rules are in [style/api.md](style/api.md).
 - **Module files:** `lib.rs` and `mod.rs` hold declarations only: docs, `mod` and `pub use` lines, public trait definitions and type aliases. No `impl` blocks, functions or types with behavior; those live in files named after the module or type ([style/api.md](style/api.md#module-files)). `just module-files` checks it.
 - **Code:** write out the type for `.into()`, `.parse()` and long iterator chains; prefer `if let`/`let else` over check-then-unwrap; no `Iterator::for_each`; macros only when a function can't do it.
-- **Tests:** large test blocks go in `foo/tests.rs` (`mod tests;`), not an inline `mod tests { .. }`.
+- **Tests:** tests go in `src/tests/<module path>.rs` (see above), not an inline `mod tests { .. }`.
 - **Comments:** detailed docs on public items; internal code needs few comments.
 
 Exceptions for fanwal, where its model needs them:

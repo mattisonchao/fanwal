@@ -141,4 +141,5 @@ impl Scanner {
 }
 
 #[cfg(test)]
+#[path = "../tests/read/scanner.rs"]
 mod tests;

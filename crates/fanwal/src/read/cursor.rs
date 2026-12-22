@@ -669,4 +669,5 @@ impl fmt::Debug for Cursor {
 }
 
 #[cfg(test)]
+#[path = "../tests/read/cursor.rs"]
 mod tests;

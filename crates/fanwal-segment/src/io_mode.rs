@@ -41,4 +41,5 @@ pub async fn resolve_io_mode(dir: &Path, mode: IoMode) -> Result<bool, SegmentEr
 }
 
 #[cfg(test)]
+#[path = "tests/io_mode.rs"]
 mod tests;

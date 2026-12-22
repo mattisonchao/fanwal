@@ -70,4 +70,5 @@ impl fmt::Debug for Entry {
 }
 
 #[cfg(test)]
+#[path = "../tests/read/entry.rs"]
 mod tests;

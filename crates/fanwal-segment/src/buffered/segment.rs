@@ -110,4 +110,5 @@ impl Segment for BufferedSegment {
 }
 
 #[cfg(test)]
+#[path = "../tests/buffered/segment.rs"]
 mod tests;

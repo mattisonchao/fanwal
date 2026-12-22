@@ -105,4 +105,5 @@ fn parse(bytes: &[u8], position: u64, crc: Option<u32>, log_number: u32) -> Step
 }
 
 #[cfg(test)]
+#[path = "../../tests/v2/record/reader.rs"]
 mod tests;

@@ -100,4 +100,5 @@ fn parse(bytes: &[u8], verify: bool) -> Step<'_> {
 }
 
 #[cfg(test)]
+#[path = "../tests/v1/record.rs"]
 mod tests;

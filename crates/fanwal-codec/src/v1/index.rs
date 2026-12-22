@@ -59,4 +59,5 @@ pub fn index_position(positions: &[u8], entry: usize) -> Option<u32> {
 }
 
 #[cfg(test)]
+#[path = "../tests/v1/index.rs"]
 mod tests;
