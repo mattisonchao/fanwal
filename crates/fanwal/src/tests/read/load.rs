@@ -276,3 +276,20 @@ async fn a_load_that_outlives_its_log_fails_as_closed() {
         "the log is gone: {result:?}"
     );
 }
+
+#[compio::test]
+async fn a_read_past_the_end_of_a_v2_file_fails_the_load() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    let past = SEGMENT / CHUNK as u64 + 1;
+    let result = finished(&start_load(&shared, ChunkKey::new(0, past))).await;
+    assert!(
+        matches!(&result, Err(Error::Io(_))),
+        "the file ends before the chunk: {result:?}"
+    );
+    assert!(
+        shared.cache.borrow().get(ChunkKey::new(0, past)).is_none(),
+        "nothing is cached"
+    );
+}
