@@ -54,6 +54,7 @@ mod metrics;
 mod read;
 mod state;
 #[cfg(test)]
+#[path = "tests/support.rs"]
 mod testing;
 mod write;
 

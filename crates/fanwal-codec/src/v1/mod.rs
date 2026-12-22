@@ -7,6 +7,7 @@ mod index;
 mod record;
 
 #[cfg(test)]
+#[path = "../tests/v1/support.rs"]
 mod test_support;
 
 pub use index::{INDEX_HEADER_SIZE, IndexError, decode_index, encode_index, index_position};

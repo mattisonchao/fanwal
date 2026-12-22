@@ -26,6 +26,7 @@ mod reader;
 mod segment;
 
 #[cfg(test)]
+#[path = "tests/support.rs"]
 mod test_support;
 
 pub use any::AnySegment;

@@ -4,8 +4,8 @@ use crate::v1::HEADER_SIZE;
 
 /// A segment and its index written by the Go WAL's codec: 17 records after
 /// a previous CRC of `0x0a1b2c3d`, then a zeroed header.
-pub(crate) const GOLDEN_SEGMENT: &[u8] = include_bytes!("../../testdata/v1/0.txnx");
-pub(crate) const GOLDEN_INDEX: &[u8] = include_bytes!("../../testdata/v1/0.idxx");
+pub(crate) const GOLDEN_SEGMENT: &[u8] = include_bytes!("../../../testdata/v1/0.txnx");
+pub(crate) const GOLDEN_INDEX: &[u8] = include_bytes!("../../../testdata/v1/0.idxx");
 pub(crate) const GOLDEN_SEED: u32 = 0x0a1b_2c3d;
 pub(crate) const GOLDEN_SIZES: [usize; 17] = [
     1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 1024, 4096,

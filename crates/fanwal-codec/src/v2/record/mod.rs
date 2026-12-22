@@ -8,6 +8,7 @@ mod reader;
 mod writer;
 
 #[cfg(test)]
+#[path = "../../tests/v2/record/support.rs"]
 mod test_support;
 
 pub use assembler::RecordAssembler;
