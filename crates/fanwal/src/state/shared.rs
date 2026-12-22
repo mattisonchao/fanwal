@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use compio::runtime::JoinHandle;
 use fanwal_cache::{Chunk, ChunkKey};
@@ -73,6 +73,11 @@ pub(crate) struct State {
     /// An automatic trim is in flight: its task or its command.
     pub(crate) auto_trim: bool,
     pub(crate) loading: HashMap<ChunkKey, Rc<LoadSlot>>,
+    /// Records joined from fragments in several blocks, by generation,
+    /// segment and position, so cursors that reach one after another share
+    /// its bytes instead of joining it again. Held weakly: a record lives as
+    /// long as a cursor holds its entries.
+    pub(crate) joined: HashMap<(u64, u64, u64), Joined>,
 }
 
 impl State {
@@ -204,6 +209,18 @@ pub(crate) enum Command {
         delete: bool,
         reply: Rc<Reply<Result<(), Error>>>,
     },
+}
+
+/// A record a cursor joined from its fragments, which the cursors after it
+/// share.
+pub(crate) struct Joined {
+    /// The CRC chain before its first fragment.
+    pub(crate) start_crc: u32,
+    /// The position after its last fragment.
+    pub(crate) end: u64,
+    /// The CRC chain after its last fragment.
+    pub(crate) end_crc: u32,
+    pub(crate) bytes: Weak<Vec<u8>>,
 }
 
 /// A cursor's decoded record: its entries, not all returned yet.

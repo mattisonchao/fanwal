@@ -29,6 +29,7 @@ fn state_with(bases: &[u64]) -> State {
         rewinds: 0,
         auto_trim: false,
         loading: HashMap::new(),
+        joined: HashMap::new(),
     }
 }
 

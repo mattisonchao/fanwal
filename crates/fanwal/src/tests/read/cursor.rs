@@ -441,3 +441,110 @@ async fn v2_entries_have_no_crcs() {
         "V2's CRC covers fragments"
     );
 }
+
+/// Appends four entries of 10 000 bytes of `fill` in one batch: one record
+/// of more than a block, so a cursor joins it from fragments.
+async fn append_joined_record(log: &Log, fill: u8) {
+    let appends: Vec<_> = (0..4).map(|_| log.append(&[fill; 10_000])).collect();
+    for append in appends {
+        append.await.expect("appends");
+    }
+}
+
+#[compio::test]
+async fn v2_cursors_share_a_record_joined_from_fragments() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_joined_record(&log, 1).await;
+    let mut first = log.cursor(0).expect("a cursor");
+    let mut second = log.cursor(0).expect("a cursor");
+    let joined = first.next().await.expect("reads").expect("an entry");
+    let shared = second.next().await.expect("reads").expect("an entry");
+    assert!(*joined == [1; 10_000][..], "the entry comes back whole");
+    assert_eq!(
+        joined.as_ptr(),
+        shared.as_ptr(),
+        "the second cursor shares the record the first joined"
+    );
+    for offset in 1..4 {
+        for cursor in [&mut first, &mut second] {
+            let read = cursor.next().await.expect("reads").expect("an entry");
+            assert_eq!(read.offset(), offset, "the entries after it, in order");
+            assert!(*read == [1; 10_000][..], "entry {offset} comes back whole");
+        }
+    }
+    append_joined_record(&log, 2).await;
+    for cursor in [&mut first, &mut second] {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), 4, "both go on past the shared record");
+        assert!(*read == [2; 10_000][..], "the next record");
+    }
+}
+
+#[compio::test]
+async fn a_record_joined_before_a_truncate_is_not_shared_after_it() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_joined_record(&log, 1).await;
+    let mut before = log.cursor(0).expect("a cursor");
+    // Held, so the record joined before the truncate stays alive.
+    let old = before.next().await.expect("reads").expect("an entry");
+    log.truncate(0).await.expect("truncates");
+    append_joined_record(&log, 2).await;
+    let mut after = log.cursor(0).expect("a cursor");
+    let read = after.next().await.expect("reads").expect("an entry");
+    assert!(
+        *read == [2; 10_000][..],
+        "the record written at the same place after the truncate"
+    );
+    assert!(
+        *old == [1; 10_000][..],
+        "an entry read before stays as it was"
+    );
+}
+
+#[compio::test]
+async fn a_joined_record_no_cursor_holds_is_joined_again() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_joined_record(&log, 3).await;
+    let mut first = log.cursor(0).expect("a cursor");
+    for _ in 0..4 {
+        drop(first.next().await.expect("reads").expect("an entry"));
+    }
+    drop(first);
+    let mut second = log.cursor(0).expect("a cursor");
+    for offset in 0..4 {
+        let read = second.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "in order");
+        assert!(*read == [3; 10_000][..], "joined again, whole");
+    }
+}
+
+#[compio::test]
+async fn forgotten_joined_records_are_pruned() {
+    let dir = temp_dir();
+    let log = Log::builder(dir.path())
+        .io_mode(crate::testing::io_mode())
+        .chunk_size(CHUNK)
+        .segment_size(64 * CHUNK as u64)
+        .memory_limit(16 * CHUNK)
+        .max_entry_size(16 << 10)
+        .open()
+        .await
+        .expect("opens");
+    let records = JOINED_PRUNE as u64 + 8;
+    for fill in 0..records {
+        append_joined_record(&log, u8::try_from(fill).expect("small")).await;
+    }
+    let mut cursor = log.cursor(0).expect("a cursor");
+    for offset in 0..4 * records {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "in order");
+    }
+    let joined = log.shared().state.borrow().joined.len();
+    assert!(
+        joined <= JOINED_PRUNE,
+        "{joined} joined records tracked after {records}, most held by no cursor"
+    );
+}

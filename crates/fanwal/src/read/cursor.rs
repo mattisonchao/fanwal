@@ -15,7 +15,7 @@ use crate::error::Error;
 use crate::log::Format;
 use crate::read::{Entry, EntryMeta};
 use crate::read::{LoadSlot, prefetch, start_load};
-use crate::state::{IndexPoint, Pending, Shared, Status, Storage};
+use crate::state::{IndexPoint, Joined, Pending, Shared, Status, Storage};
 
 /// How many entries a cursor returns in a row before it yields, so a cursor
 /// with a long backlog doesn't hold the thread.
@@ -23,6 +23,10 @@ const BUDGET: u32 = 128;
 
 /// The most V1 records a cursor decodes at once.
 const V1_RUN: usize = 256;
+
+/// How many shared joined records the log tracks before it forgets those no
+/// cursor holds any more.
+const JOINED_PRUNE: usize = 64;
 
 /// The fragment at `in_chunk` in `chunk`, where `bytes` starts. Its CRC is
 /// checked only if no reader checked it before, nor the writer wrote it.
@@ -348,6 +352,21 @@ impl Cursor {
                             position: place.position,
                             crc: place.crc,
                         });
+                        // Another cursor joined this record already: share it.
+                        if fragment.kind == FragmentKind::First
+                            && let Some((bytes, end, end_crc)) = self.joined(place)
+                        {
+                            place.position = end;
+                            place.crc = end_crc;
+                            self.place = Some(place);
+                            let len = bytes.len();
+                            return Poll::Ready(self.decode(
+                                place.segment,
+                                Storage::Owned(bytes),
+                                0,
+                                len,
+                            ));
+                        }
                     }
                     let complete =
                         if fragment.kind == FragmentKind::Full && !self.assembler.is_partial() {
@@ -357,6 +376,12 @@ impl Cursor {
                             match self.assembler.push(fragment.kind, fragment.payload) {
                                 Ok(true) => {
                                     let bytes = Rc::new(self.assembler.take());
+                                    self.share_joined(
+                                        place.segment,
+                                        &bytes,
+                                        place.position + fragment.size as u64,
+                                        fragment.crc,
+                                    );
                                     let len = bytes.len();
                                     Some((Storage::Owned(bytes), 0, len))
                                 }
@@ -613,6 +638,43 @@ impl Cursor {
             checksums: Vec::new(),
         }));
         Ok(())
+    }
+
+    /// The record starting at `place` if another cursor joined it from its
+    /// fragments and still holds it: its bytes, and the position and CRC
+    /// after its last fragment.
+    fn joined(&self, place: Place) -> Option<(Rc<Vec<u8>>, u64, u32)> {
+        let state = self.shared.state.borrow();
+        let joined = state
+            .joined
+            .get(&(self.generation, place.segment, place.position))?;
+        if joined.start_crc != place.crc {
+            return None;
+        }
+        Some((joined.bytes.upgrade()?, joined.end, joined.end_crc))
+    }
+
+    /// Lets the cursors that reach the record this one just joined, which
+    /// started at `record_start` and ends at `end`, share its bytes.
+    fn share_joined(&self, segment: u64, bytes: &Rc<Vec<u8>>, end: u64, end_crc: u32) {
+        let Some(start) = self.record_start else {
+            return;
+        };
+        let mut state = self.shared.state.borrow_mut();
+        if state.joined.len() >= JOINED_PRUNE {
+            state
+                .joined
+                .retain(|_, joined| joined.bytes.strong_count() > 0);
+        }
+        state.joined.insert(
+            (self.generation, segment, start.position),
+            Joined {
+                start_crc: start.crc,
+                end,
+                end_crc,
+                bytes: Rc::downgrade(bytes),
+            },
+        );
     }
 
     /// The chunk with `key`: from the cache, or loaded from disk, with the

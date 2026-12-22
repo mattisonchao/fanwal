@@ -203,6 +203,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             rewinds: 0,
             auto_trim: false,
             loading: HashMap::new(),
+            joined: HashMap::new(),
         }),
         cache: RefCell::new(cache),
         metrics,
