@@ -45,3 +45,25 @@ async fn a_probe_that_cant_run_is_an_io_error() {
         );
     }
 }
+
+/// Direct mode on a file system without direct I/O: a tmpfs before Linux
+/// 6.6. Skipped where `/dev/shm` is missing or supports direct I/O.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn direct_mode_fails_on_a_file_system_without_direct_io() {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        return;
+    }
+    let Ok(dir) = tempfile::tempdir_in(shm) else {
+        return;
+    };
+    if resolve_io_mode(dir.path(), IoMode::Auto).await.unwrap() {
+        return;
+    }
+    let result = resolve_io_mode(dir.path(), IoMode::Direct).await;
+    assert!(
+        matches!(&result, Err(SegmentError::DirectUnsupported { dir: reported }) if reported == dir.path()),
+        "direct I/O is refused where the probe fails: {result:?}"
+    );
+}

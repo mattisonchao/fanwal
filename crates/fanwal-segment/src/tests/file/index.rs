@@ -76,3 +76,25 @@ async fn removing_a_directory_fails() {
         "only a missing file is ignored"
     );
 }
+
+#[compio::test]
+async fn an_index_file_that_cant_be_opened_fails() {
+    let dir = temp_dir();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let error = read_index_file(&file.join("index")).await.unwrap_err();
+    assert_ne!(
+        error.kind(),
+        io::ErrorKind::NotFound,
+        "a file in the way is no missing index: {error}"
+    );
+}
+
+#[compio::test]
+async fn a_directory_is_no_index_file() {
+    let dir = temp_dir();
+    assert!(
+        read_index_file(dir.path()).await.is_err(),
+        "a directory opens but can't be read as an index"
+    );
+}

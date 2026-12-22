@@ -176,3 +176,19 @@ async fn a_sealed_segment_takes_no_writes() {
     assert_eq!(contents(&segment, 4).await, b"data", "still readable");
     segment.close().await.unwrap();
 }
+
+#[compio::test]
+async fn a_failed_write_is_an_error_and_moves_nothing() {
+    let dir = temp_dir();
+    let path = dir.path().join("segment");
+    std::fs::write(&path, vec![0; PAGE_SIZE]).unwrap();
+    // Open for reading only: every write fails.
+    let file = File::open(&path).await.unwrap();
+    let mut segment = DirectSegment::new(file, 7, true);
+    assert!(
+        matches!(segment.append(b"data", 7).await, Err(SegmentError::Io(_))),
+        "a write to a file opened read-only fails"
+    );
+    assert_eq!(segment.written(), 0, "a failed write writes nothing");
+    assert_eq!(segment.last_offset(), None, "and appends no entry");
+}

@@ -74,3 +74,16 @@ async fn create_dir_durable_fails_where_a_file_is_in_the_way() {
         "a file can't hold a directory"
     );
 }
+
+#[compio::test]
+async fn create_dir_durable_takes_a_relative_path() {
+    // Relative to the working directory, the package's: its first component
+    // is missing too, so the walk up ends at the empty path.
+    let top = std::path::PathBuf::from(format!(".fanwal-test-relative-{}", std::process::id()));
+    let log = top.join("a").join("log");
+    let created = create_dir_durable(&log).await;
+    let exists = log.is_dir();
+    std::fs::remove_dir_all(&top).unwrap();
+    created.unwrap();
+    assert!(exists, "the directory and its parents exist");
+}

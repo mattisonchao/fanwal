@@ -131,3 +131,25 @@ async fn clones_share_the_file() {
     drop(reader);
     assert_eq!(clone.read(0, PAGE_SIZE).await.unwrap(), &bytes[..PAGE_SIZE]);
 }
+
+/// A file whose length overstates what it holds: sysfs gives its files a
+/// length of at least a page whatever they read as.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn a_file_that_reads_shorter_than_its_length_fails() {
+    let path = Path::new("/sys/devices/system/cpu/online");
+    let Ok(file) = compio::fs::File::open(path).await else {
+        return;
+    };
+    let reader = SegmentReader::new(file, false);
+    let len = reader.file_len().await.unwrap();
+    let held = std::fs::read(path).unwrap().len();
+    if usize::try_from(len).unwrap() <= held + 1 {
+        return;
+    }
+    let result = reader.read_available(0, held + 1).await;
+    assert!(
+        matches!(&result, Err(SegmentError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "fewer bytes than the length promises: {result:?}"
+    );
+}
