@@ -15,7 +15,7 @@ nothing and reads no clock for a metric.
 
 ```toml
 [dependencies]
-fanwal = "0.4.0"
+fanwal = "0.5.0"
 opentelemetry = "=0.33.1"
 opentelemetry_sdk = { version = "=0.33.1", features = ["metrics"] }
 ```
