@@ -745,6 +745,12 @@ impl Writer {
                 .collect()
         };
         for (base, format) in bases.iter().rev() {
+            if *format == Format::V1 {
+                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
+            }
+            compio::fs::remove_file(format.segment_path(&shared.dir, *base)).await?;
+            // Only once its file is gone: a segment whose removal fails
+            // stays in the log, readable.
             if self.active.as_ref().map(Segment::base_offset) == Some(*base) {
                 self.active = None;
                 self.tail = None;
@@ -752,10 +758,6 @@ impl Writer {
             }
             shared.state.borrow_mut().segments.remove(base);
             shared.cache.borrow_mut().remove_segment(*base);
-            if *format == Format::V1 {
-                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
-            }
-            compio::fs::remove_file(format.segment_path(&shared.dir, *base)).await?;
         }
         if !bases.is_empty() {
             self.sync_dir(shared).await?;
@@ -765,7 +767,35 @@ impl Writer {
 
     /// Makes `new_head` the next offset. With `reset`, empties the log at any
     /// `new_head`, a V1 chain starting from that CRC.
+    ///
+    /// When it fails after removing segments or cutting one, the log ends
+    /// where the disk now does, as reopening it would find.
     async fn truncate(
+        &mut self,
+        shared: &Rc<Shared>,
+        new_head: u64,
+        reset: Option<u32>,
+    ) -> Result<(), Error> {
+        let (bases, ended): (Vec<u64>, u64) = {
+            let state = shared.state.borrow();
+            (state.segments.keys().copied().collect(), state.head)
+        };
+        let result = self.rewind(shared, new_head, reset).await;
+        if result.is_err() {
+            let state = shared.state.borrow();
+            let removed = bases
+                .into_iter()
+                .find(|base| !state.segments.contains_key(base));
+            let head = removed.map_or(state.head, |removed| removed.min(state.head));
+            drop(state);
+            if head < ended {
+                end_generation(shared, ended, head);
+            }
+        }
+        result
+    }
+
+    async fn rewind(
         &mut self,
         shared: &Rc<Shared>,
         new_head: u64,
@@ -807,13 +837,7 @@ impl Writer {
                 }
             }
         }
-        let mut state = shared.state.borrow_mut();
-        state.ended_heads.push(head);
-        state.generation += 1;
-        state.open_batch = None;
-        state.open_checksums = None;
-        state.head = new_head;
-        state.next_offset = new_head;
+        end_generation(shared, head, new_head);
         Ok(())
     }
 
@@ -910,6 +934,12 @@ impl Writer {
             }
         };
         let zeros = usize::try_from(old_end.saturating_sub(cut)).expect("inside a segment");
+        // The segment ends at the cut from here on, whatever fails next.
+        {
+            let mut state = shared.state.borrow_mut();
+            state.head = new_head;
+            state.next_offset = new_head;
+        }
         segment.truncate(cut, zeros, Some(last)).await?;
         self.chain = record.crc;
         self.positions = positions;
@@ -1039,17 +1069,18 @@ impl Writer {
             }
         };
         let last = cut.first_offset.checked_sub(1).filter(|last| *last >= base);
+        // The segment ends at the cut from here on, whatever fails next.
+        {
+            let mut state = shared.state.borrow_mut();
+            state.head = cut.first_offset;
+            state.next_offset = cut.first_offset;
+        }
         segment
             .truncate(cut.position, end_marker_len(cut.position), last)
             .await?;
         self.record = RecordWriter::resume(log_number(base), cut.position, cut.crc);
         self.format = Format::V2;
         self.reopen_at(shared, &segment, base, cut.position).await?;
-        {
-            let mut state = shared.state.borrow_mut();
-            state.head = cut.first_offset;
-            state.next_offset = cut.first_offset;
-        }
         self.active = Some(segment);
         if !kept.is_empty() {
             let mut batch = BatchBuilder::new(cut.first_offset);
@@ -1138,6 +1169,19 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Ends the log's generation, whose head was `ended`, and continues at
+/// `head`: appends of the old generation below `ended` were durable, and
+/// what was open is dropped.
+fn end_generation(shared: &Rc<Shared>, ended: u64, head: u64) {
+    let mut state = shared.state.borrow_mut();
+    state.ended_heads.push(ended);
+    state.generation += 1;
+    state.open_batch = None;
+    state.open_checksums = None;
+    state.head = head;
+    state.next_offset = head;
 }
 
 #[cfg(test)]
