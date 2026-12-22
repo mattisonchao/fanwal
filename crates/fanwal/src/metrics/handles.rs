@@ -85,13 +85,13 @@ impl Latency {
 
     /// Reads the clock if this latency is recorded.
     pub(crate) fn start(&self) -> Started {
-        self.0.as_ref().map(|_| Instant::now())
+        self.0.as_ref().map(|_| crate::state::now())
     }
 
     /// Records the time since `started`, if the clock was read.
     pub(crate) fn finish(&self, started: Started) {
         if let (Some(latency), Some(started)) = (&self.0, started) {
-            latency.record(started.elapsed());
+            latency.record(crate::state::now().saturating_duration_since(started));
         }
     }
 }

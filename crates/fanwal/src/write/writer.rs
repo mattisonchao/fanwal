@@ -429,7 +429,7 @@ impl Writer {
     fn cache_bytes(&mut self, shared: &Rc<Shared>, base: u64, start: u64, mut bytes: &[u8]) {
         let chunk_size = shared.options.chunk_size;
         let mut position = start;
-        let now = Instant::now();
+        let now = crate::state::now();
         while !bytes.is_empty() {
             let index = position / chunk_size as u64;
             let in_chunk = usize::try_from(position % chunk_size as u64).expect("inside a chunk");
@@ -816,7 +816,7 @@ impl Writer {
             shared.metrics.disk_read(1, bytes.len() as u64);
             bytes.truncate(in_chunk);
             let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes));
-            let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
+            let chunk = shared.cache.borrow_mut().insert(chunk, crate::state::now());
             self.tail = Some(chunk);
         }
         Ok(())

@@ -1,7 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
 
 use fanwal_cache::CursorSlot;
 use fanwal_codec::BatchBuilder;
@@ -114,7 +113,7 @@ impl Log {
         }
         let generation = state.generation;
         drop(state);
-        let slot = Rc::new(CursorSlot::new(Instant::now()));
+        let slot = Rc::new(CursorSlot::new(crate::state::now()));
         self.shared.cache.borrow_mut().register(&slot);
         self.shared.metrics.cursor_opened();
         Ok(Cursor::new(self.shared.clone(), from, slot, generation))

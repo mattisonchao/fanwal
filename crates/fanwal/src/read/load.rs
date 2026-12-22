@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::{Rc, Weak};
-use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_segment::SegmentReader;
@@ -144,7 +143,7 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
     if !shared.state.borrow().segments.contains_key(&key.segment()) {
         return Ok(chunk);
     }
-    let chunk = shared.cache.borrow_mut().insert(chunk, Instant::now());
+    let chunk = shared.cache.borrow_mut().insert(chunk, crate::state::now());
     Ok(chunk)
 }
 

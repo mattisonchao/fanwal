@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
 
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
@@ -154,7 +153,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let chunk_size = options.chunk_size;
     let chunk_size_u64 = options.chunk_size_u64();
     let mut cache = LogCache::new(&meter, options.memory_limit, options.cursor_ttl);
-    let now = Instant::now();
+    let now = crate::state::now();
     let mut tail_chunk = None;
     let tail_index = written / chunk_size_u64;
     let tail_partial = written % chunk_size_u64 != 0;

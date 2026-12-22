@@ -2,10 +2,12 @@
 //! between the writer coroutine, appends and cursors.
 
 mod checksums;
+mod clock;
 mod shared;
 mod signal;
 
 pub(crate) use checksums::Checksums;
+pub(crate) use clock::now;
 pub(crate) use shared::{
     Command, IndexPoint, Pending, SegmentInfo, Shared, State, Status, Storage,
 };
