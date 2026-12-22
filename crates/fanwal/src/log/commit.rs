@@ -25,6 +25,12 @@ use std::rc::Rc;
 /// damaged record at the end of the segment being written may be discarded
 /// (see [`LogBuilder::commit`]).
 ///
+/// A `Commit` that needs the log holds a [`WeakLog`](crate::WeakLog)
+/// ([`Log::downgrade`](crate::Log::downgrade)), not a `Log`: the log holds
+/// its `Commit`, so a `Log` in it would keep the log alive. While `open`
+/// recovers a V1 log no `Log` exists yet, so
+/// [`commit_offset`](Commit::commit_offset) can't use one then.
+///
 /// A `Commit` lives on the log's thread, so it and its futures needn't be
 /// `Send`:
 ///

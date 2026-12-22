@@ -183,3 +183,88 @@ async fn a_v2_append_has_no_crc() {
         "V2's CRC covers fragments, not entries"
     );
 }
+
+#[compio::test]
+async fn clones_resolve_to_one_result() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let (waker, wakes) = WakeCount::waker();
+    let mut first = Append::waiting(shared.clone(), 2, 0, None, None);
+    let mut second = first.clone();
+    assert!(
+        poll_once(&mut first, &waker).is_pending(),
+        "not durable yet"
+    );
+    assert!(
+        poll_once(&mut second, &waker).is_pending(),
+        "nor for a clone"
+    );
+    shared.state.borrow_mut().head = 3;
+    shared.head.notify();
+    assert_eq!(wakes.get(), 1, "one waker for both: woken once");
+    assert!(
+        matches!(poll_once(&mut second, &waker), Poll::Ready(Ok(meta)) if meta.offset == 2),
+        "the clone sees it durable"
+    );
+    // The log fails after: the result is already decided.
+    shared.state.borrow_mut().status = Status::Failed;
+    let third = first.clone();
+    assert!(
+        matches!(poll_once(&mut first, &waker), Poll::Ready(Ok(meta)) if meta.offset == 2),
+        "the original resolves the same"
+    );
+    assert!(
+        matches!(third.await, Ok(meta) if meta.offset == 2),
+        "so does a clone made after"
+    );
+}
+
+#[compio::test]
+async fn clones_of_a_failed_append_share_its_error() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let (waker, _) = WakeCount::waker();
+    let mut first = Append::waiting(shared.clone(), 0, 0, None, None);
+    let mut second = first.clone();
+    shared.state.borrow_mut().status = Status::Failed;
+    assert!(
+        matches!(
+            poll_once(&mut first, &waker),
+            Poll::Ready(Err(Error::Failed))
+        ),
+        "the log failed first"
+    );
+    shared.state.borrow_mut().status = Status::Closed;
+    assert!(
+        matches!(
+            poll_once(&mut second, &waker),
+            Poll::Ready(Err(Error::Failed))
+        ),
+        "a clone keeps the first result, not the later close"
+    );
+    let mut refused = Append::failed(Error::Closed);
+    let mut copy = refused.clone();
+    assert!(
+        matches!(
+            poll_once(&mut refused, &waker),
+            Poll::Ready(Err(Error::Closed))
+        ),
+        "refused at once"
+    );
+    assert!(
+        matches!(
+            poll_once(&mut copy, &waker),
+            Poll::Ready(Err(Error::Closed))
+        ),
+        "and its clone"
+    );
+    assert!(
+        matches!(
+            poll_once(&mut copy, &waker),
+            Poll::Ready(Err(Error::Closed))
+        ),
+        "polled again, the same"
+    );
+}

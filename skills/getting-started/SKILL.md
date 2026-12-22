@@ -39,6 +39,20 @@ let offset = appended.offset;   // appended.checksum: the record's CRC in V1
 
 `append` copies the bytes into the open batch at once; the future resolves to an `EntryMeta` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores and the `previous_checksum` it chains from (`None` in V2). A cursor's `entry.meta()` gives the same `EntryMeta` back. Offsets are entry numbers in call order. `log.next_offset()` is the offset the next `append` gets; `log.head()` the next one to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
 
+The `Append` future can be cloned: every clone resolves to the same result, and it is counted in the metrics once. To wait for an offset without its `Append`, from any task:
+
+```rust
+log.wait_durable(offset).await?;   // once log.head() > offset
+```
+
+It resolves at once for an offset already below the head (even one trimmed since), fails with `Err(Failed)` or `Err(Closed)` if the log stops first, and with `Err(OutOfRange)` (or `Err(Trimmed)` after a reset past it) when a truncate or reset drops the offset before it is durable.
+
+## Status and errors
+
+`log.status()` is a `LogStatus`: `Open`, `Failed` or `Closed`. A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over, its directory sync and a V1 index), `truncate`, `reset`, or the last write of `close`. The call that saw it gets `Err(Io)` or `Err(Failed)`, and every later one `Err(Failed)`; reopen the log. A failed `trim` leaves the log open, so after an `Err(Io)` check `status()` to tell which happened.
+
+`log.downgrade()` gives a `WeakLog`, which doesn't keep the log alive; `weak.upgrade()` is `Some(log)` while a handle, cursor or pending append still holds it. A `Commit` that reads the log holds one (a `Log` in it would keep the log alive forever). `WeakLog::default()` points at nothing, to fill in once `open` returns: while `open` recovers a V1 log it may ask the `Commit` for its commit offset before any `Log` exists.
+
 ## Read
 
 ```mermaid

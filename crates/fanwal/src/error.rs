@@ -62,8 +62,48 @@ pub enum Error {
         file: PathBuf,
     },
     /// The file system failed.
+    ///
+    /// Some of these failures also stop the log: then
+    /// [`Log::status`](crate::Log::status) is
+    /// [`LogStatus::Failed`](crate::LogStatus::Failed), every later call
+    /// fails with [`Error::Failed`], and the log must be reopened. They are
+    /// a failed write or sync of the log's files: writing a batch of appends
+    /// (with a segment roll-over, its directory sync and, in V1, the sealed
+    /// segment's index), [`truncate`](crate::Log::truncate),
+    /// [`reset`](crate::Log::reset), and the last write of
+    /// [`close`](crate::Log::close). A failed [`trim`](crate::Log::trim)
+    /// leaves the log open. Check `status()` after an `Io` error to tell
+    /// which happened.
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl Error {
+    /// A copy of the error, for each clone of an [`Append`](crate::Append)
+    /// to resolve to. An I/O error keeps its kind and message.
+    pub(crate) fn duplicate(&self) -> Error {
+        match self {
+            Error::Trimmed { first } => Error::Trimmed { first: *first },
+            Error::OutOfRange { head } => Error::OutOfRange { head: *head },
+            Error::EntryTooLarge { size, max } => Error::EntryTooLarge {
+                size: *size,
+                max: *max,
+            },
+            Error::Failed => Error::Failed,
+            Error::Closed => Error::Closed,
+            Error::NoRuntime => Error::NoRuntime,
+            Error::InvalidOption { name, reason } => Error::InvalidOption {
+                name,
+                reason: reason.clone(),
+            },
+            Error::Corrupt { segment, position } => Error::Corrupt {
+                segment: *segment,
+                position: *position,
+            },
+            Error::UnsupportedFormat { file } => Error::UnsupportedFormat { file: file.clone() },
+            Error::Io(error) => Error::Io(io::Error::new(error.kind(), error.to_string())),
+        }
+    }
 }
 
 impl From<SegmentError> for Error {

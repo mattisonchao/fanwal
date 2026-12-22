@@ -43,3 +43,39 @@ fn io_errors_convert() {
     let error = Error::from(io::Error::from(io::ErrorKind::UnexpectedEof));
     assert!(matches!(error, Error::Io(_)), "{error:?}");
 }
+
+#[test]
+fn a_duplicate_is_the_same_error() {
+    let errors = [
+        Error::Trimmed { first: 3 },
+        Error::OutOfRange { head: 4 },
+        Error::EntryTooLarge { size: 9, max: 8 },
+        Error::Failed,
+        Error::Closed,
+        Error::NoRuntime,
+        Error::InvalidOption {
+            name: "chunk_size",
+            reason: "too small".to_string(),
+        },
+        Error::Corrupt {
+            segment: 5,
+            position: 6,
+        },
+        Error::UnsupportedFormat {
+            file: PathBuf::from("/wal/0.txn"),
+        },
+        Error::Io(io::Error::new(io::ErrorKind::StorageFull, "full")),
+    ];
+    for error in &errors {
+        let copy = error.duplicate();
+        assert_eq!(
+            format!("{copy:?}"),
+            format!("{error:?}"),
+            "the same variant and fields"
+        );
+    }
+    let Error::Io(io) = errors[9].duplicate() else {
+        panic!("an I/O error stays one");
+    };
+    assert_eq!(io.kind(), io::ErrorKind::StorageFull, "the kind is kept");
+}

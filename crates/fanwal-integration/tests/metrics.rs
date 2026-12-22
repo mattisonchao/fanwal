@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
+use compio_sim::fs::{Disk, DiskOp, OpFilter};
 use fanwal::{Error, Log, LogBuilder};
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -419,6 +420,43 @@ async fn failed_appends_are_counted_by_what_went_wrong() {
     assert_eq!(errors("closed"), 1, "the late append");
     assert_eq!(errors("io"), 0, "no I/O error");
     assert_eq!(get(&points, "fanwal.append.entries", &[]), 0, "no entry");
+}
+
+#[compio_sim::test]
+async fn a_cloned_append_is_counted_once() {
+    let run = Run::new();
+    let dir = Path::new(DIR);
+    let log = run.builder(dir, &[]).open().await.expect("opens");
+    Disk::current().fail_at(
+        1,
+        libc::EIO,
+        OpFilter::any().under(dir).kinds([DiskOp::Write]),
+    );
+    let append = log.append(b"lost");
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let clone = append.clone();
+            compio::runtime::spawn(async move { clone.await })
+        })
+        .collect();
+    assert!(
+        matches!(append.await, Err(Error::Failed)),
+        "the write failed"
+    );
+    for task in tasks {
+        let result = task.await.expect("the task finishes");
+        assert!(
+            matches!(result, Err(Error::Failed)),
+            "each clone: {result:?}"
+        );
+    }
+    drop(log);
+    Disk::current().stop_failing();
+
+    let points = run.collect(DIR);
+    let errors = |kind| get(&points, "fanwal.append.errors", &[("error.type", kind)]);
+    assert_eq!(errors("failed"), 1, "one append, counted once");
+    assert_eq!(errors("io"), 0, "no I/O error counted against it");
 }
 
 #[compio_sim::test]

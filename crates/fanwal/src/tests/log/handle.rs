@@ -1,5 +1,8 @@
 use super::*;
-use crate::testing::{append_all, builder, shared, temp_dir};
+use std::pin::pin;
+use std::task::Context;
+
+use crate::testing::{WakeCount, append_all, builder, shared, temp_dir};
 
 #[compio::test]
 async fn append_hands_out_offsets_in_call_order_into_one_batch() {
@@ -207,4 +210,173 @@ async fn deleting_a_closed_log_is_refused() {
         "a closed log is not deleted"
     );
     assert!(dir.path().exists(), "its directory stays");
+}
+
+/// Polls `future` once with `waker`.
+fn poll_once<F: Future>(
+    future: std::pin::Pin<&mut F>,
+    waker: &std::task::Waker,
+) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(waker))
+}
+
+#[compio::test]
+async fn status_follows_the_log() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.status(), LogStatus::Open, "open");
+    shared(&log).state.borrow_mut().status = Status::Failed;
+    assert_eq!(log.status(), LogStatus::Failed, "failed");
+    shared(&log).state.borrow_mut().status = Status::Open;
+    log.clone().close().await.expect("closes");
+    assert_eq!(log.status(), LogStatus::Closed, "closed");
+}
+
+#[compio::test]
+async fn wait_durable_resolves_once_the_head_passes_the_offset() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    log.wait_durable(2).await.expect("already durable");
+    let shared = shared(&log);
+    let (waker, wakes) = WakeCount::waker();
+    let mut later = pin!(log.wait_durable(5));
+    assert!(
+        poll_once(later.as_mut(), &waker).is_pending(),
+        "not appended yet"
+    );
+    shared.state.borrow_mut().head = 5;
+    shared.head.notify();
+    assert_eq!(wakes.get(), 1, "a moving head wakes it");
+    assert!(
+        poll_once(later.as_mut(), &waker).is_pending(),
+        "head 5 isn't past 5"
+    );
+    shared.state.borrow_mut().head = 6;
+    assert!(
+        matches!(poll_once(later.as_mut(), &waker), Poll::Ready(Ok(()))),
+        "durable once the head is past it"
+    );
+}
+
+#[compio::test]
+async fn wait_durable_waits_for_appends_and_survives_a_trim() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let waiting = log.wait_durable(199);
+    let appends: Vec<_> = (0..200).map(|_| log.append(&[7; 4000])).collect();
+    waiting.await.expect("durable with the appends");
+    for append in appends {
+        append.await.expect("appends");
+    }
+    log.trim(150).await.expect("trims");
+    assert!(log.first_offset() > 0, "something was trimmed");
+    log.wait_durable(0)
+        .await
+        .expect("durable, then trimmed: still durable");
+}
+
+#[compio::test]
+async fn wait_durable_fails_with_the_log() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let (waker, _) = WakeCount::waker();
+    let mut failed = pin!(log.wait_durable(0));
+    let mut closed = pin!(log.wait_durable(1));
+    shared.state.borrow_mut().status = Status::Failed;
+    assert!(
+        matches!(
+            poll_once(failed.as_mut(), &waker),
+            Poll::Ready(Err(Error::Failed))
+        ),
+        "a failed log fails it"
+    );
+    shared.state.borrow_mut().head = 1;
+    log.wait_durable(0)
+        .await
+        .expect("durable before the failure still is");
+    shared.state.borrow_mut().status = Status::Closed;
+    assert!(
+        matches!(
+            poll_once(closed.as_mut(), &waker),
+            Poll::Ready(Err(Error::Closed))
+        ),
+        "a closed log fails it"
+    );
+}
+
+#[compio::test]
+async fn wait_durable_from_before_a_truncate_checks_the_head_it_ended_at() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let (waker, _) = WakeCount::waker();
+    let mut written = pin!(log.wait_durable(7));
+    let mut dropped = pin!(log.wait_durable(12));
+    let mut skipped = pin!(log.wait_durable(15));
+    {
+        // Generation 0 ended at head 10; the log is now at head 3.
+        let mut state = shared.state.borrow_mut();
+        state.ended_heads.push(10);
+        state.generation = 1;
+        state.head = 3;
+    }
+    assert!(
+        matches!(poll_once(written.as_mut(), &waker), Poll::Ready(Ok(()))),
+        "durable before the truncate"
+    );
+    assert!(
+        matches!(
+            poll_once(dropped.as_mut(), &waker),
+            Poll::Ready(Err(Error::OutOfRange { head: 3 }))
+        ),
+        "dropped by the truncate"
+    );
+    {
+        // A reset moved the log past 15.
+        let mut state = shared.state.borrow_mut();
+        state.first_offset = 20;
+        state.head = 20;
+    }
+    assert!(
+        matches!(
+            poll_once(skipped.as_mut(), &waker),
+            Poll::Ready(Err(Error::Trimmed { first: 20 }))
+        ),
+        "skipped by a reset"
+    );
+}
+
+#[compio::test]
+async fn wait_durable_across_a_real_truncate_and_reset() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    let durable = log.wait_durable(8);
+    let beyond = log.wait_durable(20);
+    log.truncate(5).await.expect("truncates");
+    durable.await.expect("it was durable before the truncate");
+    assert!(
+        matches!(beyond.await, Err(Error::OutOfRange { head: 5 })),
+        "never durable in its history"
+    );
+    let skipped = log.wait_durable(50);
+    log.reset(100, 0).await.expect("resets");
+    assert!(
+        matches!(skipped.await, Err(Error::Trimmed { first: 100 })),
+        "the reset jumped past it"
+    );
+}
+
+#[compio::test]
+async fn downgrade_gives_a_weak_handle_to_the_same_log() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let weak = log.downgrade();
+    let upgraded = weak.upgrade().expect("alive");
+    assert!(
+        Rc::ptr_eq(&shared(&upgraded), &shared(&log)),
+        "the same state"
+    );
 }

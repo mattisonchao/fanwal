@@ -1,6 +1,7 @@
 //! The log's handle and how it is made: [`Log`], its builder, segment
 //! [`Format`] and the application's [`Commit`], the future an append
-//! returns, and opening (recovery).
+//! returns, its [`LogStatus`] and [`WeakLog`] handle, and opening
+//! (recovery).
 
 mod append;
 mod builder;
@@ -9,6 +10,8 @@ mod format;
 mod handle;
 mod open;
 mod recover;
+mod status;
+mod weak;
 
 pub use append::Append;
 pub use builder::LogBuilder;
@@ -17,3 +20,5 @@ pub use commit::Commit;
 pub(crate) use commit::CommitSource;
 pub use format::Format;
 pub use handle::Log;
+pub use status::LogStatus;
+pub use weak::WeakLog;
