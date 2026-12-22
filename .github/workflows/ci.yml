@@ -139,12 +139,31 @@ jobs:
       - run: just sim-lint
       - run: COMPIO_SIM_JOBS=0 just sim-test 512 --no-fail-fast
 
+  # Line coverage of the library crates' unit tests, direct I/O and the
+  # buffered fallback merged (`just coverage`). The level is a little below
+  # the one reached (98.6%), so that a new uncovered line fails it.
+  coverage:
+    name: coverage
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - run: just coverage --fail-under-lines 98
+
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv, no-default-features, sim]
+    needs: [changes, docs, check, msrv, no-default-features, sim, coverage]
     runs-on: ubuntu-latest
     steps:
       - env:
