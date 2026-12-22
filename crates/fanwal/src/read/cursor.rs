@@ -445,14 +445,16 @@ impl Cursor {
                 return None;
             }
             let joining = self.joining.take().expect("a record being joined");
-            let (crc, len) = match v1::next_record(&joining.bytes) {
-                v1::Step::Record(record) => (record.crc, record.payload.len()),
+            let (previous, crc, len) = match v1::next_record(&joining.bytes) {
+                v1::Step::Record(record) => (record.previous, record.crc, record.payload.len()),
                 _ => return corrupt(joining.start.position),
             };
             place.offset += 1;
             self.place = Some(place);
             let storage = Storage::Owned(Rc::from(joining.bytes));
-            self.set_v1_record(place.segment, joining.start, storage, 0, len, crc);
+            let mut start = joining.start;
+            start.crc = previous;
+            self.set_v1_record(place.segment, start, storage, 0, len, crc);
             return Some(Ok(()));
         }
         match v1_record_at(chunk, in_chunk, bytes) {
@@ -475,7 +477,7 @@ impl Cursor {
                     }
                     let from = at + v1::HEADER_SIZE;
                     entries.push(from..from + record.payload.len());
-                    checksums.push(record.crc);
+                    checksums.push((record.previous, record.crc));
                     place.position += record.size as u64;
                     place.offset += 1;
                     at += record.size;
@@ -552,8 +554,9 @@ impl Cursor {
         }))
     }
 
-    /// Puts the V1 record that starts at `start` into the slot: its entry is
-    /// `len` bytes after the header at `at` in `storage`.
+    /// Puts the V1 record that starts at `start` (whose `crc` is the previous
+    /// record's, as stored) into the slot: its entry is `len` bytes after the
+    /// header at `at` in `storage`, and its CRC `crc`.
     fn set_v1_record(
         &mut self,
         segment: u64,
@@ -572,7 +575,7 @@ impl Cursor {
             first_offset: start.first_offset,
             entries: vec![entry],
             storage,
-            checksums: vec![crc],
+            checksums: vec![(start.crc, crc)],
         }));
     }
 

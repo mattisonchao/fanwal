@@ -391,3 +391,53 @@ async fn v1_cursors_share_their_checks() {
     )
     .await;
 }
+
+/// Reads `[from, to)` and checks that each V1 entry chains from the one
+/// before, the first from `previous`.
+async fn read_chain(log: &Log, from: u64, to: u64, mut previous: u32) {
+    let mut cursor = log.cursor(from).expect("a cursor inside the log");
+    for offset in from..to {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(
+            read.previous_checksum(),
+            Some(previous),
+            "entry {offset} stores the CRC it chains from"
+        );
+        previous = read.checksum().expect("a V1 CRC");
+    }
+}
+
+#[compio::test]
+async fn v1_entries_carry_the_crc_they_chain_from() {
+    let dir = temp_dir();
+    let sizes = awkward_sizes();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_sizes(&log, &sizes).await;
+    let count = sizes.len() as u64;
+    // From the cache, then from disk, where records longer than a chunk
+    // are joined.
+    read_chain(&log, 0, count, 0).await;
+    shared(&log).cache.borrow_mut().clear();
+    read_chain(&log, 0, count, 0).await;
+
+    // After a reset, the first entry stores the checksum it was given.
+    log.reset(1000, 0x1234_5678).await.expect("resets");
+    for offset in 1000..1010 {
+        log.append(&payload(offset, 100)).await.expect("appends");
+    }
+    read_chain(&log, 1000, 1010, 0x1234_5678).await;
+}
+
+#[compio::test]
+async fn v2_entries_have_no_crcs() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    log.append(b"entry").await.expect("appends");
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let read = cursor.next().await.expect("reads").expect("an entry");
+    assert_eq!(
+        (read.checksum(), read.previous_checksum()),
+        (None, None),
+        "V2's CRC covers fragments"
+    );
+}

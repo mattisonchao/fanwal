@@ -21,11 +21,20 @@ fn an_entry_is_its_range_of_the_storage() {
 }
 
 #[test]
-fn an_entry_carries_its_v1_checksum() {
-    let v1 = Entry::new(0, chunk(b"x"), 0..1, Some(0xfeed));
+fn an_entry_carries_its_v1_checksums() {
+    let v1 = Entry::new(0, chunk(b"x"), 0..1, Some((0xbeef, 0xfeed)));
     assert_eq!(v1.checksum(), Some(0xfeed), "a V1 record's CRC");
+    assert_eq!(
+        v1.previous_checksum(),
+        Some(0xbeef),
+        "and the one it chains from"
+    );
     let v2 = Entry::new(0, chunk(b"x"), 0..1, None);
-    assert_eq!(v2.checksum(), None, "V2 entries have none");
+    assert_eq!(
+        (v2.checksum(), v2.previous_checksum()),
+        (None, None),
+        "V2 entries have none"
+    );
 }
 
 #[test]

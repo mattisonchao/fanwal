@@ -209,8 +209,9 @@ pub(crate) struct Pending {
     /// Each entry's bytes in `storage`.
     pub(crate) entries: Vec<Range<usize>>,
     pub(crate) storage: Storage,
-    /// Each entry's V1 record CRC, in step with `entries`; empty for V2.
-    pub(crate) checksums: Vec<u32>,
+    /// Each entry's V1 record CRCs, the previous record's as stored and its
+    /// own, in step with `entries`; empty for V2.
+    pub(crate) checksums: Vec<(u32, u32)>,
 }
 
 /// Where a record's bytes are.

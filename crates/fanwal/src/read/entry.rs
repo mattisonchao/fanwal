@@ -13,7 +13,8 @@ pub struct Entry {
     offset: u64,
     storage: Storage,
     range: Range<usize>,
-    checksum: Option<u32>,
+    /// In V1, the previous record's CRC as this record stores it, and its own.
+    checksums: Option<(u32, u32)>,
 }
 
 impl Entry {
@@ -21,13 +22,13 @@ impl Entry {
         offset: u64,
         storage: Storage,
         range: Range<usize>,
-        checksum: Option<u32>,
+        checksums: Option<(u32, u32)>,
     ) -> Entry {
         Entry {
             offset,
             storage,
             range,
-            checksum,
+            checksums,
         }
     }
 
@@ -42,7 +43,16 @@ impl Entry {
     /// `None` in a V2 segment, whose CRC covers fragments, not entries.
     #[must_use]
     pub fn checksum(&self) -> Option<u32> {
-        self.checksum
+        self.checksums.map(|(_, crc)| crc)
+    }
+
+    /// The previous record's CRC as this V1 entry's record stores it: the
+    /// previous entry's [`checksum`](Entry::checksum), or for the first entry
+    /// after a [`reset`](crate::Log::reset), the checksum it was given (0
+    /// for the first entry of a new log). `None` in a V2 segment.
+    #[must_use]
+    pub fn previous_checksum(&self) -> Option<u32> {
+        self.checksums.map(|(previous, _)| previous)
     }
 }
 

@@ -730,7 +730,7 @@ async fn v1_empty_segment_is_dropped_when_migrating() {
 }
 
 #[compio_sim::test]
-async fn v1_appends_resolve_to_the_crcs_read_back() {
+async fn v1_appends_resolve_to_the_crcs_read_back_and_chained() {
     let dir = Path::new(DIR);
     let settings = Settings::draw();
     let log = builder(&settings, dir).open().await.expect("opens");
@@ -761,10 +761,17 @@ async fn v1_appends_resolve_to_the_crcs_read_back() {
     }
     appended.sort_by_key(|appended| appended.offset);
     let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let mut previous = 0;
     for (offset, got) in (0..).zip(&appended) {
         let read = cursor.next().await.expect("reads").expect("an entry");
         assert_eq!(got.offset, offset, "every offset once");
         assert_eq!(got.checksum, read.checksum(), "entry {offset}");
+        assert_eq!(
+            read.previous_checksum(),
+            Some(previous),
+            "entry {offset} chains from the one before"
+        );
+        previous = got.checksum.expect("a V1 CRC");
     }
     log.close().await.expect("closes");
 }
