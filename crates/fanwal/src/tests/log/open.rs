@@ -394,7 +394,13 @@ async fn a_file_name_that_isnt_utf8_is_left_alone() {
 
     let dir = temp_dir();
     let stranger = dir.path().join(OsStr::from_bytes(b"segment-\xff"));
-    std::fs::write(&stranger, b"not ours").expect("writes");
+    match std::fs::write(&stranger, b"not ours") {
+        Ok(()) => {}
+        // APFS keeps names in UTF-8 and refuses it (EILSEQ): no such name
+        // can be met there.
+        Err(_) if cfg!(target_os = "macos") => return,
+        Err(error) => panic!("writes: {error}"),
+    }
     let log = builder(dir.path()).open().await.expect("opens");
     assert_eq!(segments(&log), [(0, Format::V2, true)], "a new log");
     log.close().await.expect("closes");
