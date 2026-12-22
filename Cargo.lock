@@ -468,6 +468,7 @@ dependencies = [
  "compio",
  "compio-dst",
  "fanwal",
+ "fanwal-segment",
 ]
 
 [[package]]

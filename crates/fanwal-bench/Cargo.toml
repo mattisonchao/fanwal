@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 fanwal.workspace = true
+fanwal-segment.workspace = true
 
 [target.'cfg(not(compio_sim))'.dependencies]
 compio.workspace = true

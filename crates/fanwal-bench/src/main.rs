@@ -12,6 +12,8 @@
 //! fanwal-bench perf-read --dir D --format v1|v2 --readers R
 //! fanwal-bench perf-tail --dir D --format v1|v2 --entry-bytes N --batch B --seconds S --readers R
 //! fanwal-bench perf-stream --dir D --format v1|v2 --entry-bytes N --window W --seconds S
+//! fanwal-bench perf-rollover --dir D --format v1|v2 --entry-bytes N --batch B --seconds S [--segment-size Z] [--recycle K]
+//! fanwal-bench perf-rollover-steps --dir D [--segment-size Z] [--rounds R]
 //! ```
 //!
 //! `--dir` should be on the disk being measured; each run uses a fresh
@@ -23,6 +25,7 @@ mod crash;
 mod data;
 mod interop;
 mod perf;
+mod rollover;
 
 use std::process::ExitCode;
 
@@ -41,8 +44,10 @@ fn main() -> ExitCode {
         Some("perf-read") => perf::read_command(&args),
         Some("perf-tail") => perf::tail_command(&args),
         Some("perf-stream") => perf::stream_command(&args),
+        Some("perf-rollover") => rollover::rollover_command(&args),
+        Some("perf-rollover-steps") => rollover::steps_command(&args),
         _ => Err(
-            "usage: fanwal-bench append|fanout|matrix|crash|interop-write|interop-dump|perf|perf-fill|perf-read|perf-tail|perf-stream --dir DIR [options]"
+            "usage: fanwal-bench append|fanout|matrix|crash|interop-write|interop-dump|perf|perf-fill|perf-read|perf-tail|perf-stream|perf-rollover|perf-rollover-steps --dir DIR [options]"
                 .to_owned(),
         ),
     };
