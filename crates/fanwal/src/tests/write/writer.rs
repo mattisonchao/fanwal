@@ -368,6 +368,30 @@ async fn new_segments_reuse_spares_unless_the_log_number_matches() {
 }
 
 #[compio::test]
+async fn entries_truncated_away_stay_gone_when_the_same_bytes_follow() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    // One record per entry; the one at 3 spans pages, so that the records
+    // after it are on pages a write at the cut leaves alone.
+    let large = vec![7; 12 << 10];
+    for offset in 0..10 {
+        let bytes = if offset == 3 {
+            large.clone()
+        } else {
+            entry(offset)
+        };
+        log.append(&bytes).await.expect("appends");
+    }
+    log.truncate(3).await.expect("truncates");
+    // The same entry again: its record is the one the truncate cut at,
+    // byte for byte, so the old records after it would chain from it.
+    log.append(&large).await.expect("appends");
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 4, "the entries truncated away stay gone");
+}
+
+#[compio::test]
 async fn truncate_inside_a_record_writes_back_the_entries_before() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
