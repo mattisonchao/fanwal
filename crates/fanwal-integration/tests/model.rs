@@ -501,7 +501,6 @@ fn reconcile(
     model: &mut Model,
     pending: &Pending,
     committed: Option<u64>,
-    strict: Strictness,
 ) -> Vec<(u64, Vec<u8>)> {
     let (first, head) = (log.first_offset(), log.head());
     let what = format!(
@@ -514,12 +513,7 @@ fn reconcile(
         .map_or(model.first, |committed| committed + 1)
         .max(model.first);
     let emptied = |at: u64| first == at && head == at;
-    let lenient = strict == Strictness::KnownBugs
-        && matches!(pending, Pending::Truncate(_) | Pending::Reset(_));
     match pending {
-        // See `Strictness::KnownBugs`: only the bytes of what is left are
-        // checked.
-        _ if lenient => {}
         Pending::Append { bytes, acked } => {
             let acked_head = model.head + *acked as u64;
             assert!(
@@ -559,12 +553,11 @@ fn reconcile(
         }
     }
     assert!(first <= head, "{what}: first offset past the head");
-    let low = if lenient || expected.is_empty() {
+    let low = if expected.is_empty() {
         first
     } else {
         model.first
     };
-    let first_limit = if lenient { first } else { first_limit };
     assert!(
         first >= low.min(first_limit) && first <= first_limit.max(low),
         "{what}: the first offset"
@@ -591,7 +584,6 @@ async fn crash_life(
     settings: Settings,
     formats: Formats,
     sync: bool,
-    strict: Strictness,
 ) {
     let boot = {
         let mut world = world.borrow_mut();
@@ -622,7 +614,7 @@ async fn crash_life(
             None => Model::new(&log),
             Some(saved) => {
                 let mut model = saved.copy();
-                reconcile(&log, &mut model, &pending, committed.get(), strict);
+                reconcile(&log, &mut model, &pending, committed.get());
                 model
             }
         }
@@ -776,20 +768,7 @@ async fn read_checked(log: &Log, model: &Model, disk: &compio_sim::fs::Disk) -> 
     true
 }
 
-/// How a test treats a truncate or reset the crash cut short.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Strictness {
-    /// Checks every operation in flight.
-    All,
-    /// Only checks the bytes of what a truncate or reset cut short left:
-    /// two known bugs lose entries or offsets there (the ignored tests
-    /// `a_power_cut_in_reset_keeps_the_offsets` and
-    /// `a_power_cut_in_truncate_keeps_the_entries_below_the_new_head` in
-    /// `crash_points.rs`).
-    KnownBugs,
-}
-
-async fn crash_against_model(fault: Fault, strict: Strictness) {
+async fn crash_against_model(fault: Fault) {
     let settings = Settings::draw();
     let formats = Formats::draw();
     let sync = !matches!(fault, Fault::Kill) || compio_sim::rand::chance(0.5);
@@ -799,14 +778,7 @@ async fn crash_against_model(fault: Fault, strict: Strictness) {
     let process = {
         let (world, committed) = (world.clone(), committed.clone());
         compio_sim::process::spawn_on(host, "log", move || {
-            crash_life(
-                world.clone(),
-                committed.clone(),
-                settings,
-                formats,
-                sync,
-                strict,
-            )
+            crash_life(world.clone(), committed.clone(), settings, formats, sync)
         })
     };
     let disk = compio_sim::fs::Disk::from_machine(host);
@@ -852,26 +824,15 @@ async fn crash_against_model(fault: Fault, strict: Strictness) {
 
 #[compio_sim::test]
 async fn kills_mid_operation_match_a_model() {
-    crash_against_model(Fault::Kill, Strictness::KnownBugs).await;
+    crash_against_model(Fault::Kill).await;
 }
 
 #[compio_sim::test]
 async fn power_loss_mid_operation_matches_a_model() {
-    crash_against_model(Fault::PowerLoss, Strictness::KnownBugs).await;
+    crash_against_model(Fault::PowerLoss).await;
 }
 
 #[compio_sim::test]
 async fn disk_crash_at_any_operation_matches_a_model() {
-    crash_against_model(Fault::DiskCrash, Strictness::KnownBugs).await;
-}
-
-#[compio_sim::test]
-#[ignore = "bug: truncates and resets cut short lose entries or offsets (see crash_points.rs)"]
-async fn crashes_mid_truncate_and_reset_match_a_model() {
-    let fault = if compio_sim::rand::chance(0.5) {
-        Fault::Kill
-    } else {
-        Fault::PowerLoss
-    };
-    crash_against_model(fault, Strictness::All).await;
+    crash_against_model(Fault::DiskCrash).await;
 }

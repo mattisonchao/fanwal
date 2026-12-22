@@ -101,12 +101,22 @@ async fn run(log: &Log, op: Op) -> Result<(), Error> {
     }
 }
 
-/// Checks the reopened log against the state before `op`,
-/// `[first, head)`; `done` when `op` returned `Ok` before the power went.
-async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool) {
+/// When a log is checked after a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// Still running, its operation failed: it has failed, and may show
+    /// fewer entries than its disk holds until it is reopened.
+    Running,
+    Reopened,
+}
+
+/// Checks the log, `seen` after a fault, against the state before `op`,
+/// `[first, head)`; `done` when `op` returned `Ok` before the fault. `at`
+/// says where the fault came.
+async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool, seen: Seen, at: &str) {
     let (now_first, now_head) = (log.first_offset(), log.head());
     let what = format!(
-        "[{now_first}, {now_head}) after a power cut in {op:?} (done: {done}) on [{first}, {head})"
+        "[{now_first}, {now_head}) after a fault in {op:?} (done: {done}) on [{first}, {head}){at}"
     );
     // An emptying cut short leaves old entries only: a shorter log, from
     // the same first offset or a later one.
@@ -114,6 +124,7 @@ async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool) {
     let ok = match op {
         Op::Reset(at) => (now_first == at && now_head == at) || old_part,
         Op::Truncate(at) if at <= first => (now_first == at && now_head == at) || old_part,
+        Op::Truncate(_) if seen == Seen::Running && old_part => now_first == first,
         Op::Truncate(at) => {
             now_first == first && now_head >= at && (now_head == at || !done) && now_head <= head
         }
@@ -160,54 +171,6 @@ async fn sweep(
     faults: &[Fault],
     op: impl Fn(&Log, u64) -> Op,
 ) {
-    sweep_with(format, recycle, entries, faults, KnownBugs::default(), op).await;
-}
-
-/// The known bugs a sweep lets pass.
-#[derive(Clone, Copy, Debug, Default)]
-struct KnownBugs {
-    /// An emptying truncate or reset that fails after removing every
-    /// segment leaves an empty directory, which reopens as a new log at 0
-    /// (`a_power_cut_in_reset_keeps_the_offsets`).
-    empty_directory: bool,
-    /// A truncate that fails after cutting the segment at the batch
-    /// holding its new head loses the entries of that batch below it
-    /// (`a_power_cut_in_truncate_keeps_the_entries_below_the_new_head`).
-    lost_kept_entries: bool,
-}
-
-impl KnownBugs {
-    /// Whether the log, `[now_first, now_head)` after `op` failed on
-    /// `[first, head)`, shows one of these bugs; its entries are still
-    /// checked.
-    fn seen(self, op: Op, first: u64, now_first: u64, now_head: u64, done: bool) -> bool {
-        let emptied = self.empty_directory && now_first == 0 && now_head == 0;
-        let cut = self.lost_kept_entries
-            && !done
-            && now_first == first
-            && matches!(op, Op::Truncate(at) if now_head < at);
-        emptied || cut
-    }
-}
-
-/// [`check`], letting `known` bugs pass.
-async fn check_known(log: &Log, first: u64, head: u64, op: Op, done: bool, known: KnownBugs) {
-    let (now_first, now_head) = (log.first_offset(), log.head());
-    if known.seen(op, first, now_first, now_head, done) {
-        check_range(log, now_first, now_head).await;
-    } else {
-        check(log, first, head, op, done).await;
-    }
-}
-
-async fn sweep_with(
-    format: Format,
-    recycle: bool,
-    entries: u64,
-    faults: &[Fault],
-    known: KnownBugs,
-    op: impl Fn(&Log, u64) -> Op,
-) {
     let settings = Settings::draw();
     RECYCLE.set(recycle);
     let disk = Disk::current();
@@ -247,7 +210,8 @@ async fn sweep_with(
                 && !matches!(op, Op::Close)
             {
                 // Still running, the log holds what the disk does.
-                check_known(&log, first, head, op, done, known).await;
+                let at = format!(", running, {format:?}, {fault:?} at op {nth}");
+                check(&log, first, head, op, done, Seen::Running, &at).await;
             }
             drop(log);
             match fault {
@@ -265,7 +229,8 @@ async fn sweep_with(
                 .unwrap_or_else(|error| {
                     panic!("{op:?}, {fault:?} at op {nth}: reopening: {error:?}")
                 });
-            check_known(&log, first, head, op, done, known).await;
+            let at = format!(", reopened, {format:?}, {fault:?} at op {nth}");
+            check(&log, first, head, op, done, Seen::Reopened, &at).await;
             log.close().await.expect("closes");
         }
     }
@@ -281,7 +246,6 @@ thread_local! {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: see a_power_cut_in_reset_keeps_the_offsets"]
 async fn power_cut_during_reset() {
     for format in [Format::V2, Format::V1] {
         sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
@@ -292,7 +256,6 @@ async fn power_cut_during_reset() {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: see a_power_cut_in_truncate_keeps_the_entries_below_the_new_head"]
 async fn power_cut_during_truncate() {
     for format in [Format::V2, Format::V1] {
         sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
@@ -304,7 +267,6 @@ async fn power_cut_during_truncate() {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: emptying the log has the same gap as reset; see a_power_cut_in_reset_keeps_the_offsets"]
 async fn power_cut_during_truncate_below_the_first_offset() {
     for format in [Format::V2, Format::V1] {
         sweep(format, true, ENTRIES, &FAULTS, |log, _| {
@@ -393,7 +355,6 @@ async fn a_power_cut_while_truncate_removes_segments_leaves_no_hole() {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: a power cut between reset's removals and its new segment empties the directory, and the log reopens at offset 0"]
 async fn a_power_cut_in_reset_keeps_the_offsets() {
     let dir = Path::new("/wal");
     let (log, acked) = segments(dir, 2).await;
@@ -429,7 +390,6 @@ async fn a_power_cut_in_reset_keeps_the_offsets() {
 }
 
 #[compio_sim::test]
-#[ignore = "bug: truncate cuts the segment at the start of the batch holding the new head, then writes back the entries before it; a power cut in between loses them"]
 async fn a_power_cut_in_truncate_keeps_the_entries_below_the_new_head() {
     let dir = Path::new("/wal");
     let acked = Acked(Rc::default());
@@ -473,17 +433,9 @@ const ERRORS: [Fault; 2] = [Fault::Fail(libc::EIO), Fault::Fail(libc::ENOSPC)];
 #[compio_sim::test]
 async fn disk_error_during_reset() {
     for format in [Format::V2, Format::V1] {
-        sweep_with(
-            format,
-            true,
-            ENTRIES,
-            &ERRORS,
-            KnownBugs {
-                empty_directory: true,
-                ..KnownBugs::default()
-            },
-            |log, draw| Op::Reset(draw % (log.head() + 100)),
-        )
+        sweep(format, true, ENTRIES, &ERRORS, |log, draw| {
+            Op::Reset(draw % (log.head() + 100))
+        })
         .await;
     }
 }
@@ -491,20 +443,10 @@ async fn disk_error_during_reset() {
 #[compio_sim::test]
 async fn disk_error_during_truncate() {
     for format in [Format::V2, Format::V1] {
-        sweep_with(
-            format,
-            true,
-            ENTRIES,
-            &ERRORS,
-            KnownBugs {
-                lost_kept_entries: true,
-                ..KnownBugs::default()
-            },
-            |log, draw| {
-                let first = log.first_offset();
-                Op::Truncate(first + 1 + draw % (log.head() - first - 1))
-            },
-        )
+        sweep(format, true, ENTRIES, &ERRORS, |log, draw| {
+            let first = log.first_offset();
+            Op::Truncate(first + 1 + draw % (log.head() - first - 1))
+        })
         .await;
     }
 }
@@ -512,21 +454,11 @@ async fn disk_error_during_truncate() {
 #[compio_sim::test]
 async fn disk_error_during_truncate_below_the_first_offset() {
     for format in [Format::V2, Format::V1] {
-        sweep_with(
-            format,
-            true,
-            ENTRIES,
-            &ERRORS,
-            KnownBugs {
-                empty_directory: true,
-                ..KnownBugs::default()
-            },
-            |log, _| {
-                log.first_offset()
-                    .checked_sub(1)
-                    .map_or(Op::Truncate(0), Op::Truncate)
-            },
-        )
+        sweep(format, true, ENTRIES, &ERRORS, |log, _| {
+            log.first_offset()
+                .checked_sub(1)
+                .map_or(Op::Truncate(0), Op::Truncate)
+        })
         .await;
     }
 }
