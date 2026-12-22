@@ -9,6 +9,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # compio-sim needs.
 sim_env := "RUSTFLAGS=\"--cfg compio_sim\" RUSTDOCFLAGS=\"--cfg compio_sim\" CARGO_TARGET_DIR=target/sim"
 
+# The crates whose unit-test coverage `just coverage` measures.
+coverage_crates := "-p fanwal -p fanwal-cache -p fanwal-codec -p fanwal-segment"
+
 # List the recipes.
 default:
     @just --list
@@ -95,3 +98,12 @@ sim-test seeds="64" *args:
 # Replay one seed, e.g. `just sim-replay 17 crash`.
 sim-replay seed *args:
     {{sim_env}} COMPIO_SIM_SEED={{seed}} cargo test -p fanwal-integration --profile sim {{args}}
+
+# Needs cargo-llvm-cov and the llvm-tools component; extra arguments go to
+# the report, e.g. `--fail-under-lines 99` or `--show-missing-lines`.
+# Unit-test line coverage of the library crates, direct I/O and buffered merged.
+coverage *args:
+    cargo llvm-cov clean --workspace
+    cargo llvm-cov --no-report {{coverage_crates}}
+    FANWAL_IO_MODE=buffered cargo llvm-cov --no-report {{coverage_crates}}
+    cargo llvm-cov report {{coverage_crates}} --ignore-filename-regex '(^|/)src/tests/' {{args}}
