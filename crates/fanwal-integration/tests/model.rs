@@ -32,6 +32,15 @@ struct Model {
 }
 
 impl Model {
+    fn copy(&self) -> Model {
+        Model {
+            first: self.first,
+            head: self.head,
+            entries: self.entries.clone(),
+            generation: self.generation,
+        }
+    }
+
     fn new(log: &Log) -> Model {
         assert_eq!(log.first_offset(), log.head(), "a new log is empty");
         Model {
@@ -445,4 +454,424 @@ async fn random_operations_match_a_model() {
     sync_first(&log, &mut model, committed.get());
     check_all(&log, &model).await;
     log.close().await.expect("closes");
+}
+
+/// The operation a life of the process was running when it died.
+#[derive(Clone, Debug, Default)]
+enum Pending {
+    #[default]
+    None,
+    /// Appends from the model's head, `acked` of them acknowledged.
+    Append {
+        bytes: Vec<Vec<u8>>,
+        acked: usize,
+    },
+    Trim(u64),
+    Truncate(u64),
+    Reset(u64),
+    Close,
+}
+
+/// How the process dies.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The process is killed; what it wrote stays.
+    Kill,
+    /// The machine loses power; what wasn't synced may be lost or torn.
+    PowerLoss,
+    /// The disk loses power right before or after its n-th operation under
+    /// the log's directory, then the machine reboots.
+    DiskCrash,
+}
+
+/// What outlives the process: the model of what it acknowledged, the
+/// operation in flight, the commit offset, and its boots.
+#[derive(Default)]
+struct World {
+    model: Option<Model>,
+    pending: Pending,
+    booted: u32,
+    checked: u32,
+}
+
+/// Checks what a reopened log holds against the model and the operation
+/// that was in flight, then makes the model match the log.
+fn reconcile(
+    log: &Log,
+    model: &mut Model,
+    pending: &Pending,
+    committed: Option<u64>,
+    strict: Strictness,
+) -> Vec<(u64, Vec<u8>)> {
+    let (first, head) = (log.first_offset(), log.head());
+    let what = format!(
+        "[{first}, {head}) after a crash with [{}, {}) acknowledged and {pending:?} in flight, commit {committed:?}",
+        model.first, model.head
+    );
+    // The bytes each offset may hold, and how far the first offset may move.
+    let mut expected: BTreeMap<u64, Vec<u8>> = model.entries.clone();
+    let mut first_limit = committed
+        .map_or(model.first, |committed| committed + 1)
+        .max(model.first);
+    let emptied = |at: u64| first == at && head == at;
+    let lenient = strict == Strictness::KnownBugs
+        && matches!(pending, Pending::Truncate(_) | Pending::Reset(_));
+    match pending {
+        // See `Strictness::KnownBugs`: only the bytes of what is left are
+        // checked.
+        _ if lenient => {}
+        Pending::Append { bytes, acked } => {
+            let acked_head = model.head + *acked as u64;
+            assert!(
+                head >= acked_head && head <= model.head + bytes.len() as u64,
+                "{what}: acknowledged appends are kept, nothing else is added"
+            );
+            for (at, bytes) in (model.head..).zip(bytes) {
+                expected.insert(at, bytes.clone());
+            }
+        }
+        Pending::Trim(before) => {
+            first_limit = first_limit.max(*before);
+            assert_eq!(head, model.head, "{what}: a trim keeps the head");
+        }
+        Pending::Truncate(at) if *at <= model.first && emptied(*at) => {
+            expected.clear();
+            first_limit = *at;
+        }
+        Pending::Truncate(at) => {
+            assert!(
+                head >= *at && head <= model.head,
+                "{what}: a truncate cuts at most to its head"
+            );
+        }
+        Pending::Reset(at) if emptied(*at) => {
+            expected.clear();
+            first_limit = *at;
+        }
+        Pending::Reset(_) => {
+            // Not done, or done in part: what is left is still the old
+            // entries, maybe fewer at the start.
+            first_limit = model.head;
+            assert!(head <= model.head, "{what}: a reset adds nothing");
+        }
+        Pending::None | Pending::Close => {
+            assert_eq!(head, model.head, "{what}: the head");
+        }
+    }
+    assert!(first <= head, "{what}: first offset past the head");
+    let low = if lenient || expected.is_empty() {
+        first
+    } else {
+        model.first
+    };
+    let first_limit = if lenient { first } else { first_limit };
+    assert!(
+        first >= low.min(first_limit) && first <= first_limit.max(low),
+        "{what}: the first offset"
+    );
+    let mut kept = Vec::new();
+    for at in first..head {
+        let bytes = expected
+            .get(&at)
+            .unwrap_or_else(|| panic!("{what}: no entry may be at {at}"));
+        kept.push((at, bytes.clone()));
+    }
+    model.generation += 1;
+    model.first = first;
+    model.head = head;
+    model.entries = kept.iter().cloned().collect();
+    kept
+}
+
+/// One life: reopen, check against the model, then run operations until
+/// killed, recording each before it starts.
+async fn crash_life(
+    world: Rc<std::cell::RefCell<World>>,
+    committed: Rc<Cell<Option<u64>>>,
+    settings: Settings,
+    formats: Formats,
+    sync: bool,
+    strict: Strictness,
+) {
+    let boot = {
+        let mut world = world.borrow_mut();
+        world.booted += 1;
+        world.booted
+    };
+    let disk = compio_sim::fs::Disk::current();
+    let commit = committed.clone();
+    let opened = settings
+        .builder(Path::new(DIR))
+        .format(formats.at(boot - 1))
+        .sync(sync)
+        .commit(SimCommit::new(move || commit.get(), 10, 0.1))
+        .open()
+        .await;
+    let log = match opened {
+        Ok(log) => log,
+        // The disk crashed again while the log opened: the next boot checks.
+        Err(_) if disk.is_crashed() => return std::future::pending().await,
+        Err(error) => panic!("the log opens after a crash: {error:?}"),
+    };
+    let mut model = {
+        let world = world.borrow_mut();
+        let pending = world.pending.clone();
+        // The saved model stays as it was until this boot's check is done,
+        // should the disk crash again before.
+        match &world.model {
+            None => Model::new(&log),
+            Some(saved) => {
+                let mut model = saved.copy();
+                reconcile(&log, &mut model, &pending, committed.get(), strict);
+                model
+            }
+        }
+    };
+    if !read_checked(&log, &model, &disk).await {
+        return std::future::pending().await;
+    }
+    committed.set(
+        committed
+            .get()
+            .filter(|&committed| committed < model.head && committed >= model.first),
+    );
+    {
+        let mut world = world.borrow_mut();
+        world.pending = Pending::None;
+        world.model = Some(model.copy());
+        world.checked = boot;
+    }
+    // Runs `op` with `pending` recorded; an error is fine only once the disk
+    // crashed, and then the life waits for the end.
+    macro_rules! settle {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) if disk.is_crashed() => {
+                    let _ = error;
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                Err(error) => panic!("boot {boot}: {error:?}"),
+            }
+        };
+    }
+    let set = |model: &Model, pending: Pending| {
+        let mut world = world.borrow_mut();
+        world.pending = pending;
+        let saved = world.model.as_mut().expect("saved");
+        saved.first = model.first;
+        saved.head = model.head;
+        saved.entries.clone_from(&model.entries);
+        saved.generation = model.generation;
+    };
+    loop {
+        sync_first(&log, &mut model, committed.get());
+        set(&model, Pending::None);
+        match compio_sim::rand::below(100) {
+            0..60 => {
+                let bytes: Vec<Vec<u8>> = (0..compio_sim::rand::range(1..12))
+                    .map(|at| entry_bytes(model.head + at, model.generation))
+                    .collect();
+                set(
+                    &model,
+                    Pending::Append {
+                        bytes: bytes.clone(),
+                        acked: 0,
+                    },
+                );
+                let appends: Vec<_> = bytes.iter().map(|bytes| log.append(bytes)).collect();
+                for (acked, append) in appends.into_iter().enumerate() {
+                    let got = settle!(append.await);
+                    assert_eq!(
+                        got.offset,
+                        model.head + acked as u64,
+                        "offsets in call order"
+                    );
+                    if let Pending::Append { acked: seen, .. } = &mut world.borrow_mut().pending {
+                        *seen = acked + 1;
+                    }
+                }
+                for bytes in bytes {
+                    model.push(bytes);
+                }
+                if compio_sim::rand::chance(0.5) {
+                    let commit = compio_sim::rand::range(model.first..model.head);
+                    committed.set(Some(commit.max(committed.get().unwrap_or(0))));
+                }
+            }
+            60..70 => {
+                let before = compio_sim::rand::range(model.first..model.head + 2);
+                set(&model, Pending::Trim(before));
+                settle!(log.trim(before).await);
+                let first = log.first_offset();
+                model.trim_to(first);
+            }
+            70..78 => {
+                let head = compio_sim::rand::range(model.first.saturating_sub(3)..model.head + 1);
+                set(&model, Pending::Truncate(head));
+                settle!(log.truncate(head).await);
+                model.truncate(head);
+                committed.set(committed.get().filter(|&committed| committed < model.head));
+            }
+            78..82 => {
+                let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
+                set(&model, Pending::Reset(head));
+                settle!(log.reset(head, 0).await);
+                model.reset(head);
+                committed.set(None);
+            }
+            82..90 => {
+                let from = compio_sim::rand::range(model.first..model.head + 1);
+                let mut cursor = log.cursor(from).expect("a cursor inside the log");
+                for _ in 0..compio_sim::rand::range(1..100) {
+                    let at = cursor.offset();
+                    if at >= model.head {
+                        break;
+                    }
+                    match cursor.next().await {
+                        Ok(read) => {
+                            let read = read.expect("the log is open");
+                            assert!(*read == *model.bytes(at), "the entry at {at}");
+                        }
+                        // An automatic trim went past it.
+                        Err(Error::Trimmed { .. }) => break,
+                        Err(_) if disk.is_crashed() => std::future::pending::<()>().await,
+                        Err(error) => panic!("reading {at}: {error:?}"),
+                    }
+                }
+            }
+            90..92 => {
+                set(&model, Pending::Close);
+                settle!(log.clone().close().await);
+                std::future::pending::<()>().await;
+            }
+            _ => pause(30).await,
+        }
+        pause(3).await;
+    }
+}
+
+/// Reads `[first, head)` as [`check_all`] does; false when the disk
+/// crashed meanwhile.
+async fn read_checked(log: &Log, model: &Model, disk: &compio_sim::fs::Disk) -> bool {
+    let mut cursor = log
+        .cursor(model.first)
+        .expect("a cursor at the first offset");
+    while cursor.offset() < model.head {
+        let at = cursor.offset();
+        match cursor.next().await {
+            Ok(read) => {
+                let read = read.expect("the log is open");
+                assert!(*read == *model.bytes(at), "the entry at {at} after a crash");
+            }
+            Err(Error::Trimmed { .. }) => return true,
+            Err(_) if disk.is_crashed() => return false,
+            Err(error) => panic!(
+                "reading {at} in [{}, {}) after a crash: {error:?}",
+                model.first, model.head
+            ),
+        }
+    }
+    true
+}
+
+/// How a test treats a truncate or reset the crash cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Strictness {
+    /// Checks every operation in flight.
+    All,
+    /// Only checks the bytes of what a truncate or reset cut short left:
+    /// two known bugs lose entries or offsets there (the ignored tests
+    /// `a_power_cut_in_reset_keeps_the_offsets` and
+    /// `a_power_cut_in_truncate_keeps_the_entries_below_the_new_head` in
+    /// `crash_points.rs`).
+    KnownBugs,
+}
+
+async fn crash_against_model(fault: Fault, strict: Strictness) {
+    let settings = Settings::draw();
+    let formats = Formats::draw();
+    let sync = !matches!(fault, Fault::Kill) || compio_sim::rand::chance(0.5);
+    let world = Rc::new(std::cell::RefCell::new(World::default()));
+    let committed: Rc<Cell<Option<u64>>> = Rc::default();
+    let host = compio_sim::machine::add("log", compio_sim::machine::add_datacenter());
+    let process = {
+        let (world, committed) = (world.clone(), committed.clone());
+        compio_sim::process::spawn_on(host, "log", move || {
+            crash_life(
+                world.clone(),
+                committed.clone(),
+                settings,
+                formats,
+                sync,
+                strict,
+            )
+        })
+    };
+    let disk = compio_sim::fs::Disk::from_machine(host);
+    for _ in 0..compio_sim::rand::range(2..8) {
+        match fault {
+            Fault::Kill => {
+                pause(300).await;
+                compio_sim::process::restart(process);
+            }
+            Fault::PowerLoss => {
+                pause(300).await;
+                compio_sim::machine::reboot(host);
+            }
+            Fault::DiskCrash => {
+                let point = if compio_sim::rand::chance(0.5) {
+                    compio_sim::fs::CrashPoint::Before
+                } else {
+                    compio_sim::fs::CrashPoint::After
+                };
+                let nth = compio_sim::rand::range(1..300);
+                disk.crash_at(nth, point, compio_sim::fs::OpFilter::any().under(DIR));
+                let mut waited = 0;
+                while !disk.is_crashed() && waited < 3000 {
+                    pause(10).await;
+                    waited += 1;
+                }
+                disk.stop_failing();
+                compio_sim::machine::kill(host);
+                if disk.is_crashed() {
+                    disk.restart();
+                }
+                compio_sim::machine::reboot(host);
+            }
+        }
+    }
+    // Wait for a boot after the last crash to check the log.
+    let last = world.borrow().booted;
+    while world.borrow().checked < last {
+        pause(10).await;
+    }
+    compio_sim::machine::kill(host);
+}
+
+#[compio_sim::test]
+async fn kills_mid_operation_match_a_model() {
+    crash_against_model(Fault::Kill, Strictness::KnownBugs).await;
+}
+
+#[compio_sim::test]
+async fn power_loss_mid_operation_matches_a_model() {
+    crash_against_model(Fault::PowerLoss, Strictness::KnownBugs).await;
+}
+
+#[compio_sim::test]
+async fn disk_crash_at_any_operation_matches_a_model() {
+    crash_against_model(Fault::DiskCrash, Strictness::KnownBugs).await;
+}
+
+#[compio_sim::test]
+#[ignore = "bug: truncates and resets cut short lose entries or offsets (see crash_points.rs)"]
+async fn crashes_mid_truncate_and_reset_match_a_model() {
+    let fault = if compio_sim::rand::chance(0.5) {
+        Fault::Kill
+    } else {
+        Fault::PowerLoss
+    };
+    crash_against_model(fault, Strictness::All).await;
 }
