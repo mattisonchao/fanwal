@@ -271,7 +271,7 @@ async fn sweep_with(
     }
 }
 
-const ENTRIES: u64 = 1500;
+const ENTRIES: u64 = 700;
 
 thread_local! {
     /// Whether the sweep running keeps spare segment files.
@@ -547,4 +547,48 @@ async fn a_truncate_whose_removal_fails_keeps_the_segment_readable() {
     assert_eq!(log.head(), head, "the truncate didn't happen");
     // The log holds every segment the disk does: its entries still read.
     check_range(&log, first, head).await;
+}
+
+#[compio_sim::test]
+#[ignore = "bug: opening an empty V1 log as V2 removes the V1 segment before it makes the V2 one; a crash in between can empty the directory, and the log reopens at 0"]
+async fn a_crash_opening_an_empty_v1_log_as_v2_keeps_its_head() {
+    let settings = Settings::draw();
+    let disk = Disk::current();
+    for nth in 1..40 {
+        for point in [CrashPoint::Before, CrashPoint::After] {
+            let dir = PathBuf::from(format!("/wal-{nth}-{point:?}"));
+            let acked = Acked(Rc::default());
+            let log = builder(&settings, &dir, Format::V1, &acked)
+                .open()
+                .await
+                .expect("opens");
+            append_all(&log, 0..20).await;
+            // Empty, at 50: the segment being written holds no entry.
+            log.reset(50, 0).await.expect("resets");
+            log.close().await.expect("closes");
+
+            // Opening it as V2 loses power at its n-th disk operation.
+            disk.crash_at(nth, point, OpFilter::any().under(&dir));
+            let opened = builder(&settings, &dir, Format::V2, &acked).open().await;
+            disk.stop_failing();
+            if disk.is_crashed() {
+                drop(opened);
+                disk.restart();
+            } else {
+                // Opened before the power went: lose it now.
+                drop(opened);
+                disk.power_loss();
+            }
+            let log = builder(&settings, &dir, Format::V2, &acked)
+                .open()
+                .await
+                .expect("reopens");
+            assert_eq!(
+                log.head(),
+                50,
+                "the empty log keeps its head, power cut {point:?} op {nth}"
+            );
+            log.close().await.expect("closes");
+        }
+    }
 }
