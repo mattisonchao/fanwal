@@ -40,7 +40,7 @@ impl Log {
 
     /// Copies `entry` into the open batch at once and returns a future that
     /// resolves, when the batch is durable, to the entry's
-    /// [`Appended`](crate::Appended): its offset and, in V1, its record's CRC.
+    /// [`EntryMeta`](crate::EntryMeta): its offset and, in V1, its record's CRCs.
     /// The future borrows nothing, and dropping it doesn't cancel the write.
     /// Entries get offsets in the order `append` is called.
     ///

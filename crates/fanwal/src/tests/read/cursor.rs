@@ -399,7 +399,7 @@ async fn read_chain(log: &Log, from: u64, to: u64, mut previous: u32) {
     for offset in from..to {
         let read = cursor.next().await.expect("reads").expect("an entry");
         assert_eq!(
-            read.previous_checksum(),
+            read.meta().previous_checksum,
             Some(previous),
             "entry {offset} stores the CRC it chains from"
         );
@@ -436,7 +436,7 @@ async fn v2_entries_have_no_crcs() {
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
-        (read.checksum(), read.previous_checksum()),
+        (read.checksum(), read.meta().previous_checksum),
         (None, None),
         "V2's CRC covers fragments"
     );

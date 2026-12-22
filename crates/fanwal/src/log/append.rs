@@ -5,23 +5,11 @@ use std::task::{Context, Poll};
 
 use crate::error::Error;
 use crate::metrics::Started;
+use crate::read::EntryMeta;
 use crate::state::{Checksums, Shared, Status};
 
-/// A durable entry, as its [`Append`] resolves to it.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Appended {
-    /// The entry's offset.
-    pub offset: u64,
-    /// In V1, the CRC its record stores: the CRC-32C of its bytes continued
-    /// from the previous record's, masked, as
-    /// [`Entry::checksum`](crate::Entry::checksum) reads it back. `None` in
-    /// V2, whose CRC covers fragments, not entries.
-    pub checksum: Option<u32>,
-}
-
 /// The future [`Log::append`](crate::Log::append) returns: the entry's
-/// [`Appended`], once it is durable.
+/// [`EntryMeta`], once it is durable.
 ///
 /// The entry was copied when `append` was called, so the future borrows
 /// nothing, and dropping it doesn't cancel the write.
@@ -70,7 +58,7 @@ impl Append {
 }
 
 impl Future for Append {
-    type Output = Result<Appended, Error>;
+    type Output = Result<EntryMeta, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let (shared, offset, generation, checksums, started) = match &mut self.get_mut().inner {
@@ -98,10 +86,10 @@ impl Future for Append {
                     .is_some_and(|head| offset < *head)
             };
             if durable {
-                Ok(Appended {
+                Ok(EntryMeta::new(
                     offset,
-                    checksum: checksums.as_ref().and_then(|crcs| crcs.get(offset)),
-                })
+                    checksums.as_ref().and_then(|crcs| crcs.get(offset)),
+                ))
             } else if generation != state.generation {
                 // A truncate dropped the entry before it was written.
                 Err(Error::OutOfRange { head: state.head })

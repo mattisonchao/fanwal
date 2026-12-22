@@ -13,7 +13,7 @@ fn chunk(bytes: &[u8]) -> Storage {
 
 #[test]
 fn an_entry_is_its_range_of_the_storage() {
-    let entry = Entry::new(42, chunk(b"headerpayloadtail"), 6..13, None);
+    let entry = Entry::new(EntryMeta::new(42, None), chunk(b"headerpayloadtail"), 6..13);
     assert_eq!(entry.offset(), 42, "the offset it was made with");
     assert_eq!(&*entry, b"payload", "only its range of the chunk");
     assert_eq!(entry.as_ref(), b"payload", "as_ref is the same bytes");
@@ -22,16 +22,16 @@ fn an_entry_is_its_range_of_the_storage() {
 
 #[test]
 fn an_entry_carries_its_v1_checksums() {
-    let v1 = Entry::new(0, chunk(b"x"), 0..1, Some((0xbeef, 0xfeed)));
+    let v1 = Entry::new(EntryMeta::new(0, Some((0xbeef, 0xfeed))), chunk(b"x"), 0..1);
     assert_eq!(v1.checksum(), Some(0xfeed), "a V1 record's CRC");
     assert_eq!(
-        v1.previous_checksum(),
+        v1.meta().previous_checksum,
         Some(0xbeef),
         "and the one it chains from"
     );
-    let v2 = Entry::new(0, chunk(b"x"), 0..1, None);
+    let v2 = Entry::new(EntryMeta::new(0, None), chunk(b"x"), 0..1);
     assert_eq!(
-        (v2.checksum(), v2.previous_checksum()),
+        (v2.checksum(), v2.meta().previous_checksum),
         (None, None),
         "V2 entries have none"
     );
@@ -40,14 +40,14 @@ fn an_entry_carries_its_v1_checksums() {
 #[test]
 fn an_entry_in_a_copy_reads_the_copy() {
     let storage = Storage::Owned(Rc::from(&b"joined across blocks"[..]));
-    let entry = Entry::new(1, storage, 0..6, None);
+    let entry = Entry::new(EntryMeta::new(1, None), storage, 0..6);
     assert_eq!(&*entry, b"joined", "a copied record's bytes");
 }
 
 #[test]
 fn a_clone_shares_the_chunk() {
     let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(0, 0), b"abc".to_vec()));
-    let entry = Entry::new(0, Storage::Chunk(chunk.clone()), 1..3, None);
+    let entry = Entry::new(EntryMeta::new(0, None), Storage::Chunk(chunk.clone()), 1..3);
     let clone = entry.clone();
     assert_eq!(
         Rc::strong_count(&chunk),
@@ -65,7 +65,17 @@ fn a_clone_shares_the_chunk() {
 
 #[test]
 fn debug_shows_the_offset_and_length_not_the_bytes() {
-    let entry = Entry::new(9, chunk(b"secret"), 0..6, None);
+    let entry = Entry::new(EntryMeta::new(9, None), chunk(b"secret"), 0..6);
     let shown = format!("{entry:?}");
     assert_eq!(shown, "Entry { offset: 9, len: 6 }", "no payload bytes");
+}
+
+#[test]
+fn an_entry_is_no_larger_than_before_its_meta() {
+    // Offset, CRCs, storage and range: what a cursor hands out per entry.
+    assert!(
+        std::mem::size_of::<Entry>() <= 56,
+        "an Entry is {} bytes",
+        std::mem::size_of::<Entry>()
+    );
 }

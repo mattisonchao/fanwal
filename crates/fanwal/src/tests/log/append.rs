@@ -2,7 +2,7 @@ use super::*;
 use crate::testing::{WakeCount, builder, entry, shared, temp_dir, v1_builder};
 
 /// Polls `append` once with a waker that counts its wakes.
-fn poll_once(append: &mut Append, waker: &std::task::Waker) -> Poll<Result<Appended, Error>> {
+fn poll_once(append: &mut Append, waker: &std::task::Waker) -> Poll<Result<EntryMeta, Error>> {
     Pin::new(append).poll(&mut Context::from_waker(waker))
 }
 
@@ -42,9 +42,10 @@ async fn an_append_waits_until_the_head_passes_it() {
     assert!(
         matches!(
             poll_once(&mut append, &waker),
-            Poll::Ready(Ok(Appended {
+            Poll::Ready(Ok(EntryMeta {
                 offset: 5,
-                checksum: None
+                checksum: None,
+                ..
             }))
         ),
         "durable once the head is past it"
@@ -71,9 +72,10 @@ async fn an_append_that_isnt_durable_fails_with_the_log() {
     assert!(
         matches!(
             poll_once(&mut durable, &waker),
-            Poll::Ready(Ok(Appended {
+            Poll::Ready(Ok(EntryMeta {
                 offset: 0,
-                checksum: None
+                checksum: None,
+                ..
             }))
         ),
         "an append made durable before the failure still succeeds"
@@ -107,9 +109,10 @@ async fn an_append_from_before_a_truncate_checks_the_head_its_generation_ended_a
     assert!(
         matches!(
             poll_once(&mut written, &waker),
-            Poll::Ready(Ok(Appended {
+            Poll::Ready(Ok(EntryMeta {
                 offset: 7,
-                checksum: None
+                checksum: None,
+                ..
             }))
         ),
         "durable before the truncate: its offset stands"
@@ -162,8 +165,8 @@ async fn a_v1_append_resolves_to_its_records_crc() {
         assert_eq!(got.offset, offset, "offsets in order");
         assert!(got.checksum.is_some(), "V1 has a CRC per entry");
         assert_eq!(
-            got.checksum,
-            read.checksum(),
+            *got,
+            read.meta(),
             "entry {offset}: the CRC the record stores"
         );
     }
@@ -176,10 +179,7 @@ async fn a_v2_append_has_no_crc() {
     let appended = log.append(b"entry").await.expect("appends");
     assert_eq!(
         appended,
-        Appended {
-            offset: 0,
-            checksum: None
-        },
+        EntryMeta::new(0, None),
         "V2's CRC covers fragments, not entries"
     );
 }

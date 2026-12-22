@@ -13,7 +13,7 @@ use fanwal_codec::{
 
 use crate::error::Error;
 use crate::log::Format;
-use crate::read::Entry;
+use crate::read::{Entry, EntryMeta};
 use crate::read::{LoadSlot, prefetch, start_load};
 use crate::state::{IndexPoint, Pending, Shared, Status, Storage};
 
@@ -220,10 +220,9 @@ impl Cursor {
             at.and_then(|at| {
                 let range = pending.entries.get(at)?;
                 Some(Entry::new(
-                    self.next_offset,
+                    EntryMeta::new(self.next_offset, pending.checksums.get(at).copied()),
                     pending.storage.clone(),
                     range.clone(),
-                    pending.checksums.get(at).copied(),
                 ))
             })
         };

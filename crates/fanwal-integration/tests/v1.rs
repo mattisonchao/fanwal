@@ -765,9 +765,9 @@ async fn v1_appends_resolve_to_the_crcs_read_back_and_chained() {
     for (offset, got) in (0..).zip(&appended) {
         let read = cursor.next().await.expect("reads").expect("an entry");
         assert_eq!(got.offset, offset, "every offset once");
-        assert_eq!(got.checksum, read.checksum(), "entry {offset}");
+        assert_eq!(*got, read.meta(), "entry {offset}");
         assert_eq!(
-            read.previous_checksum(),
+            read.meta().previous_checksum,
             Some(previous),
             "entry {offset} chains from the one before"
         );

@@ -355,8 +355,9 @@ impl Writer {
                 position,
                 crc,
             });
+            let previous = crc;
             crc = v1::encode(crc, entry, &mut framed);
-            crcs.push(crc);
+            crcs.push((previous, crc));
         }
         let started = shared.metrics.disk_write_duration.start();
         let result = self.active().append(&framed, last).await;

@@ -8,7 +8,7 @@ mod scanner;
 mod v1_scanner;
 
 pub use cursor::Cursor;
-pub use entry::Entry;
+pub use entry::{Entry, EntryMeta};
 pub(crate) use load::{LoadSlot, prefetch, start_load};
 pub(crate) use scanner::Scanner;
 pub(crate) use v1_scanner::{V1Scan, V1Scanner};
