@@ -201,6 +201,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             generation: 0,
             ended_heads: Vec::new(),
             truncating: false,
+            rewinds: 0,
             auto_trim: false,
             loading: HashMap::new(),
         }),

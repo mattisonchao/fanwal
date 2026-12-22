@@ -26,6 +26,7 @@ fn state_with(bases: &[u64]) -> State {
         generation: 0,
         ended_heads: Vec::new(),
         truncating: false,
+        rewinds: 0,
         auto_trim: false,
         loading: HashMap::new(),
     }

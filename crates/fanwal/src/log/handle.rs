@@ -46,7 +46,8 @@ impl Log {
     /// Entries get offsets in the order `append` is called.
     ///
     /// The future fails with [`Error::EntryTooLarge`] (nothing written),
-    /// [`Error::Failed`] after a failed write, or [`Error::Closed`].
+    /// [`Error::OutOfRange`] when a truncate or reset called before it drops
+    /// it, [`Error::Failed`] after a failed write, or [`Error::Closed`].
     pub fn append(&self, entry: &[u8]) -> Append {
         let max = self.shared.options.max_entry_size;
         if entry.len() > max {
@@ -61,6 +62,12 @@ impl Log {
             Status::Open => {}
             Status::Failed => return self.failed(Error::Failed),
             Status::Closed => return self.failed(Error::Closed),
+        }
+        if state.rewinds > 0 {
+            // A truncate or reset called before this append drops it.
+            let head = state.head;
+            drop(state);
+            return self.failed(Error::OutOfRange { head });
         }
         let offset = state.next_offset;
         state.next_offset += 1;
@@ -117,7 +124,8 @@ impl Log {
     /// At or below the first offset it empties the log, which continues at
     /// `head` (for example after a snapshot is installed). Appends made
     /// before the call are written first; cursors past the new head get
-    /// [`Error::OutOfRange`].
+    /// [`Error::OutOfRange`]. Appends made after the call fail with
+    /// [`Error::OutOfRange`] until the truncate is done: it would drop them.
     ///
     /// # Errors
     ///
@@ -138,7 +146,8 @@ impl Log {
     /// segment the CRC chain starts from `checksum`: the first entry's record
     /// stores it as its previous CRC; V2 ignores it. Appends made before the
     /// call are written first; cursors get [`Error::Trimmed`] or
-    /// [`Error::OutOfRange`].
+    /// [`Error::OutOfRange`]. Appends made after the call fail with
+    /// [`Error::OutOfRange`] until the reset is done.
     ///
     /// # Errors
     ///
@@ -227,6 +236,9 @@ impl Log {
             let mut state = self.shared.state.borrow_mut();
             if state.status == Status::Closed {
                 return Err(Error::Closed);
+            }
+            if matches!(command, Command::Truncate { .. }) {
+                state.rewinds += 1;
             }
             state.commands.push_back(command);
         }

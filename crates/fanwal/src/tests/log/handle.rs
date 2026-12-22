@@ -163,3 +163,35 @@ async fn next_offset_counts_the_appends_not_yet_durable() {
     log.reset(100, 0).await.expect("resets");
     assert_eq!(log.next_offset(), 100, "and a reset anywhere");
 }
+
+#[compio::test]
+async fn an_append_after_a_truncate_is_called_fails_until_it_is_done() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    for reset in [false, true] {
+        let to = if reset { 50 } else { 5 };
+        let mut rewind: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>>>> = if reset {
+            Box::pin(log.reset(to, 0))
+        } else {
+            Box::pin(log.truncate(to))
+        };
+        // Queued, not run yet.
+        std::future::poll_fn(|cx| {
+            assert!(
+                rewind.as_mut().poll(cx).is_pending(),
+                "the writer hasn't run"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let late = log.append(b"late").await;
+        assert!(
+            matches!(late, Err(Error::OutOfRange { .. })),
+            "reset {reset}: the truncate would drop it: {late:?}"
+        );
+        rewind.await.expect("truncates");
+        let next = log.append(b"next").await.expect("appends again");
+        assert_eq!(next.offset, to, "from the new head");
+    }
+}

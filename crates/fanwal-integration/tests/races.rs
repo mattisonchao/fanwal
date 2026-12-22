@@ -162,16 +162,22 @@ async fn truncates_racing_appends_and_cursors() {
             *next += 1;
             (offset, log.append(&entry(offset)))
         };
-        let mut pending: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
+        let pending: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
             .map(|_| append(&mut next))
             .collect();
         if compio_sim::rand::chance(0.5) {
-            // A truncate queued behind appends, with more appends after it
-            // that it writes first too.
+            // A truncate queued behind appends; appends made after it fail,
+            // as it would drop them.
             let head = compio_sim::rand::range(log.first_offset()..log.head() + 1);
             let mut truncate = Box::pin(log.truncate(head));
             start(&mut truncate).await;
-            pending.extend((0..compio_sim::rand::range(0..10)).map(|_| append(&mut next)));
+            for _ in 0..compio_sim::rand::range(0..10) {
+                let late = log.append(&entry(next)).await;
+                assert!(
+                    matches!(late, Err(Error::OutOfRange { .. })),
+                    "an append after the truncate is called: {late:?}"
+                );
+            }
             truncate.await.expect("the truncate succeeds");
             assert_eq!(log.head(), head, "nothing appended since");
             next = head;
@@ -291,4 +297,65 @@ async fn delete_while_cursors_wait_and_appends_are_in_flight() {
     let log = Settings::draw().builder(dir).open().await.expect("opens");
     end_while_busy(&log, true).await;
     assert!(!exists(dir).await, "the directory is gone");
+}
+
+/// Appends made after a truncate or reset is called, before the writer
+/// runs it, would land at or past the new head: they must fail, never
+/// resolve to an entry the truncate then drops.
+#[compio_sim::test]
+async fn appends_after_a_truncate_is_called_never_succeed_and_vanish() {
+    let settings = Settings::draw();
+    let log = settings
+        .builder(Path::new(DIR))
+        .open()
+        .await
+        .expect("opens");
+    let appender = Appender::new(&log);
+    for _ in 0..compio_sim::rand::range(10..40) {
+        let before: Vec<Append> = (0..compio_sim::rand::range(0..20))
+            .map(|_| appender.append())
+            .collect();
+        let reset = compio_sim::rand::chance(0.3);
+        let to = if reset {
+            log.next_offset() + compio_sim::rand::range(0..50)
+        } else {
+            compio_sim::rand::range(log.first_offset()..log.next_offset() + 1)
+        };
+        let mut rewind: Pin<Box<dyn Future<Output = Result<(), Error>>>> = if reset {
+            Box::pin(log.reset(to, 0))
+        } else {
+            Box::pin(log.truncate(to))
+        };
+        start(&mut rewind).await;
+        let late: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
+            .map(|_| (log.next_offset(), appender.append()))
+            .collect();
+        if compio_sim::rand::chance(0.5) {
+            pause(3).await;
+        }
+        rewind.await.expect("the truncate succeeds");
+        assert_eq!(log.head(), to, "the new head");
+        for append in before {
+            match append.await {
+                Ok(_) | Err(Error::OutOfRange { .. }) => {}
+                Err(other) => panic!("an append before the truncate: {other:?}"),
+            }
+        }
+        for (offset, append) in late {
+            match append.await {
+                Err(Error::OutOfRange { .. }) => {}
+                Ok(appended) => panic!(
+                    "append of {offset} after the truncate to {to} was called resolved to \
+                     {appended:?}, head {}",
+                    log.head()
+                ),
+                Err(other) => panic!("append of {offset}: {other:?}"),
+            }
+        }
+        // The log goes on from the new head.
+        let next = appender.append().await.expect("appends again");
+        assert_eq!(next.offset, to, "from the new head");
+        check_range(&log, log.first_offset(), log.head()).await;
+    }
+    log.close().await.expect("closes");
 }

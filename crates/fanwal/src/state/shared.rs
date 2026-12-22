@@ -67,6 +67,9 @@ pub(crate) struct State {
     pub(crate) ended_heads: Vec<u64>,
     /// A truncate is in progress; cursors wait for it.
     pub(crate) truncating: bool,
+    /// Truncates and resets called and not finished: appends made meanwhile
+    /// would be dropped by them, so they fail at once.
+    pub(crate) rewinds: usize,
     /// An automatic trim is in flight: its task or its command.
     pub(crate) auto_trim: bool,
     pub(crate) loading: HashMap<ChunkKey, Rc<LoadSlot>>,

@@ -160,6 +160,7 @@ impl Writer {
                         result
                     }
                 };
+                shared.state.borrow_mut().rewinds -= 1;
                 reply.send(result);
                 false
             }
