@@ -1,4 +1,5 @@
-//! The power goes out at every disk operation of one log operation in turn:
+//! The power goes out, or the disk fails (EIO, ENOSPC), at every disk
+//! operation of one log operation in turn:
 //! a reset, truncates (inside a segment, at a segment's start, below the
 //! first offset), a trim (with and without spare files to recycle), a
 //! close, and appends that roll segments over (V1 writing its index). Each
@@ -57,7 +58,13 @@ fn builder(settings: &Settings, dir: &Path, format: Format, acked: &Acked) -> Lo
 }
 
 /// A log in `dir` holding `[0, entries)`, durable.
-async fn prepare(settings: &Settings, dir: &Path, format: Format, entries: u64) -> (Log, Acked) {
+async fn prepare(
+    settings: &Settings,
+    dir: &Path,
+    format: Format,
+    entries: u64,
+    trim: u64,
+) -> (Log, Acked) {
     let acked = Acked(Rc::default());
     let log = builder(settings, dir, format, &acked)
         .open()
@@ -70,9 +77,7 @@ async fn prepare(settings: &Settings, dir: &Path, format: Format, entries: u64) 
         at = next;
     }
     // Some of it trimmed, so that the first offset isn't 0.
-    log.trim(compio_sim::rand::range(0..entries / 3))
-        .await
-        .expect("trims");
+    log.trim(trim).await.expect("trims");
     acked.0.set(entries.checked_sub(1));
     (log, acked)
 }
@@ -127,41 +132,128 @@ async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool) {
     check_range(log, now_first, now_head).await;
 }
 
-/// Cuts the power at each disk operation `op` makes on a log of `entries`
-/// entries, before and after it, and checks each reopening.
-async fn sweep(format: Format, recycle: bool, entries: u64, op: impl Fn(&Log) -> Op) {
+/// What happens at the n-th disk operation.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The power goes, before or after it.
+    Cut(CrashPoint),
+    /// It fails with this errno, and the disk goes on.
+    Fail(i32),
+}
+
+/// Every fault, for operations that should survive each.
+const FAULTS: [Fault; 4] = [
+    Fault::Cut(CrashPoint::Before),
+    Fault::Cut(CrashPoint::After),
+    Fault::Fail(libc::EIO),
+    Fault::Fail(libc::ENOSPC),
+];
+
+/// Brings each of `faults` at each disk operation `op` makes on a log of
+/// `entries` entries, and checks the log (still running, after a failed
+/// operation) and its reopening. `op` picks the operation from the log and
+/// a number drawn once per sweep.
+async fn sweep(
+    format: Format,
+    recycle: bool,
+    entries: u64,
+    faults: &[Fault],
+    op: impl Fn(&Log, u64) -> Op,
+) {
+    sweep_with(format, recycle, entries, faults, KnownBugs::default(), op).await;
+}
+
+/// The known bugs a sweep lets pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct KnownBugs {
+    /// An emptying truncate or reset that fails after removing every
+    /// segment leaves an empty directory, which reopens as a new log at 0
+    /// (`a_power_cut_in_reset_keeps_the_offsets`).
+    empty_directory: bool,
+    /// A truncate that fails after cutting the segment at the batch
+    /// holding its new head loses the entries of that batch below it
+    /// (`a_power_cut_in_truncate_keeps_the_entries_below_the_new_head`).
+    lost_kept_entries: bool,
+}
+
+impl KnownBugs {
+    /// Whether the log, `[now_first, now_head)` after `op` failed on
+    /// `[first, head)`, shows one of these bugs; its entries are still
+    /// checked.
+    fn seen(self, op: Op, first: u64, now_first: u64, now_head: u64, done: bool) -> bool {
+        let emptied = self.empty_directory && now_first == 0 && now_head == 0;
+        let cut = self.lost_kept_entries
+            && !done
+            && now_first == first
+            && matches!(op, Op::Truncate(at) if now_head < at);
+        emptied || cut
+    }
+}
+
+/// [`check`], letting `known` bugs pass.
+async fn check_known(log: &Log, first: u64, head: u64, op: Op, done: bool, known: KnownBugs) {
+    let (now_first, now_head) = (log.first_offset(), log.head());
+    if known.seen(op, first, now_first, now_head, done) {
+        check_range(log, now_first, now_head).await;
+    } else {
+        check(log, first, head, op, done).await;
+    }
+}
+
+async fn sweep_with(
+    format: Format,
+    recycle: bool,
+    entries: u64,
+    faults: &[Fault],
+    known: KnownBugs,
+    op: impl Fn(&Log, u64) -> Op,
+) {
     let settings = Settings::draw();
     RECYCLE.set(recycle);
     let disk = Disk::current();
+    let trim = compio_sim::rand::range(0..entries / 3);
+    let draw = compio_sim::rand::below(u64::MAX);
 
     // A dry run counts the operations.
     let sweep = SWEEPS.get() + 1;
     SWEEPS.set(sweep);
     let dir = PathBuf::from(format!("/count-{sweep}"));
-    let (log, _acked) = prepare(&settings, &dir, format, entries).await;
-    let op = op(&log);
+    let (log, _acked) = prepare(&settings, &dir, format, entries, trim).await;
     let filter = || OpFilter::any().under("/");
     let before = disk.ops(&filter());
-    run(&log, op).await.expect("the operation succeeds");
+    run(&log, op(&log, draw))
+        .await
+        .expect("the operation succeeds");
     let count = disk.ops(&filter()) - before;
     // Already closed after `Op::Close`.
     let _ = log.close().await;
 
     for nth in 1..=count + 1 {
-        for point in [CrashPoint::Before, CrashPoint::After] {
-            let dir = PathBuf::from(format!("/wal-{sweep}-{nth}-{point:?}"));
-            let (log, acked) = prepare(&settings, &dir, format, entries).await;
+        for fault in faults {
+            let dir = PathBuf::from(format!("/wal-{sweep}-{nth}-{fault:?}"));
+            let (log, acked) = prepare(&settings, &dir, format, entries, trim).await;
             let (first, head) = (log.first_offset(), log.head());
-            disk.crash_at(nth, point, OpFilter::any().under(&dir));
+            let op = op(&log, draw);
+            let filter = OpFilter::any().under(&dir);
+            match *fault {
+                Fault::Cut(point) => disk.crash_at(nth, point, filter),
+                Fault::Fail(errno) => disk.fail_at(nth, errno, filter),
+            }
             let done = run(&log, op).await.is_ok() && !disk.is_crashed();
             // Let the writer and its tasks see the failure.
             common::pause(50).await;
-            drop(log);
             disk.stop_failing();
-            if disk.is_crashed() {
-                disk.restart();
-            } else {
-                Disk::current().power_loss();
+            if let Fault::Fail(_) = fault
+                && !matches!(op, Op::Close)
+            {
+                // Still running, the log holds what the disk does.
+                check_known(&log, first, head, op, done, known).await;
+            }
+            drop(log);
+            match fault {
+                Fault::Cut(_) if disk.is_crashed() => disk.restart(),
+                Fault::Cut(_) => disk.power_loss(),
+                Fault::Fail(_) => {}
             }
             if let Op::Append(_) = op {
                 // The appends the run saw acknowledged: at least none.
@@ -171,9 +263,9 @@ async fn sweep(format: Format, recycle: bool, entries: u64, op: impl Fn(&Log) ->
                 .open()
                 .await
                 .unwrap_or_else(|error| {
-                    panic!("{op:?}, power cut {point:?} op {nth}: reopening: {error:?}")
+                    panic!("{op:?}, {fault:?} at op {nth}: reopening: {error:?}")
                 });
-            check(&log, first, head, op, done).await;
+            check_known(&log, first, head, op, done, known).await;
             log.close().await.expect("closes");
         }
     }
@@ -192,8 +284,8 @@ thread_local! {
 #[ignore = "bug: see a_power_cut_in_reset_keeps_the_offsets"]
 async fn power_cut_during_reset() {
     for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, |log| {
-            Op::Reset(compio_sim::rand::range(0..log.head() + 100))
+        sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
+            Op::Reset(draw % (log.head() + 100))
         })
         .await;
     }
@@ -203,8 +295,9 @@ async fn power_cut_during_reset() {
 #[ignore = "bug: see a_power_cut_in_truncate_keeps_the_entries_below_the_new_head"]
 async fn power_cut_during_truncate() {
     for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, |log| {
-            Op::Truncate(compio_sim::rand::range(log.first_offset() + 1..log.head()))
+        sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
+            let first = log.first_offset();
+            Op::Truncate(first + 1 + draw % (log.head() - first - 1))
         })
         .await;
     }
@@ -214,7 +307,7 @@ async fn power_cut_during_truncate() {
 #[ignore = "bug: emptying the log has the same gap as reset; see a_power_cut_in_reset_keeps_the_offsets"]
 async fn power_cut_during_truncate_below_the_first_offset() {
     for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, |log| {
+        sweep(format, true, ENTRIES, &FAULTS, |log, _| {
             log.first_offset()
                 .checked_sub(1)
                 .map_or(Op::Truncate(0), Op::Truncate)
@@ -226,8 +319,9 @@ async fn power_cut_during_truncate_below_the_first_offset() {
 #[compio_sim::test]
 async fn power_cut_during_trim() {
     for (format, recycle) in [(Format::V2, true), (Format::V2, false), (Format::V1, false)] {
-        sweep(format, recycle, ENTRIES, |log| {
-            Op::Trim(compio_sim::rand::range(log.first_offset()..log.head() + 1))
+        sweep(format, recycle, ENTRIES, &FAULTS, |log, draw| {
+            let first = log.first_offset();
+            Op::Trim(first + draw % (log.head() - first + 1))
         })
         .await;
     }
@@ -236,14 +330,14 @@ async fn power_cut_during_trim() {
 #[compio_sim::test]
 async fn power_cut_during_close() {
     for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, |_| Op::Close).await;
+        sweep(format, true, ENTRIES, &FAULTS, |_, _| Op::Close).await;
     }
 }
 
 #[compio_sim::test]
 async fn power_cut_during_rollover() {
     for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, |_| Op::Append(400)).await;
+        sweep(format, true, ENTRIES, &FAULTS, |_, _| Op::Append(400)).await;
     }
 }
 
@@ -371,4 +465,86 @@ async fn a_power_cut_in_truncate_keeps_the_entries_below_the_new_head() {
         log.head()
     );
     check_range(&log, 0, log.head()).await;
+}
+
+/// Disk errors only, for the operations whose power cuts hit known bugs.
+const ERRORS: [Fault; 2] = [Fault::Fail(libc::EIO), Fault::Fail(libc::ENOSPC)];
+
+#[compio_sim::test]
+async fn disk_error_during_reset() {
+    for format in [Format::V2, Format::V1] {
+        sweep_with(
+            format,
+            true,
+            ENTRIES,
+            &ERRORS,
+            KnownBugs {
+                empty_directory: true,
+                ..KnownBugs::default()
+            },
+            |log, draw| Op::Reset(draw % (log.head() + 100)),
+        )
+        .await;
+    }
+}
+
+#[compio_sim::test]
+async fn disk_error_during_truncate() {
+    for format in [Format::V2, Format::V1] {
+        sweep_with(
+            format,
+            true,
+            ENTRIES,
+            &ERRORS,
+            KnownBugs {
+                lost_kept_entries: true,
+                ..KnownBugs::default()
+            },
+            |log, draw| {
+                let first = log.first_offset();
+                Op::Truncate(first + 1 + draw % (log.head() - first - 1))
+            },
+        )
+        .await;
+    }
+}
+
+#[compio_sim::test]
+async fn disk_error_during_truncate_below_the_first_offset() {
+    for format in [Format::V2, Format::V1] {
+        sweep_with(
+            format,
+            true,
+            ENTRIES,
+            &ERRORS,
+            KnownBugs {
+                empty_directory: true,
+                ..KnownBugs::default()
+            },
+            |log, _| {
+                log.first_offset()
+                    .checked_sub(1)
+                    .map_or(Op::Truncate(0), Op::Truncate)
+            },
+        )
+        .await;
+    }
+}
+
+#[compio_sim::test]
+async fn a_truncate_whose_removal_fails_keeps_the_segment_readable() {
+    let dir = Path::new("/wal");
+    let (log, _acked) = segments(dir, 3).await;
+    let (first, head) = (log.first_offset(), log.head());
+    // The truncate's first removal, of the newest segment, fails.
+    let disk = Disk::current();
+    disk.fail_at(
+        1,
+        libc::EIO,
+        OpFilter::any().under(dir).kinds([DiskOp::Unlink]),
+    );
+    assert!(log.truncate(first + 1).await.is_err(), "the removal failed");
+    assert_eq!(log.head(), head, "the truncate didn't happen");
+    // The log holds every segment the disk does: its entries still read.
+    check_range(&log, first, head).await;
 }
