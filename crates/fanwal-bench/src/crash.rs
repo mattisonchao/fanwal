@@ -131,7 +131,7 @@ pub(crate) fn child_command(args: &Args) -> Result<(), String> {
                         // Only this process appends, so the next offset is
                         // the one this append gets.
                         let offset = {
-                            let append = log.append(&entry(next_offset(&log), SIZE));
+                            let append = log.append(&entry(log.next_offset(), SIZE));
                             append.await
                         };
                         let Ok(appended) = offset else { break };
@@ -151,16 +151,4 @@ pub(crate) fn child_command(args: &Args) -> Result<(), String> {
             }
             Ok(())
         })
-}
-
-/// The offset the next append gets, kept per process.
-fn next_offset(log: &Log) -> u64 {
-    thread_local! {
-        static NEXT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    }
-    NEXT.with(|next| {
-        let offset = next.get().unwrap_or_else(|| log.head());
-        next.set(Some(offset + 1));
-        offset
-    })
 }

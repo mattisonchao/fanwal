@@ -183,6 +183,13 @@ impl Log {
         self.shared.state.borrow().head
     }
 
+    /// The offset the next [`append`](Log::append) will get: the head plus
+    /// the entries appended and not yet durable.
+    #[must_use]
+    pub fn next_offset(&self) -> u64 {
+        self.shared.state.borrow().next_offset
+    }
+
     /// Writes the open batch, waits for it, and closes the log for every
     /// handle. Waiting cursors get `None`.
     ///

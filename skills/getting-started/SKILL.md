@@ -37,7 +37,7 @@ let appended = log.append(&encoded).await?;
 let offset = appended.offset;   // appended.checksum: the record's CRC in V1
 ```
 
-`append` copies the bytes into the open batch at once; the future resolves to an `Appended` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores (`None` in V2). Offsets are entry numbers in call order. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
+`append` copies the bytes into the open batch at once; the future resolves to an `Appended` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores (`None` in V2). Offsets are entry numbers in call order. `log.next_offset()` is the offset the next `append` gets; `log.head()` the next one to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
 
 ## Read
 

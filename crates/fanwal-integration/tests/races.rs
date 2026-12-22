@@ -155,8 +155,10 @@ async fn truncates_racing_appends_and_cursors() {
     let mut next = log.head();
     let mut acked = 0;
     for _ in 0..rounds {
+        assert_eq!(log.next_offset(), next, "the offset the next append gets");
         let append = |next: &mut u64| {
             let offset = *next;
+            assert_eq!(log.next_offset(), offset, "next_offset follows each append");
             *next += 1;
             (offset, log.append(&entry(offset)))
         };

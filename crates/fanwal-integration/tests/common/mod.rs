@@ -89,30 +89,21 @@ pub fn entry(offset: u64) -> Vec<u8> {
     bytes
 }
 
-/// Appends with the entry bytes of the offset each append gets.
-///
-/// `append` hands out offsets in call order, so a counter started at the
-/// log's head (with no appends in flight) knows the offset of each call.
+/// Appends with the entry bytes of the offset each append gets, which
+/// `Log::next_offset` tells.
 #[derive(Clone)]
 pub struct Appender {
     log: Log,
-    next: Rc<Cell<u64>>,
 }
 
 impl Appender {
-    /// An appender for a log with no appends in flight.
     pub fn new(log: &Log) -> Appender {
-        Appender {
-            log: log.clone(),
-            next: Rc::new(Cell::new(log.head())),
-        }
+        Appender { log: log.clone() }
     }
 
     /// Appends the next entry; the future resolves to its offset.
     pub fn append(&self) -> Append {
-        let offset = self.next.get();
-        self.next.set(offset + 1);
-        self.log.append(&entry(offset))
+        self.log.append(&entry(self.log.next_offset()))
     }
 }
 

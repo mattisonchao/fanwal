@@ -142,3 +142,24 @@ async fn debug_shows_where_the_log_is() {
         "its directory, I/O mode and offsets"
     );
 }
+
+#[compio::test]
+async fn next_offset_counts_the_appends_not_yet_durable() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    assert_eq!((log.head(), log.next_offset()), (0, 0), "an empty log");
+    let pending: Vec<_> = (0..3).map(|_| log.append(b"entry")).collect();
+    assert_eq!(log.head(), 0, "nothing durable yet");
+    assert_eq!(log.next_offset(), 3, "three appends taken");
+    let next = log.next_offset();
+    let appended = log.append(b"next").await.expect("appends");
+    assert_eq!(appended.offset, next, "the next append gets it");
+    for append in pending {
+        append.await.expect("appends");
+    }
+    assert_eq!((log.head(), log.next_offset()), (4, 4), "all durable");
+    log.truncate(2).await.expect("truncates");
+    assert_eq!(log.next_offset(), 2, "a truncate moves it back");
+    log.reset(100, 0).await.expect("resets");
+    assert_eq!(log.next_offset(), 100, "and a reset anywhere");
+}
