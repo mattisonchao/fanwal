@@ -1007,14 +1007,21 @@ impl Writer {
         new_head: u64,
     ) -> Result<(), Error> {
         let options = &shared.options;
-        let (reader, from) = {
+        let (reader, from, end) = {
             let state = shared.state.borrow();
             let info = state
                 .segments
                 .get(&base)
                 .expect("the segment holding the offset");
             let from = info.point_for(new_head).unwrap_or(IndexPoint::start(base));
-            (info.reader.clone(), from)
+            // Where its data ends: known once this process wrote it, else
+            // anywhere up to the segment's end.
+            let end = if info.written > 0 {
+                info.written
+            } else {
+                options.segment_size
+            };
+            (info.reader.clone(), from, end)
         };
         let reader = match reader {
             Some(reader) => reader,
@@ -1075,9 +1082,13 @@ impl Writer {
             state.head = cut.first_offset;
             state.next_offset = cut.first_offset;
         }
-        segment
-            .truncate(cut.position, end_marker_len(cut.position), last)
-            .await?;
+        // Every old byte after the cut is zeroed, not only the next header:
+        // a record written there again with the same bytes would otherwise
+        // chain on to the old records after it, and reopening would bring
+        // back entries the truncate dropped.
+        let old = usize::try_from(end.saturating_sub(cut.position)).expect("inside a segment");
+        let zeros = old.max(end_marker_len(cut.position));
+        segment.truncate(cut.position, zeros, last).await?;
         self.record = RecordWriter::resume(log_number(base), cut.position, cut.crc);
         self.format = Format::V2;
         self.reopen_at(shared, &segment, base, cut.position).await?;
