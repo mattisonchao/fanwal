@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use super::*;
 use crate::testing::{
     TestCommit, append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
 };
@@ -342,5 +343,56 @@ async fn closing_drops_a_trim_in_flight() {
     log.close().await.expect("closes");
     commit.hold(false);
     settle(&other).await;
+    assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
+}
+
+/// Waits until nothing but `weak` points at the log: its writer is gone.
+async fn gone(weak: &Weak<Shared>) {
+    for _ in 0..10_000 {
+        if weak.strong_count() == 0 {
+            return;
+        }
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the log was never dropped");
+}
+
+#[compio::test]
+async fn a_trim_for_a_log_that_is_gone_does_nothing() {
+    let dir = temp_dir();
+    let commit = TestCommit::new(dir.path());
+    commit.commit(u64::MAX - 1);
+    let log = builder(dir.path()).open().await.expect("opens");
+    let weak = Rc::downgrade(&shared(&log));
+    log.close().await.expect("closes");
+    gone(&weak).await;
+    run(weak, CommitSource::new(commit.clone()), 0).await;
+    assert_eq!(commit.asked(), 1, "the commit offset was asked");
+    assert!(commit.hooks().is_empty(), "but no hook ran");
+}
+
+#[compio::test]
+async fn a_trim_whose_log_goes_during_the_hook_stops() {
+    let dir = temp_dir();
+    let commit = TestCommit::new(dir.path());
+    commit.commit(u64::MAX - 1);
+    // No commit of its own: only the trim the test runs.
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..1000).await;
+    roll(&log).await;
+    let weak = Rc::downgrade(&shared(&log));
+    let generation = shared(&log).state.borrow().generation;
+    commit.hold(true);
+    let task = compio::runtime::spawn(run(
+        weak.clone(),
+        CommitSource::new(commit.clone()),
+        generation,
+    ));
+    hooked(&commit, 1).await;
+    let names = file_names(dir.path());
+    log.close().await.expect("closes");
+    gone(&weak).await;
+    commit.hold(false);
+    task.await.expect("the trim ends");
     assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
 }
