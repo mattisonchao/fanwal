@@ -225,3 +225,34 @@ fn the_general_checks_come_before_the_format_checks() {
         "the first problem is named"
     );
 }
+
+#[cfg(feature = "opentelemetry")]
+#[compio::test]
+async fn a_log_records_through_its_meter_provider() {
+    use opentelemetry::KeyValue;
+
+    use crate::testing::{append_all, builder, read_all, temp_dir};
+
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::default();
+    let dir = temp_dir();
+    let built = builder(dir.path())
+        .meter_provider(&provider)
+        .metric_attributes(&[KeyValue::new("shard", "7")]);
+    assert!(built.options.meter.is_some(), "the provider's meter");
+    assert_eq!(
+        built.options.metric_attributes,
+        [KeyValue::new("shard", "7")],
+        "the caller's attributes"
+    );
+    let log = built.open().await.expect("opens");
+    append_all(&log, 0..300).await;
+    read_all(&log, 0, 300).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path())
+        .meter_provider(&provider)
+        .open()
+        .await
+        .expect("reopens, recording its recovery");
+    read_all(&log, 0, 300).await;
+    log.close().await.expect("closes");
+}
