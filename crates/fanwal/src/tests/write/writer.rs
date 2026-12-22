@@ -901,3 +901,193 @@ async fn v1_trim_and_truncate_right_after_a_roll_over_leave_no_stray_index() {
     read_all(&log, second, last_sealed + 1).await;
     let _ = next;
 }
+
+/// Appends `[from, to)` ten entries at a time, so that batches hold a few
+/// entries each.
+async fn append_tens(log: &Log, from: u64, to: u64) {
+    let mut at = from;
+    while at < to {
+        let next = (at + 10).min(to);
+        append_all(log, at..next).await;
+        at = next;
+    }
+}
+
+#[compio::test]
+async fn truncates_into_a_segment_sealed_before_the_log_was_opened() {
+    // At a batch's start, and inside one.
+    for inside in [false, true] {
+        let dir = temp_dir();
+        let log = builder(dir.path()).open().await.expect("opens");
+        append_tens(&log, 0, 800).await;
+        log.close().await.expect("closes");
+        // Reopened, segment 0 is sealed and was neither read nor written.
+        let log = builder(dir.path()).open().await.expect("reopens");
+        assert!(bases(&log).len() > 2, "several segments");
+        let batches = v2_batches(&log, 0).await;
+        let target = batches[2].1 + u64::from(inside);
+        log.truncate(target).await.expect("truncates");
+        assert_eq!(log.head(), target, "the new head");
+        read_all(&log, 0, target).await;
+        append_tens(&log, target, target + 30).await;
+        log.close().await.expect("closes");
+        let log = builder(dir.path()).open().await.expect("reopens");
+        assert_eq!(
+            log.head(),
+            target + 30,
+            "the truncate and the appends after"
+        );
+        read_all(&log, 0, target + 30).await;
+    }
+}
+
+#[compio::test]
+async fn truncates_into_a_v1_segment_sealed_before_the_log_was_opened() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_tens(&log, 0, 600).await;
+    log.close().await.expect("closes");
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    assert!(bases(&log).len() > 1, "several segments");
+    log.truncate(5).await.expect("truncates");
+    assert_eq!(log.head(), 5, "the new head");
+    read_all(&log, 0, 5).await;
+    log.close().await.expect("closes");
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 5, "the truncate is durable");
+}
+
+#[compio::test]
+async fn a_v2_log_truncated_into_its_v1_segments_goes_on_in_v2() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_tens(&log, 0, 300).await;
+    log.close().await.expect("closes");
+    // Moved to V2: the V1 segments stay until trimmed.
+    let log = builder(dir.path()).open().await.expect("moves to V2");
+    log.truncate(5).await.expect("truncates");
+    assert_eq!(log.head(), 5, "the new head");
+    let segments: Vec<(u64, Format, bool)> = shared(&log)
+        .state
+        .borrow()
+        .segments
+        .iter()
+        .map(|(base, info)| (*base, info.format, info.active))
+        .collect();
+    assert_eq!(
+        segments,
+        [(0, Format::V1, false), (5, Format::V2, true)],
+        "the cut V1 segment is sealed, and V2 goes on at the head"
+    );
+    append_tens(&log, 5, 30).await;
+    read_all(&log, 0, 30).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 30, "all of it is durable");
+    read_all(&log, 0, 30).await;
+}
+
+/// Makes `dir` read-only, so that no file can be made, renamed or removed
+/// in it; `false` when that has no effect (as for root), and the test
+/// should end.
+#[cfg(unix)]
+fn read_only(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let probe = dir.join("probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        std::fs::remove_file(&probe).expect("removes the probe");
+        writable(dir);
+        return false;
+    }
+    true
+}
+
+/// Undoes [`read_only`].
+#[cfg(unix)]
+fn writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    if !read_only(dir.path()) {
+        return;
+    }
+    // Appends until one needs a new segment, which can't be made.
+    let mut offset = 20;
+    let failed = loop {
+        match log.append(&entry(offset)).await {
+            Ok(_) => offset += 1,
+            Err(error) => break error,
+        }
+        assert!(offset < 10_000, "a roll-over came");
+    };
+    assert!(
+        matches!(failed, Error::Io(_) | Error::Failed),
+        "the append fails: {failed:?}"
+    );
+    let head = log.head();
+    assert!(head >= offset, "what was acknowledged is in the log");
+    assert!(
+        matches!(log.append(b"late").await, Err(Error::Failed)),
+        "a failed log takes no appends"
+    );
+    assert!(
+        matches!(log.truncate(1).await, Err(Error::Failed)),
+        "nor truncates"
+    );
+    assert!(
+        matches!(log.reset(1, 0).await, Err(Error::Failed)),
+        "nor resets"
+    );
+    assert!(matches!(log.trim(1).await, Err(Error::Failed)), "nor trims");
+    read_all(&log, 0, head).await;
+    log.close().await.expect("a failed log closes");
+    writable(dir.path());
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert!(log.head() >= head, "every acknowledged entry is there");
+    read_all(&log, 0, head).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn an_automatic_trim_that_cant_remove_its_segments_leaves_them() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let mut head = 0;
+    while bases(&log).len() < 2 {
+        append_tens(&log, head, head + 50).await;
+        head += 50;
+    }
+    if !read_only(dir.path()) {
+        return;
+    }
+    // What the trimmer task queues once the hook has run.
+    let shared = shared(&log);
+    {
+        let mut state = shared.state.borrow_mut();
+        let generation = state.generation;
+        state.commands.push_back(Command::AutoTrim {
+            before: head,
+            generation,
+        });
+    }
+    shared.work.notify();
+    // The writer runs it, and fails to remove the sealed segment.
+    for _ in 0..50 {
+        compio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    writable(dir.path());
+    assert_eq!(log.first_offset(), 0, "the segment stays in the log");
+    read_all(&log, 0, head).await;
+    log.trim(head).await.expect("a later trim removes it");
+    assert!(log.first_offset() > 0, "trimmed");
+}
