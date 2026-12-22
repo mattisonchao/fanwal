@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::future::Future;
 use std::path::Path;
 use std::pin::pin;
@@ -8,8 +7,8 @@ use fanwal_codec::v1::Step as V1Step;
 
 use super::*;
 use crate::testing::{
-    CHUNK, SEGMENT, append_all, builder, file_names, read_all, shared, temp_dir, v1_builder,
-    v1_path, v2_path,
+    CHUNK, SEGMENT, TestCommit, append_all, builder, file_names, read_all, shared, temp_dir,
+    v1_builder, v1_path, v2_path,
 };
 
 /// The bases of the log's segments, with whether each is V1 and active.
@@ -271,31 +270,24 @@ async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
     let log = v1_builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
     drop(log);
-    let asked = Rc::new(Cell::new(0));
-    let counted = asked.clone();
+    let commit = TestCommit::new(dir.path());
+    commit.commit(3);
     let log = v1_builder(dir.path())
-        .commit_offset(move || {
-            counted.set(counted.get() + 1);
-            Some(3)
-        })
+        .commit(commit.clone())
         .open()
         .await
         .expect("reopens");
-    assert_eq!(asked.get(), 0, "a clean tail needs no answer");
+    assert_eq!(commit.asked(), 0, "a clean tail needs no answer");
     drop(log);
 
     let dir = temp_dir();
     damaged_v1_tail(dir.path()).await;
-    let counted = asked.clone();
     let log = v1_builder(dir.path())
-        .commit_offset(move || {
-            counted.set(counted.get() + 1);
-            Some(3)
-        })
+        .commit(commit.clone())
         .open()
         .await
         .expect("a damaged record past the commit offset is discarded");
-    assert_eq!(asked.get(), 1, "asked once, at the damaged record");
+    assert_eq!(commit.asked(), 1, "asked once, at the damaged record");
     assert_eq!(log.head(), 9, "the damaged record and after are gone");
 }
 
@@ -308,18 +300,18 @@ async fn a_damaged_v1_tail_at_or_below_the_commit_offset_fails_the_open() {
         matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
         "without a commit offset nothing may be discarded: {opened:?}"
     );
+    let commit = TestCommit::new(dir.path());
     for committed in [9, 10] {
-        let opened = v1_builder(dir.path())
-            .commit_offset(move || Some(committed))
-            .open()
-            .await;
+        commit.commit(committed);
+        let opened = v1_builder(dir.path()).commit(commit.clone()).open().await;
         assert!(
             matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
             "record 9 is committed at {committed}: {opened:?}"
         );
     }
+    commit.commit(None);
     let log = v1_builder(dir.path())
-        .commit_offset(|| None)
+        .commit(commit)
         .open()
         .await
         .expect("with nothing committed the tail goes");
@@ -332,12 +324,14 @@ async fn a_v2_tail_is_recovered_without_asking() {
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
     drop(log);
+    let commit = TestCommit::new(dir.path());
     let log = builder(dir.path())
-        .commit_offset(|| panic!("V2 never asks for the commit offset"))
+        .commit(commit.clone())
         .open()
         .await
         .expect("reopens");
     assert_eq!(log.head(), 10, "every entry");
+    assert_eq!(commit.asked(), 0, "V2 never asks for the commit offset");
 }
 
 #[compio::test]

@@ -1,6 +1,7 @@
 //! A process that appends is killed at random moments and restarted; every
 //! append it saw acknowledged must be there after each restart. The log
-//! writes V2, V1, or V1 and then V2 from a later boot on.
+//! writes V2, V1, or V1 and then V2 from a later boot on, and trims itself
+//! up to the last acknowledged offset as it goes.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -12,7 +13,7 @@ use std::rc::Rc;
 use compio_sim::process;
 use fanwal::Format;
 
-use common::{Appender, Settings, check_range, pause};
+use common::{Appender, Settings, SimCommit, check_range, pause};
 
 /// What the test keeps across the process's lives: the highest offset any
 /// incarnation saw acknowledged, the number of the last boot, and the last
@@ -45,12 +46,14 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
         Formats::V1ToV2(_) => Format::V2,
     };
     // A damaged record past the last acknowledged entry is a write the
-    // crash cut short: V1 discards it only past the commit offset.
+    // crash cut short: V1 discards it only past the commit offset. The log
+    // also trims itself up to it, with a hook that is slow and sometimes
+    // fails, so crashes land in the middle of automatic trims.
     let committed = seen.clone();
     let log = settings
         .builder(Path::new("/wal"))
         .format(format)
-        .commit_offset(move || committed.acked.get())
+        .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
         .open()
         .await
         .expect("the log opens after a crash");

@@ -11,9 +11,11 @@ use fanwal_segment::{
 
 use crate::error::Error;
 use crate::log::Format;
+use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::Signal;
 use crate::state::{Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::write::trimmer;
 
 /// The log's one writer: it owns the segment being written and runs every
 /// change to the files, in order.
@@ -117,6 +119,7 @@ impl Writer {
                                 reply.send(Err(Error::Closed));
                             }
                             Command::Close { reply, .. } => reply.send(Err(Error::Closed)),
+                            Command::AutoTrim { .. } => {}
                         }
                     }
                 }
@@ -171,12 +174,28 @@ impl Writer {
                         let result = self.trim(shared, before).await;
                         shared.files_changed();
                         if result.is_ok() {
-                            shared.metrics.trimmed();
+                            shared.metrics.trimmed(Trigger::Manual);
                         }
                         result
                     }
                 };
                 reply.send(result);
+                false
+            }
+            Command::AutoTrim { before, generation } => {
+                let current = {
+                    let state = shared.state.borrow();
+                    state.status == Status::Open && state.generation == generation
+                };
+                if current {
+                    let result = self.trim(shared, before).await;
+                    shared.files_changed();
+                    match result {
+                        Ok(()) => shared.metrics.trimmed(Trigger::Auto),
+                        Err(error) => shared.metrics.auto_trim_failed(&error),
+                    }
+                }
+                shared.state.borrow_mut().auto_trim = false;
                 false
             }
         }
@@ -487,11 +506,15 @@ impl Writer {
         Ok(())
     }
 
-    /// Seals the segment being written and starts a new one at `base`.
+    /// Seals the segment being written and starts a new one at `base`; the
+    /// sealed segment may start an automatic trim.
     async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
         self.seal_active(shared).await?;
         let result = self.start_segment(shared, base).await;
         shared.files_changed();
+        if result.is_ok() {
+            trimmer::segment_sealed(shared);
+        }
         result
     }
 
@@ -875,8 +898,11 @@ impl Writer {
         Ok(())
     }
 
-    /// Deletes the sealed segments whose entries are all below `before`. A
-    /// V1 segment's index goes first; V1 files are never kept as spares.
+    /// Deletes the sealed segments whose entries are all below `before`, in
+    /// order. A V1 segment's index goes first; V1 files are never kept as
+    /// spares. A segment whose file can't be removed goes back into the log,
+    /// and the trim stops there: a later trim removes it before the segments
+    /// after it, so the files on disk never have a hole.
     async fn trim(&mut self, shared: &Rc<Shared>, before: u64) -> Result<(), Error> {
         let victims: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
@@ -899,30 +925,52 @@ impl Writer {
             // The segment and the first offset change together, before any
             // await: a cursor that reads in between must never be told to
             // go back to an offset whose segment is already gone.
-            let keep = {
+            let (info, keep) = {
                 let mut state = shared.state.borrow_mut();
-                state.segments.remove(base);
+                let info = state.segments.remove(base).expect("a listed segment");
                 state.first_offset = *state
                     .segments
                     .keys()
                     .next()
                     .expect("the segment being written is never trimmed");
-                *format == Format::V2 && state.spares.len() < shared.options.recycle_segments
+                let keep =
+                    *format == Format::V2 && state.spares.len() < shared.options.recycle_segments;
+                (info, keep)
             };
             shared.cache.borrow_mut().remove_segment(*base);
-            let path = format.segment_path(&shared.dir, *base);
-            if *format == Format::V1 {
-                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
-            }
-            if keep {
-                compio::fs::rename(&path, spare_path(&shared.dir, *base)).await?;
-                shared.state.borrow_mut().spares.push(*base);
-            } else {
-                compio::fs::remove_file(&path).await?;
+            if let Err(error) = self.remove_trimmed(shared, *base, *format, keep).await {
+                let mut state = shared.state.borrow_mut();
+                state.segments.insert(*base, info);
+                state.first_offset = *base;
+                drop(state);
+                shared.head.notify();
+                return Err(error);
             }
         }
         self.sync_dir(shared).await?;
         shared.head.notify();
+        Ok(())
+    }
+
+    /// Removes the files of the trimmed segment with `base`, keeping the
+    /// segment file as a spare when `keep`.
+    async fn remove_trimmed(
+        &self,
+        shared: &Rc<Shared>,
+        base: u64,
+        format: Format,
+        keep: bool,
+    ) -> Result<(), Error> {
+        let path = format.segment_path(&shared.dir, base);
+        if format == Format::V1 {
+            remove_file_if_exists(&v1_index_path(&shared.dir, base)).await?;
+        }
+        if keep {
+            compio::fs::rename(&path, spare_path(&shared.dir, base)).await?;
+            shared.state.borrow_mut().spares.push(base);
+        } else {
+            compio::fs::remove_file(&path).await?;
+        }
         Ok(())
     }
 }

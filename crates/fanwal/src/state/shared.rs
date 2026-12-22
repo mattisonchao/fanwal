@@ -30,6 +30,9 @@ pub(crate) struct Shared {
     pub(crate) work: Rc<Signal>,
     /// The writer coroutine; dropping it with the last handle stops it.
     pub(crate) task: RefCell<Option<JoinHandle<()>>>,
+    /// The last automatic trim's task; dropping it with the last handle
+    /// stops one still in flight.
+    pub(crate) trimmer: RefCell<Option<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,14 +56,16 @@ pub(crate) struct State {
     /// Base offsets of the spare files kept for reuse.
     pub(crate) spares: Vec<u64>,
     pub(crate) commands: VecDeque<Command>,
-    /// Bumped by each truncate; appends and cursors from an older generation
-    /// check what changed.
+    /// Bumped by each truncate and reset; appends, cursors and automatic
+    /// trims from an older generation check what changed.
     pub(crate) generation: u64,
     /// For each ended generation, the head when it ended: every offset below
     /// it was durable.
     pub(crate) ended_heads: Vec<u64>,
     /// A truncate is in progress; cursors wait for it.
     pub(crate) truncating: bool,
+    /// An automatic trim is in flight: its task or its command.
+    pub(crate) auto_trim: bool,
     pub(crate) loading: HashMap<ChunkKey, Rc<LoadSlot>>,
 }
 
@@ -71,6 +76,23 @@ impl State {
             .range(base.saturating_add(1)..)
             .next()
             .map(|(base, _)| *base)
+    }
+
+    /// Where a trim of the sealed segments wholly below `before` leaves the
+    /// first offset: the base of the first segment it keeps. `None` when it
+    /// would trim nothing.
+    pub(crate) fn trim_point(&self, before: u64) -> Option<u64> {
+        let mut point = None;
+        for (base, info) in &self.segments {
+            if info.active {
+                break;
+            }
+            match self.next_segment(*base) {
+                Some(next) if next <= before => point = Some(next),
+                _ => break,
+            }
+        }
+        point
     }
 }
 
@@ -166,6 +188,12 @@ pub(crate) enum Command {
         reply: Rc<Reply<Result<(), Error>>>,
     },
     Trim(u64, Rc<Reply<Result<(), Error>>>),
+    /// An automatic trim below `before`, whose hook has run: skipped if the
+    /// log is no longer at `generation`.
+    AutoTrim {
+        before: u64,
+        generation: u64,
+    },
     Close {
         delete: bool,
         reply: Rc<Reply<Result<(), Error>>>,

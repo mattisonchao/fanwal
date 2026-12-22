@@ -1,7 +1,5 @@
 use std::cell::Cell;
-use std::future::poll_fn;
 use std::path::Path;
-use std::task::Poll;
 
 use fanwal_codec::v1::Step as V1Step;
 
@@ -9,7 +7,7 @@ use super::*;
 use crate::Log;
 use crate::testing::{
     CHUNK, SEGMENT, append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
-    v1_path, v2_path,
+    v1_path, v2_path, yield_now,
 };
 
 /// The batches in the V2 segment with `base`: each one's start and its
@@ -54,22 +52,6 @@ fn bases(log: &Log) -> Vec<u64> {
         .keys()
         .copied()
         .collect()
-}
-
-/// Returns `Pending` once, waking the task at once: lets every other ready
-/// task run.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 #[compio::test]
@@ -592,4 +574,45 @@ async fn delete_removes_the_directory() {
     append_all(&log, 0..800).await;
     log.delete().await.expect("deletes");
     assert!(!Path::new(&path).exists(), "the directory is gone");
+}
+
+#[compio::test]
+async fn a_segment_whose_file_cant_be_removed_stays_in_the_log() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .recycle_segments(0)
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..1500).await;
+    let before = bases(&log);
+    assert!(before.len() >= 3, "segments to trim: {before:?}");
+    let names = file_names(dir.path());
+
+    // A read-only directory: no file in it can be removed.
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(dir.path(), mode(0o555)).expect("read-only");
+    let trimmed = log.trim(u64::MAX).await;
+    std::fs::set_permissions(dir.path(), mode(0o755)).expect("writable");
+    assert!(
+        matches!(trimmed, Err(Error::Io(_))),
+        "the trim fails: {trimmed:?}"
+    );
+    assert_eq!(
+        bases(&log),
+        before,
+        "the segment is back, with those after it"
+    );
+    assert_eq!(log.first_offset(), 0, "and the first offset");
+    assert_eq!(file_names(dir.path()), names, "no file went");
+    read_all(&log, 0, 1500).await;
+
+    log.trim(u64::MAX).await.expect("trims once it can");
+    assert_eq!(
+        bases(&log),
+        before[before.len() - 1..],
+        "all sealed segments go"
+    );
 }

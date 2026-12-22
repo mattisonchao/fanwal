@@ -3,7 +3,8 @@ use crate::metrics::defs::{
     APPEND_BATCH_ENTRIES, APPEND_BYTES, APPEND_DURATION, APPEND_ENTRIES, APPEND_ERRORS,
     CACHE_LIMIT, CACHE_LOOKUPS, CACHE_PREFETCHES, CACHE_RESULT, CURSOR_LAG, CURSOR_READ_BYTES,
     CURSOR_READ_ENTRIES, CURSORS_OPEN, DIRECTION, DISK_IO, DISK_OPERATIONS, DISK_SIZE,
-    DISK_SYNC_DURATION, DISK_WRITE_DURATION, RECOVERY_DURATION, SEGMENTS, TRIMS, TRUNCATES,
+    DISK_SYNC_DURATION, DISK_WRITE_DURATION, ERROR_TYPE, RECOVERY_DURATION, SEGMENTS, TRIM_ERRORS,
+    TRIM_TRIGGER, TRIMS, TRUNCATES,
 };
 use crate::metrics::errors::Errors;
 use crate::metrics::{Amount, Counter, Histogram, Latency, Meter};
@@ -31,7 +32,10 @@ pub(crate) struct LogMetrics {
     cache_hits: Counter,
     cache_misses: Counter,
     cache_prefetches: Counter,
-    trims: Counter,
+    manual_trims: Counter,
+    auto_trims: Counter,
+    auto_trim_errors: Errors,
+    before_trim_errors: Counter,
     truncates: Counter,
     pub(crate) recovery_duration: Latency,
 }
@@ -61,7 +65,10 @@ impl LogMetrics {
             cache_hits: meter.counter(&CACHE_LOOKUPS, &[(CACHE_RESULT, "hit")]),
             cache_misses: meter.counter(&CACHE_LOOKUPS, &[(CACHE_RESULT, "miss")]),
             cache_prefetches: meter.counter(&CACHE_PREFETCHES, &[]),
-            trims: meter.counter(&TRIMS, &[]),
+            manual_trims: meter.counter(&TRIMS, &[(TRIM_TRIGGER, "manual")]),
+            auto_trims: meter.counter(&TRIMS, &[(TRIM_TRIGGER, "auto")]),
+            auto_trim_errors: Errors::new(meter, &TRIM_ERRORS),
+            before_trim_errors: meter.counter(&TRIM_ERRORS, &[(ERROR_TYPE, "before_trim")]),
             truncates: meter.counter(&TRUNCATES, &[]),
             recovery_duration: meter.latency(&RECOVERY_DURATION),
         }
@@ -128,8 +135,22 @@ impl LogMetrics {
         self.cache_prefetches.add(1);
     }
 
-    pub(crate) fn trimmed(&self) {
-        self.trims.add(1);
+    /// A trim started by `trigger` succeeded.
+    pub(crate) fn trimmed(&self, trigger: Trigger) {
+        match trigger {
+            Trigger::Manual => self.manual_trims.add(1),
+            Trigger::Auto => self.auto_trims.add(1),
+        }
+    }
+
+    /// An automatic trim failed with `error` while removing files.
+    pub(crate) fn auto_trim_failed(&self, error: &Error) {
+        self.auto_trim_errors.count(error);
+    }
+
+    /// The application's `before_trim` failed: an automatic trim skipped.
+    pub(crate) fn before_trim_failed(&self) {
+        self.before_trim_errors.add(1);
     }
 
     pub(crate) fn truncated(&self) {
@@ -143,6 +164,15 @@ impl LogMetrics {
         self.segments.set(0);
         self.cache_limit.set(0);
     }
+}
+
+/// What started a trim, the `fanwal.trim.trigger` of `fanwal.trims`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// `Log::trim`.
+    Manual,
+    /// A sealed segment, with a `Commit`.
+    Auto,
 }
 
 /// The bytes and requests of one direction of I/O.

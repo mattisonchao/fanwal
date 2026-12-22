@@ -200,6 +200,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             generation: 0,
             ended_heads: Vec::new(),
             truncating: false,
+            auto_trim: false,
             loading: HashMap::new(),
         }),
         cache: RefCell::new(cache),
@@ -207,6 +208,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         head: Rc::new(Signal::new()),
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
+        trimmer: RefCell::new(None),
     });
     shared.files_changed();
     let writer = Writer::new(&shared, segment, resume, tail_chunk);

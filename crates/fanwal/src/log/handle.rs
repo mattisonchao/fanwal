@@ -150,9 +150,15 @@ impl Log {
     /// never deleted. Cursors below the new first offset get
     /// [`Error::Trimmed`] on their next read.
     ///
+    /// The log trims only when asked, unless it was given a
+    /// [`Commit`](crate::Commit) ([`LogBuilder::commit`]): then it also
+    /// trims itself up to the commit offset each time a segment is sealed.
+    /// Calling `trim` works either way.
+    ///
     /// # Errors
     ///
-    /// [`Error::Failed`], [`Error::Closed`], or [`Error::Io`].
+    /// [`Error::Failed`], [`Error::Closed`], or [`Error::Io`]; a segment
+    /// whose file can't be removed stays in the log, with the ones after it.
     pub async fn trim(&self, before: u64) -> Result<(), Error> {
         self.command(|reply| Command::Trim(before, reply)).await
     }

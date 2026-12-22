@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use fanwal::{Error, Format, Log, LogBuilder};
 use fanwal_codec::v1;
 
-use common::{CHUNK, Settings, exists, file_names, read_file, remove_file, write_file};
+use common::{CHUNK, Fixed, Settings, exists, file_names, read_file, remove_file, write_file};
 
 const DIR: &str = "/wal";
 
@@ -327,10 +327,7 @@ async fn v1_bad_tail_without_commit_offset_is_an_error() {
         "a damaged tail with nothing to say it wasn't committed"
     );
     // At or below the commit offset it is an error too.
-    let opened = builder(&settings, dir)
-        .commit_offset(|| Some(9))
-        .open()
-        .await;
+    let opened = builder(&settings, dir).commit(Fixed(Some(9))).open().await;
     assert!(
         matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
         "a damaged committed record"
@@ -343,7 +340,7 @@ async fn v1_bad_tail_past_commit_offset_is_discarded_and_zeroed() {
     let settings = Settings::draw();
     let end = damaged_tail(&settings, dir).await;
     let log = builder(&settings, dir)
-        .commit_offset(|| Some(8))
+        .commit(Fixed(Some(8)))
         .open()
         .await
         .expect("opens, discarding the tail");

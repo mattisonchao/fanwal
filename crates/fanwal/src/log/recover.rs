@@ -190,9 +190,13 @@ pub(crate) async fn recover_v1(
                 V1Scan::End => break,
                 V1Scan::Bad => {
                     let offset = scanner.offset();
-                    let discard = options.commit_offset.as_ref().is_some_and(|commit| {
-                        commit.get().is_none_or(|committed| offset > committed)
-                    });
+                    let discard = match &options.commit {
+                        Some(commit) => commit
+                            .offset()
+                            .await
+                            .is_none_or(|committed| offset > committed),
+                        None => false,
+                    };
                     if !discard {
                         return Err(Error::Corrupt {
                             segment: base,

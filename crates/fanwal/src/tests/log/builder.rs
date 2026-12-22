@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use super::*;
+use crate::testing::TestCommit;
 
 const CHUNK: usize = 32 << 10;
 const SEGMENT: u64 = 4 * CHUNK as u64;
@@ -41,8 +44,10 @@ fn the_defaults_are_valid() {
     );
 }
 
-#[test]
-fn the_builder_sets_each_option() {
+#[compio::test]
+async fn the_builder_sets_each_option() {
+    let commit = TestCommit::new(Path::new("/somewhere"));
+    commit.commit(8);
     let built = Log::builder("/somewhere")
         .memory_limit(1)
         .max_entry_size(2)
@@ -54,7 +59,7 @@ fn the_builder_sets_each_option() {
         .io_mode(IoMode::Buffered)
         .sync(false)
         .format(Format::V1)
-        .commit_offset(|| Some(8));
+        .commit(commit.clone());
     let options = &built.options;
     assert_eq!(built.dir, PathBuf::from("/somewhere"), "the directory");
     assert_eq!(
@@ -73,8 +78,13 @@ fn the_builder_sets_each_option() {
     assert_eq!(options.io_mode, IoMode::Buffered, "the I/O mode");
     assert!(!options.sync, "sync off");
     assert_eq!(options.format, Format::V1, "the format");
-    let commit = options.commit_offset.as_ref().expect("a commit offset");
-    assert_eq!(commit.get(), Some(8), "the caller's commit offset");
+    let source = options.commit.as_ref().expect("a commit");
+    assert_eq!(
+        source.offset().await,
+        Some(8),
+        "the application's commit offset"
+    );
+    assert_eq!(commit.asked(), 1, "asked through the log's copy");
 }
 
 #[test]

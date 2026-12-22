@@ -12,8 +12,11 @@ pub(crate) const LOG: &str = "fanwal.log";
 pub(crate) const DIRECTION: &str = "disk.io.direction";
 /// Whether a cursor found its chunk cached, on `fanwal.cache.lookups`.
 pub(crate) const CACHE_RESULT: &str = "fanwal.cache.result";
-/// What went wrong, on `fanwal.append.errors`.
+/// What went wrong, on `fanwal.append.errors` and `fanwal.trim.errors`.
 pub(crate) const ERROR_TYPE: &str = "error.type";
+/// What started a trim, on `fanwal.trims`: `manual` (`Log::trim`) or `auto`
+/// (a sealed segment, with a `Commit`).
+pub(crate) const TRIM_TRIGGER: &str = "fanwal.trim.trigger";
 
 /// A metric's name, unit and description.
 #[cfg_attr(
@@ -134,7 +137,12 @@ pub(crate) const CACHE_EVICTIONS: Def = Def {
 pub(crate) const TRIMS: Def = Def {
     name: "fanwal.trims",
     unit: "{trim}",
-    description: "Trims that succeeded",
+    description: "Trims that succeeded, by what started them",
+};
+pub(crate) const TRIM_ERRORS: Def = Def {
+    name: "fanwal.trim.errors",
+    unit: "{error}",
+    description: "Automatic trims that failed, by what went wrong: before_trim, or the log's error",
 };
 pub(crate) const TRUNCATES: Def = Def {
     name: "fanwal.truncates",

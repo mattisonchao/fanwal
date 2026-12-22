@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 
 use fanwal_codec::{BATCH_HEADER_SIZE, BLOCK_SIZE, RecordWriter};
@@ -7,7 +6,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{CommitOffset, Format};
+use crate::log::{Commit, CommitSource, Format};
 
 /// The settings of a log.
 #[derive(Clone, Debug)]
@@ -28,7 +27,7 @@ pub(crate) struct Options {
     #[cfg(feature = "opentelemetry")]
     pub(crate) metric_attributes: Vec<opentelemetry::KeyValue>,
     pub(crate) format: Format,
-    pub(crate) commit_offset: Option<CommitOffset>,
+    pub(crate) commit: Option<CommitSource>,
 }
 
 impl Default for Options {
@@ -48,7 +47,7 @@ impl Default for Options {
             #[cfg(feature = "opentelemetry")]
             metric_attributes: Vec::new(),
             format: Format::V2,
-            commit_offset: None,
+            commit: None,
         }
     }
 }
@@ -272,14 +271,21 @@ impl LogBuilder {
         self
     }
 
-    /// The caller's commit offset (`None` when nothing is committed), asked
-    /// for once when the V1 segment being written is recovered. A damaged
-    /// record there whose offset is past the commit offset is discarded with
-    /// everything after it; without this, or at or below the commit offset,
-    /// it fails the open with [`Error::Corrupt`]. V2 discards a damaged tail
-    /// in any case.
-    pub fn commit_offset(mut self, offset: impl Fn() -> Option<u64> + 'static) -> LogBuilder {
-        self.options.commit_offset = Some(CommitOffset(Rc::new(offset)));
+    /// The application's [`Commit`]: how far it has committed the log, and
+    /// what it does before committed entries are trimmed. Default none.
+    ///
+    /// With one, the log trims itself each time a segment is sealed: it
+    /// deletes the sealed segments whose entries are all at or below the
+    /// commit offset, after [`Commit::before_trim`] succeeds (see
+    /// [`Commit`]). Without one, only [`Log::trim`] trims.
+    ///
+    /// The commit offset is also asked once when the V1 segment being
+    /// written is recovered: a damaged record there whose offset is past the
+    /// commit offset is discarded with everything after it; without a
+    /// `Commit`, or at or below the commit offset, it fails the open with
+    /// [`Error::Corrupt`]. V2 discards a damaged tail in any case.
+    pub fn commit<C: Commit + 'static>(mut self, commit: C) -> LogBuilder {
+        self.options.commit = Some(CommitSource::new(commit));
         self
     }
 
@@ -291,7 +297,7 @@ impl LogBuilder {
     /// - [`Error::NoRuntime`] outside a compio runtime.
     /// - [`Error::InvalidOption`] for settings that can't work.
     /// - [`Error::Corrupt`] when the data is damaged other than at its tail
-    ///   (in V1, see [`commit_offset`](LogBuilder::commit_offset)).
+    ///   (in V1, see [`commit`](LogBuilder::commit)).
     /// - [`Error::UnsupportedFormat`] for segments of the format before V1.
     /// - [`Error::Io`] when the file system fails.
     pub async fn open(self) -> Result<Log, Error> {

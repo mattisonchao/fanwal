@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use super::*;
 
 #[test]
@@ -26,20 +24,4 @@ fn a_v1_file_is_one_byte_past_its_segment() {
 #[test]
 fn v2_is_the_default() {
     assert_eq!(Format::default(), Format::V2, "new logs write V2");
-}
-
-#[test]
-fn the_commit_offset_is_asked_each_time() {
-    let asked = Rc::new(Cell::new(0));
-    let commit = {
-        let asked = asked.clone();
-        CommitOffset(Rc::new(move || {
-            asked.set(asked.get() + 1);
-            (asked.get() > 1).then_some(asked.get())
-        }))
-    };
-    assert_eq!(commit.get(), None, "nothing committed yet");
-    assert_eq!(commit.get(), Some(2), "the caller's current answer");
-    assert_eq!(asked.get(), 2, "one call per get");
-    assert_eq!(format!("{commit:?}"), "CommitOffset", "no closure to show");
 }

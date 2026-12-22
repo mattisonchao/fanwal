@@ -4,12 +4,13 @@
 #![allow(dead_code, reason = "each test binary uses part of it")]
 
 use std::cell::Cell;
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fanwal::{Append, IoMode, Log, LogBuilder};
+use fanwal::{Append, Commit, IoMode, Log, LogBuilder};
 
 /// The smallest sizes that are valid, so that a short run rolls segments
 /// over, evicts chunks and splits records across blocks.
@@ -227,4 +228,64 @@ pub async fn remove_file(path: &Path) {
     compio::fs::remove_file(path)
         .await
         .expect("the file is removed");
+}
+
+/// A commit offset that never changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Fixed(pub Option<u64>);
+
+impl Commit for Fixed {
+    async fn commit_offset(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// A [`Commit`] whose offset `offset` says, answered after a random pause,
+/// and whose `before_trim` takes a random time below `hook_ms` and fails
+/// with the chance `fail`. It counts the hook's calls and failures.
+pub struct SimCommit<F> {
+    offset: F,
+    hook_ms: u64,
+    fail: f64,
+    hooks: Rc<Cell<u64>>,
+    failures: Rc<Cell<u64>>,
+}
+
+impl<F: Fn() -> Option<u64>> SimCommit<F> {
+    pub fn new(offset: F, hook_ms: u64, fail: f64) -> SimCommit<F> {
+        SimCommit {
+            offset,
+            hook_ms,
+            fail,
+            hooks: Rc::default(),
+            failures: Rc::default(),
+        }
+    }
+
+    /// The hook's calls, then its failures, as they go on.
+    pub fn counts(&self) -> (Rc<Cell<u64>>, Rc<Cell<u64>>) {
+        (self.hooks.clone(), self.failures.clone())
+    }
+}
+
+impl<F: Fn() -> Option<u64>> Commit for SimCommit<F> {
+    async fn commit_offset(&self) -> Option<u64> {
+        pause(2).await;
+        (self.offset)()
+    }
+
+    async fn before_trim(&self, offset: u64) -> io::Result<()> {
+        self.hooks.set(self.hooks.get() + 1);
+        let committed = (self.offset)();
+        assert!(
+            committed.is_some_and(|committed| offset <= committed),
+            "before_trim({offset}) is never past the commit offset {committed:?}"
+        );
+        pause(self.hook_ms).await;
+        if compio_sim::rand::chance(self.fail) {
+            self.failures.set(self.failures.get() + 1);
+            return Err(io::Error::other("the hook failed"));
+        }
+        Ok(())
+    }
 }

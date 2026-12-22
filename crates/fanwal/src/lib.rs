@@ -28,7 +28,8 @@
 //! #   break;
 //! }
 //!
-//! // Only the caller deletes.
+//! // Deletes the segments below by hand; with a `Commit` the log also
+//! // trims itself up to the commit offset (`LogBuilder::commit`).
 //! log.trim(offset).await?;
 //! # Ok(())
 //! # }
@@ -60,5 +61,5 @@ mod write;
 
 pub use error::Error;
 pub use fanwal_segment::IoMode;
-pub use log::{Append, Format, Log, LogBuilder};
+pub use log::{Append, Commit, Format, Log, LogBuilder};
 pub use read::{Cursor, Entry};

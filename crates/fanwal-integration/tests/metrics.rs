@@ -31,7 +31,7 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 
-use common::{CHUNK, Settings, append_all, entry, segment_files};
+use common::{CHUNK, Fixed, Settings, SimCommit, append_all, entry, pause, segment_files};
 
 const DIR: &str = "/wal";
 
@@ -310,6 +310,13 @@ async fn every_series_is_there_once_the_log_opens() {
             "no {kind} errors yet"
         );
     }
+    for kind in ERROR_TYPES.iter().copied().chain(["before_trim"]) {
+        assert_eq!(
+            get(&points, "fanwal.trim.errors", &[("error.type", kind)]),
+            0,
+            "no {kind} trim errors yet"
+        );
+    }
     for metric in [
         "fanwal.append.bytes",
         "fanwal.append.entries",
@@ -559,6 +566,20 @@ async fn trims_and_truncates_are_counted_with_the_files_they_leave() {
     log.trim(1500).await.expect("trims");
     let points = run.collect(DIR);
     assert_eq!(get(&points, "fanwal.trims", &[]), 1, "one trim");
+    assert_eq!(
+        get(
+            &points,
+            "fanwal.trims",
+            &[("fanwal.trim.trigger", "manual")]
+        ),
+        1,
+        "started by Log::trim"
+    );
+    assert_eq!(
+        get(&points, "fanwal.trims", &[("fanwal.trim.trigger", "auto")]),
+        0,
+        "none automatic"
+    );
     let (segments, spares) = files(dir).await;
     assert_eq!(spares, 1, "one spare kept");
     assert_eq!(get(&points, "fanwal.segments", &[]), segments, "segments");
@@ -682,5 +703,58 @@ async fn the_caller_adds_attributes_and_may_name_the_log() {
         5,
         "the caller's name does"
     );
+    log.close().await.expect("closes");
+}
+
+/// Waits until `name` with `with` reaches at least 1.
+async fn counted(run: &Run, name: &str, with: &[(&str, &str)]) -> Vec<Point> {
+    for _ in 0..1000 {
+        let points = run.collect(DIR);
+        if value(&points, name, with).is_some_and(|value| value > 0) {
+            return points;
+        }
+        pause(10).await;
+    }
+    panic!("{name} with {with:?} never counted");
+}
+
+#[compio_sim::test]
+async fn automatic_trims_are_counted_apart() {
+    let run = Run::new();
+    let log = run
+        .builder(Path::new(DIR), &[])
+        .commit(Fixed(Some(u64::MAX - 1)))
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..2000).await;
+    let points = counted(&run, "fanwal.trims", &[("fanwal.trim.trigger", "auto")]).await;
+    assert_eq!(
+        get(
+            &points,
+            "fanwal.trims",
+            &[("fanwal.trim.trigger", "manual")]
+        ),
+        0,
+        "no manual trim"
+    );
+    assert_eq!(get(&points, "fanwal.trim.errors", &[]), 0, "no error");
+    log.close().await.expect("closes");
+}
+
+#[compio_sim::test]
+async fn a_failed_before_trim_is_counted_and_skips_the_trim() {
+    let run = Run::new();
+    let log = run
+        .builder(Path::new(DIR), &[])
+        .commit(SimCommit::new(|| Some(u64::MAX - 1), 5, 1.0))
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..2000).await;
+    let points = counted(&run, "fanwal.trim.errors", &[("error.type", "before_trim")]).await;
+    assert_eq!(get(&points, "fanwal.trims", &[]), 0, "nothing trimmed");
+    assert_eq!(log.first_offset(), 0, "every segment kept");
+    log.append(&entry(2000)).await.expect("the log goes on");
     log.close().await.expect("closes");
 }

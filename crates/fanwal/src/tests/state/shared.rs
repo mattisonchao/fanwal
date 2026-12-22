@@ -25,6 +25,7 @@ fn state_with(bases: &[u64]) -> State {
         generation: 0,
         ended_heads: Vec::new(),
         truncating: false,
+        auto_trim: false,
         loading: HashMap::new(),
     }
 }
@@ -156,4 +157,23 @@ fn storage_bytes_are_the_chunk_or_the_copy() {
     );
     let owned = Storage::Owned(Rc::from(&[4, 5][..]));
     assert_eq!(owned.bytes(), [4, 5], "a copy's own bytes");
+}
+
+#[test]
+fn trim_point_is_the_first_segment_a_trim_keeps() {
+    let mut state = state_with(&[0, 100, 200, 300]);
+    state
+        .segments
+        .get_mut(&300)
+        .expect("the last segment")
+        .active = true;
+    assert_eq!(state.trim_point(0), None, "nothing below 0");
+    assert_eq!(state.trim_point(100), Some(100), "0..100 goes at 100");
+    assert_eq!(state.trim_point(150), Some(100), "100..200 still holds 150");
+    assert_eq!(state.trim_point(201), Some(200), "200..300 holds 200");
+    assert_eq!(
+        state.trim_point(u64::MAX),
+        Some(300),
+        "everything but the segment being written"
+    );
 }

@@ -39,5 +39,5 @@ pub(crate) use cache::LogCache;
 #[cfg(feature = "opentelemetry")]
 pub(crate) use defs::SCOPE;
 pub(crate) use handles::{Amount, Counter, Histogram, Latency, Started};
-pub(crate) use log_metrics::LogMetrics;
+pub(crate) use log_metrics::{LogMetrics, Trigger};
 pub(crate) use meter::Meter;

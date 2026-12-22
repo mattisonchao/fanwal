@@ -23,7 +23,10 @@ fn a_log_without_a_provider_records_nothing_and_reads_no_clock() {
     metrics.cache_hit();
     metrics.cache_miss();
     metrics.prefetched();
-    metrics.trimmed();
+    metrics.trimmed(Trigger::Manual);
+    metrics.trimmed(Trigger::Auto);
+    metrics.auto_trim_failed(&Error::Io(io::Error::other("disk")));
+    metrics.before_trim_failed();
     metrics.truncated();
     metrics.closed();
     let shown = format!("{metrics:?}");

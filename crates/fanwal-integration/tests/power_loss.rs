@@ -1,6 +1,7 @@
 //! A machine that appends loses power at random moments and reboots; with
 //! `sync` on, every append it saw acknowledged must be there after each
-//! reboot, in V2 and in V1.
+//! reboot, in V2 and in V1, while the log trims itself up to the last
+//! acknowledged offset.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -12,7 +13,7 @@ use std::rc::Rc;
 use compio_sim::{machine, process};
 use fanwal::Format;
 
-use common::{Appender, Settings, check_range, pause};
+use common::{Appender, Settings, SimCommit, check_range, pause};
 
 #[derive(Default)]
 struct Seen {
@@ -29,7 +30,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
         .builder(Path::new("/wal"))
         .sync(true)
         .format(format)
-        .commit_offset(move || committed.acked.get())
+        .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
         .open()
         .await
         .expect("the log opens after a power loss");

@@ -1,6 +1,4 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use fanwal_segment::{segment_path, v1_segment_path};
 
@@ -40,25 +38,6 @@ impl Format {
             Format::V1 => segment_size + 1,
             Format::V2 => segment_size,
         }
-    }
-}
-
-/// The caller's commit offset, asked for when the segment being written is
-/// recovered: in V1 a damaged record past it is discarded rather than
-/// failing the open.
-#[derive(Clone)]
-pub(crate) struct CommitOffset(pub(crate) Rc<dyn Fn() -> Option<u64>>);
-
-impl CommitOffset {
-    /// The offset; `None` when nothing is committed.
-    pub(crate) fn get(&self) -> Option<u64> {
-        (self.0)()
-    }
-}
-
-impl fmt::Debug for CommitOffset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CommitOffset")
     }
 }
 
