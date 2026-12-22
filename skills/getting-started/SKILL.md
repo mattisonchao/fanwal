@@ -111,7 +111,7 @@ In V1 the commit offset also decides what opening does with a damaged record at 
 
 ## Rewind and delete
 
-- `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot.
+- `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot. Appends made after `truncate` or `reset` is called fail with `Err(OutOfRange)` until it is done: it would drop them.
 - `log.close()` writes what is pending; `log.delete()` also removes the directory.
 
 [compio]: https://github.com/compio-rs/compio
