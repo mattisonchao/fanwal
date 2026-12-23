@@ -1,6 +1,6 @@
 ---
 name: formats
-description: fanwal's two segment formats, V1 and V2, how to pick one, and how a V1 log moves to V2.
+description: fanwal's two segment formats, V1 and V2, how to pick one, how a V1 log moves to V2, and how the Go WAL's format before V1 is read.
 ---
 
 # Segment formats
@@ -52,4 +52,20 @@ flowchart LR
     C -- "trim" --> D[V2 only]
 ```
 
-Moving is one-way and costs nothing at open: no segment is rewritten. Opening a directory that holds any V2 segment with `Format::V1` fails with `Error::InvalidOption`. A directory with files of the format before V1 (`.txn`, `.idx`) fails with `Error::UnsupportedFormat`.
+Moving is one-way and costs nothing at open: no segment is rewritten. Opening a directory that holds any V2 segment with `Format::V1` fails with `Error::InvalidOption`.
+## The Go WAL's format before V1
+
+A Go WAL directory can still hold segments of its format before V1 next to its V1 ones: `<first offset>.txn`, each record a big-endian `u32` size then the entry, with no CRC, and `<first offset>.idx`, each entry's position as a big-endian `u32` with no header. fanwal opens such a directory in place, with either format, and reads the old segments until they are trimmed. It never writes that format.
+
+- Cursors read across them into the newer segments. Their entries have no checksum: `checksum` and `previous_checksum` are `None`. The V1 chain after them starts from 0, as in the Go WAL, so the first V1 entry's `previous_checksum` is `Some(0)`.
+- When the last segment is a `.txn` one (the one the Go WAL was writing), opening seals it: it rebuilds its index from the segment, as the Go WAL does with the segment it reopens, writes it durably, and starts a new segment, in the log's format, at the head. The Go WAL would instead go on writing the `.txn` segment until it is full; it reads the directory fanwal leaves either way. A last `.txn` segment with no entry is replaced by the new one.
+- Trimming deletes `.txn` segments and their `.idx`; they are never kept as spares.
+- A truncate into a `.txn` segment removes the segments after it, zeroes it after the kept entries and rewrites its index (both durably), then starts a new segment at the new head. The Go WAL would write on in the `.txn` segment; the entries kept and read back are the same. A truncate at or before the first offset is a reset, as always.
+- A `.txn` segment after a V1 or V2 one isn't a directory the Go WAL leaves: opening it fails with `Error::UnsupportedFormat`.
+
+```mermaid
+flowchart LR
+    A["0.txn, 40.txn (Go WAL, before V1)"] -- "open" --> B["40.txn sealed, its .idx rebuilt"]
+    B --> C["new segments: 90.txnx (V1) or V2"]
+    C -- "trim" --> D["no .txn left"]
+```
