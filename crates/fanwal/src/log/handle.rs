@@ -269,6 +269,13 @@ impl Log {
     /// Writes the open batch, waits for it, and closes the log for every
     /// handle. Waiting cursors get `None`.
     ///
+    /// With a [`Commit`](crate::Commit), an automatic trim in flight ends
+    /// first: `close` waits for its `commit_offset` or `before_trim` call
+    /// to return and skips the trim. No automatic trim starts once `close`
+    /// is called, even if writing the open batch fills a segment, and the
+    /// log drops its `Commit` before `close` returns, even while other
+    /// handles live.
+    ///
     /// # Errors
     ///
     /// When the last write fails.
@@ -280,7 +287,9 @@ impl Log {
         .await
     }
 
-    /// Closes the log and removes its directory.
+    /// Closes the log, as [`close`](Log::close) does (waiting for an
+    /// automatic trim in flight and dropping the `Commit`), then removes its
+    /// directory: once it returns, no automatic trim runs or touches it.
     ///
     /// # Errors
     ///
@@ -309,10 +318,17 @@ impl Log {
             if state.status == Status::Closed {
                 return Err(Error::Closed);
             }
+            let closing = matches!(command, Command::Close { .. });
             if matches!(command, Command::Truncate { .. }) {
                 state.rewinds += 1;
             }
             state.commands.push_back(command);
+            drop(state);
+            if closing && let Some(commit) = &self.shared.options.commit {
+                // Closing starts no automatic trim from here on, and one in
+                // flight calls no further hook; the writer waits for it.
+                commit.release();
+            }
         }
         self.shared.work.notify();
         Ok(())

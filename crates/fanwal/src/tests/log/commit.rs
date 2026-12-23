@@ -41,3 +41,17 @@ async fn an_rc_commits_through_what_it_points_to() {
     assert_eq!(shared.asked.get(), 1, "the one value was asked");
     source.before_trim(1).await.expect("the default succeeds");
 }
+
+#[compio::test]
+async fn a_released_source_drops_the_commit_and_asks_nothing() {
+    let shared = Rc::new(Counted::default());
+    let source = CommitSource::new(shared.clone());
+    let clone = source.clone();
+    assert!(!clone.is_released(), "held at first");
+    source.release();
+    assert!(clone.is_released(), "released for every clone");
+    assert_eq!(Rc::strong_count(&shared), 1, "the Commit was dropped");
+    assert_eq!(clone.offset().await, None, "nothing is asked");
+    assert!(clone.before_trim(1).await.is_err(), "no hook runs");
+    assert_eq!(shared.asked.get(), 0, "the application wasn't asked");
+}

@@ -324,8 +324,10 @@ async fn a_truncate_or_reset_while_in_flight_skips_the_trim() {
     }
 }
 
-#[compio::test]
-async fn closing_drops_a_trim_in_flight() {
+/// Holds a trim in its hook, ends the log (`close`, or `delete` when
+/// `delete`) and checks that ending waits for the hook, trims nothing, and
+/// lets go of the `Commit`.
+async fn end_during_a_hook(delete: bool) {
     let dir = temp_dir();
     let commit = TestCommit::new(dir.path());
     let log = builder(dir.path())
@@ -340,10 +342,76 @@ async fn closing_drops_a_trim_in_flight() {
     hooked(&commit, 1).await;
     let names = file_names(dir.path());
     let other = log.clone();
-    log.close().await.expect("closes");
+    let ended = Rc::new(std::cell::Cell::new(false));
+    let task = compio::runtime::spawn({
+        let ended = ended.clone();
+        async move {
+            let result = if delete {
+                log.delete().await
+            } else {
+                log.close().await
+            };
+            ended.set(true);
+            result
+        }
+    });
+    compio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!ended.get(), "ending waits for the hook in flight");
+    assert_eq!(
+        file_names(dir.path()),
+        names,
+        "and touches no file meanwhile"
+    );
     commit.hold(false);
-    settle(&other).await;
-    assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
+    task.await
+        .expect("the task finishes")
+        .expect("the log ends");
+    assert_eq!(
+        commit.holders(),
+        1,
+        "once ended, the log holds the Commit no more, though a handle lives"
+    );
+    if delete {
+        assert!(!dir.path().exists(), "the directory is gone");
+    } else {
+        assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
+    }
+    compio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(commit.hook_offsets().len(), 1, "no hook ran after");
+    drop(other);
+}
+
+#[compio::test]
+async fn close_waits_for_a_trim_in_flight() {
+    end_during_a_hook(false).await;
+}
+
+#[compio::test]
+async fn delete_waits_for_a_trim_in_flight() {
+    end_during_a_hook(true).await;
+}
+
+#[compio::test]
+async fn a_roll_over_during_close_starts_no_trim() {
+    let dir = temp_dir();
+    let commit = TestCommit::new(dir.path());
+    commit.commit(u64::MAX - 1);
+    let log = builder(dir.path())
+        .commit(commit.clone())
+        .open()
+        .await
+        .expect("opens");
+    // An open batch larger than a segment: close writes it, rolling over.
+    let appends: Vec<_> = (0..300).map(|_| log.append(&[7; 1000])).collect();
+    let other = log.clone();
+    log.close().await.expect("closes");
+    for append in appends {
+        append.await.expect("written by close");
+    }
+    assert!(bases(&other).len() > 1, "close rolled over");
+    compio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(commit.asked(), 0, "no trim started once close began");
+    assert_eq!(commit.holders(), 1, "the closed log let go of the Commit");
 }
 
 /// Waits until nothing but `weak` points at the log: its writer is gone.

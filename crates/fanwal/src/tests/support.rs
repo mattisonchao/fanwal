@@ -195,6 +195,12 @@ impl TestCommit {
         self.committed.set(offset.into());
     }
 
+    /// How many values share this commit's state: the clones the test
+    /// holds, and any the log still holds.
+    pub(crate) fn holders(&self) -> usize {
+        Rc::strong_count(&self.asked)
+    }
+
     /// How many times the commit offset was asked.
     pub(crate) fn asked(&self) -> usize {
         self.asked.get()

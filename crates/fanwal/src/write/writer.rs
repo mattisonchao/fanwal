@@ -124,6 +124,15 @@ impl Writer {
         }
         match command {
             Command::Close { delete, reply } => {
+                // `close` let go of the `Commit` (`Log::send`), so no
+                // automatic trim starts now, not even at a roll-over while
+                // closing. One in flight ends first, once the call it is in
+                // returns; it trims nothing.
+                let trim = shared.trimmer.borrow_mut().take();
+                if let Some(trim) = trim {
+                    // A panic in the application's hook ended only its task.
+                    let _ = trim.await;
+                }
                 let mut result = if let Err(error) = settled {
                     Err(error)
                 } else if shared.state.borrow().status == Status::Open {

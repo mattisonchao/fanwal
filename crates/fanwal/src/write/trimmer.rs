@@ -7,7 +7,13 @@ use crate::state::{Command, Shared, Status};
 /// `Commit` and no automatic trim is in flight. It runs in a task of its own
 /// (see [`run`]), so the writer goes on writing.
 pub(crate) fn segment_sealed(shared: &Rc<Shared>) {
-    let Some(commit) = shared.options.commit.clone() else {
+    // A closing log has let go of its `Commit`: it starts no trim.
+    let Some(commit) = shared
+        .options
+        .commit
+        .clone()
+        .filter(|commit| !commit.is_released())
+    else {
         return;
     };
     let generation = {
@@ -36,7 +42,13 @@ async fn run(log: Weak<Shared>, commit: CommitSource, generation: u64) {
         let mut state = shared.state.borrow_mut();
         let point = committed.and_then(|committed| state.trim_point(committed.saturating_add(1)));
         match point {
-            Some(point) if state.status == Status::Open && state.generation == generation => point,
+            Some(point)
+                if state.status == Status::Open
+                    && state.generation == generation
+                    && !commit.is_released() =>
+            {
+                point
+            }
             _ => {
                 state.auto_trim = false;
                 return;
@@ -49,7 +61,7 @@ async fn run(log: Weak<Shared>, commit: CommitSource, generation: u64) {
         return;
     };
     let mut state = shared.state.borrow_mut();
-    if hook.is_err() || state.status != Status::Open {
+    if hook.is_err() || state.status != Status::Open || commit.is_released() {
         state.auto_trim = false;
         drop(state);
         if hook.is_err() {

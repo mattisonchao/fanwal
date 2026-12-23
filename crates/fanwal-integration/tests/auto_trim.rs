@@ -273,3 +273,146 @@ async fn disk_errors_during_automatic_trims_keep_the_log_running() {
     check_range(&log, log.first_offset(), head).await;
     log.close().await.expect("closes");
 }
+
+/// What a [`Watched`] commit saw: calls in progress, and whether the log
+/// was closed (or deleted) already.
+#[derive(Default)]
+struct Watch {
+    in_call: Cell<u32>,
+    calls: Cell<u32>,
+    ended: Cell<bool>,
+    hook_ms: Cell<u64>,
+}
+
+/// A `Commit` that commits everything, slowly, and checks that the log
+/// never calls it once `close` or `delete` has returned.
+struct Watched(Rc<Watch>);
+
+impl Watched {
+    async fn call(&self, max_ms: u64) {
+        assert!(!self.0.ended.get(), "no call once the log has ended");
+        self.0.calls.set(self.0.calls.get() + 1);
+        self.0.in_call.set(self.0.in_call.get() + 1);
+        pause(max_ms).await;
+        self.0.in_call.set(self.0.in_call.get() - 1);
+    }
+}
+
+impl fanwal::Commit for Watched {
+    async fn commit_offset(&self) -> Option<u64> {
+        self.call(self.0.hook_ms.get()).await;
+        Some(u64::MAX - 1)
+    }
+
+    async fn before_trim(&self, _offset: u64) -> std::io::Result<()> {
+        self.call(self.0.hook_ms.get()).await;
+        Ok(())
+    }
+}
+
+/// Every operation on the log's directory so far.
+fn disk_ops() -> u64 {
+    Disk::current().ops(&OpFilter::any().under(DIR))
+}
+
+#[compio_sim::test]
+async fn close_and_delete_wait_for_a_slow_trim_and_drop_the_commit() {
+    let settings = Settings::draw();
+    let watch = Rc::new(Watch::default());
+    watch.hook_ms.set(compio_sim::rand::range(1..80));
+    let log = settings
+        .builder(Path::new(DIR))
+        .commit(Watched(watch.clone()))
+        .open()
+        .await
+        .expect("opens");
+    // Appends go on, from a task of their own, until the log ends: the
+    // last of them may roll a segment over while it closes.
+    let appending = compio::runtime::spawn({
+        let appender = Appender::new(&log);
+        async move {
+            loop {
+                let pending: Vec<_> = (0..compio_sim::rand::range(1..30))
+                    .map(|_| appender.append())
+                    .collect();
+                for append in pending {
+                    if append.await.is_err() {
+                        return;
+                    }
+                }
+                pause(3).await;
+            }
+        }
+    });
+    // Let segments fill and trims start, then end the log while one may
+    // be in a slow call.
+    while watch.calls.get() == 0 {
+        pause(5).await;
+    }
+    pause(compio_sim::rand::range(1..100)).await;
+    let other = log.clone();
+    let delete = compio_sim::rand::chance(0.5);
+    if delete {
+        log.delete().await.expect("deletes");
+    } else {
+        log.close().await.expect("closes");
+    }
+    watch.ended.set(true);
+    assert_eq!(
+        watch.in_call.get(),
+        0,
+        "no call is in flight once it returns"
+    );
+    assert_eq!(
+        Rc::strong_count(&watch),
+        1,
+        "the log dropped its Commit, though a handle lives"
+    );
+    let ops = disk_ops();
+    appending.await.expect("the appends end");
+    pause(200).await;
+    assert_eq!(disk_ops(), ops, "nothing touches the directory after");
+    if delete {
+        assert!(!common::exists(Path::new(DIR)).await, "deleted");
+    }
+    drop(other);
+}
+
+#[compio_sim::test]
+async fn a_roll_over_while_closing_starts_no_trim() {
+    let settings = Settings::draw();
+    let watch = Rc::new(Watch::default());
+    let log = settings
+        .builder(Path::new(DIR))
+        .commit(Watched(watch.clone()))
+        .open()
+        .await
+        .expect("opens");
+    // More than a segment in the open batch: close writes it all, and
+    // rolls over doing so.
+    let appender = Appender::new(&log);
+    let mut appends = Vec::new();
+    let mut bytes = 0;
+    while bytes < 3 * settings.segment_size() {
+        bytes += common::entry(log.next_offset()).len() as u64;
+        appends.push(appender.append());
+    }
+    let count = appends.len() as u64;
+    let first = log.first_offset();
+    log.clone().close().await.expect("closes");
+    watch.ended.set(true);
+    for append in appends {
+        append.await.expect("close wrote it");
+    }
+    pause(100).await;
+    assert_eq!(watch.calls.get(), 0, "no trim started while closing");
+    assert_eq!(log.first_offset(), first, "nothing was trimmed");
+    assert_eq!(Rc::strong_count(&watch), 1, "the Commit was dropped");
+    let log = settings
+        .builder(Path::new(DIR))
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!(log.head(), count, "everything close wrote is there");
+    log.close().await.expect("closes");
+}

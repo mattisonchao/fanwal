@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -30,6 +31,11 @@ use std::rc::Rc;
 /// its `Commit`, so a `Log` in it would keep the log alive. While `open`
 /// recovers a V1 log no `Log` exists yet, so
 /// [`commit_offset`](Commit::commit_offset) can't use one then.
+///
+/// Closing ends the automatic trims: [`Log::close`] and [`Log::delete`]
+/// wait for one in flight (its `commit_offset` or `before_trim` call),
+/// start none after, and drop the log's `Commit` before they return, even
+/// while other `Log` handles live.
 ///
 /// A `Commit` lives on the log's thread, so it and its futures needn't be
 /// `Send`:
@@ -79,6 +85,8 @@ use std::rc::Rc;
 ///
 /// [`LogBuilder::commit`]: crate::LogBuilder::commit
 /// [`Log::trim`]: crate::Log::trim
+/// [`Log::close`]: crate::Log::close
+/// [`Log::delete`]: crate::Log::delete
 // `async fn` in a public trait can't promise a `Send` future, which is what
 // the lint warns about; a log is `!Send` and runs these futures on its own
 // thread, so no `Send` bound is wanted.
@@ -96,7 +104,9 @@ pub trait Commit {
     /// An error skips this trim: the log goes on, the error is counted in
     /// `fanwal.trim.errors`, and the next sealed segment tries again. The
     /// trim is also skipped if the log is truncated, reset or closed
-    /// meanwhile; if the log is dropped, the future is dropped with it.
+    /// meanwhile. [`Log::close`](crate::Log::close) and
+    /// [`Log::delete`](crate::Log::delete) wait for a call in flight to
+    /// return; if the log is dropped instead, the future is dropped with it.
     ///
     /// # Errors
     ///
@@ -137,23 +147,44 @@ impl<C: Commit> DynCommit for C {
 }
 
 /// The application's [`Commit`], as the log holds it.
+/// The log's [`Commit`], shared by its clones until the log closes and
+/// lets go of it.
 #[derive(Clone)]
-pub(crate) struct CommitSource(Rc<dyn DynCommit>);
+pub(crate) struct CommitSource(Rc<RefCell<Option<Rc<dyn DynCommit>>>>);
 
 impl CommitSource {
     pub(crate) fn new(commit: impl Commit + 'static) -> CommitSource {
-        CommitSource(Rc::new(commit))
+        CommitSource(Rc::new(RefCell::new(Some(Rc::new(commit)))))
     }
 
-    /// The commit offset; `None` when nothing is committed.
+    /// The commit offset; `None` when nothing is committed, or once the
+    /// log let go of its `Commit`.
     pub(crate) async fn offset(&self) -> Option<u64> {
-        self.0.commit_offset().await
+        let commit = self.commit()?;
+        commit.commit_offset().await
     }
 
     /// Runs the application's hook before entries up to `offset` are
-    /// trimmed.
+    /// trimmed. Fails once the log let go of its `Commit`.
     pub(crate) async fn before_trim(&self, offset: u64) -> io::Result<()> {
-        self.0.before_trim(offset).await
+        let Some(commit) = self.commit() else {
+            return Err(io::Error::other("the log is closed"));
+        };
+        commit.before_trim(offset).await
+    }
+
+    /// Drops the log's `Commit`: a closed log asks it nothing more.
+    pub(crate) fn release(&self) {
+        let commit = self.0.borrow_mut().take();
+        drop(commit);
+    }
+
+    pub(crate) fn is_released(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
+    fn commit(&self) -> Option<Rc<dyn DynCommit>> {
+        self.0.borrow().clone()
     }
 }
 

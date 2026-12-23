@@ -117,7 +117,7 @@ sequenceDiagram
 - The log asks when a segment is sealed, never on a timer. The sealed segments whose entries are all at or below the commit offset go. One still holding uncommitted entries waits for the next segment to be sealed, so expect up to about one segment more on disk than the commit offset needs.
 - `commit_offset` and `before_trim` run in a task of their own, so appends go on while your hook flushes. Both futures may be `!Send`: the log lives on one thread.
 - `before_trim` gets the last offset that leaves (at most the commit offset). If it fails, that trim is skipped and counted in `fanwal.trim.errors`; the log goes on and the next sealed segment tries again. It does nothing by default.
-- A truncate, reset or close while a trim's hook runs skips that trim.
+- A truncate, reset or close while a trim's hook runs skips that trim. `close` and `delete` first wait for the hook (or `commit_offset`) in flight to return, start no trim after, and drop the log's `Commit` before they return.
 - Cursors below the new first offset get `Err(Trimmed)` on their next read.
 - Without a `Commit` nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one.
 
