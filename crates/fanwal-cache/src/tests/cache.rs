@@ -12,10 +12,19 @@ fn chunk(segment: u64, index: u64) -> Rc<Chunk> {
 /// The keys cached, in offset order.
 fn keys<P>(cache: &Cache<P>) -> Vec<(u64, u64)> {
     cache
+        .pool
+        .budget
+        .borrow()
+        .member(cache.id)
         .chunks
         .keys()
         .map(|key| (key.segment(), key.index()))
         .collect()
+}
+
+/// How many cursor slots the cache tracks.
+fn slots<P>(cache: &Cache<P>) -> usize {
+    cache.pool.budget.borrow().member(cache.id).slots.len()
 }
 
 #[test]
@@ -195,10 +204,10 @@ fn dropped_cursors_are_forgotten() {
     drop(gone);
     let kept = Rc::new(CursorSlot::new(start));
     cache.register(&kept);
-    assert_eq!(cache.slots.len(), 1, "registering drops dead slots");
+    assert_eq!(slots(&cache), 1, "registering drops dead slots");
     cache.insert(chunk(1, 0), start);
     cache.insert(chunk(1, 1), start + TTL);
-    assert_eq!(cache.slots.len(), 1);
+    assert_eq!(slots(&cache), 1);
 }
 
 #[test]
@@ -290,4 +299,42 @@ fn cursors_marked_active_keep_their_refs() {
     cache.insert(chunk(1, 3), start + 3 * TTL);
     assert!(slot.chunk().is_none(), "idle for the TTL since the check");
     assert!(slot.take_released());
+}
+
+#[test]
+fn dropping_the_cache_gives_its_memory_back_to_the_pool() {
+    let pool = Pool::<()>::new(4 * CHUNK);
+    let mut first = Cache::shared(&pool, TTL);
+    let mut second = Cache::shared(&pool, TTL);
+    let now = Instant::now();
+    first.insert(chunk(1, 0), now);
+    second.insert(chunk(1, 0), now);
+    second.insert(chunk(1, 1), now);
+    assert_eq!(pool.used(), 3 * CHUNK);
+    assert_eq!(pool.caches(), 2);
+    drop(second);
+    assert_eq!(pool.used(), CHUNK, "only the first cache's chunk is left");
+    assert_eq!(pool.caches(), 1);
+    let third = Cache::<()>::shared(&pool, TTL);
+    assert_eq!(third.id, 1, "the dropped cache's place is reused");
+    assert!(third.is_empty());
+    assert_eq!(first.len(), 1);
+    assert!(std::ptr::eq(first.pool(), &first.pool));
+    assert_eq!(first.limit(), 4 * CHUNK);
+}
+
+#[test]
+fn caches_sharing_a_pool_keep_their_keys_apart() {
+    let pool = Pool::<()>::new(4 * CHUNK);
+    let mut first = Cache::shared(&pool, TTL);
+    let mut second = Cache::shared(&pool, TTL);
+    let now = Instant::now();
+    let mine = first.insert(chunk(1, 0), now);
+    let theirs = second.insert(chunk(1, 0), now);
+    assert!(!Rc::ptr_eq(&mine, &theirs), "the same key, two chunks");
+    first.clear();
+    assert!(first.is_empty());
+    assert_eq!(keys(&second), [(1, 0)], "clearing one leaves the other");
+    second.remove_segment(1);
+    assert_eq!(pool.used(), 0);
 }

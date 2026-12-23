@@ -1,116 +1,126 @@
-use std::collections::BTreeMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::chunk::{Chunk, ChunkKey};
+use crate::pool::{Pool, Watch};
 use crate::slot::CursorSlot;
 
-/// A log's chunks, shared by every cursor of the log.
+/// A log's chunks, shared by every cursor of the log, counted against a
+/// [`Pool`]: its own, or one it shares with other logs of the thread.
 ///
 /// A chunk is referenced while anything but the cache holds it: a cursor, an
-/// entry, or the writer. The cache keeps every chunk while it is under its
-/// limit. To make room it evicts the unreferenced chunk with the earliest
-/// offset; if that isn't enough, cursors idle for longer than the TTL release
-/// their refs first. Referenced chunks are never evicted, so the cache can
-/// go over its limit by what is referenced.
+/// entry, or the writer. The cache keeps every chunk while the pool is under
+/// its limit. To make room the pool evicts unreferenced chunks, earliest
+/// offset first, from the cache that takes the most memory; if that isn't
+/// enough, cursors idle for longer than the TTL release their refs first.
+/// Referenced chunks are never evicted, so the pool can go over its limit
+/// by what is referenced.
+///
+/// Dropping the cache drops its chunks from the pool.
 #[derive(Debug)]
 pub struct Cache<P> {
-    limit: usize,
-    ttl: Duration,
-    used: usize,
-    evictions: u64,
-    chunks: BTreeMap<ChunkKey, Rc<Chunk>>,
-    slots: Vec<Weak<CursorSlot<P>>>,
+    pool: Pool<P>,
+    id: usize,
 }
 
 impl<P> Cache<P> {
-    /// An empty cache of `limit` bytes, releasing cursors idle for `ttl`.
+    /// An empty cache with a pool of `limit` bytes of its own, releasing
+    /// cursors idle for `ttl`.
     #[must_use]
     pub fn new(limit: usize, ttl: Duration) -> Cache<P> {
+        Cache::shared(&Pool::new(limit), ttl)
+    }
+
+    /// An empty cache in `pool`, releasing cursors idle for `ttl`.
+    #[must_use]
+    pub fn shared(pool: &Pool<P>, ttl: Duration) -> Cache<P> {
         Cache {
-            limit,
-            ttl,
-            used: 0,
-            evictions: 0,
-            chunks: BTreeMap::new(),
-            slots: Vec::new(),
+            id: pool.join(ttl),
+            pool: pool.clone(),
         }
     }
 
-    /// The memory limit.
+    /// The pool it counts against.
+    #[must_use]
+    pub fn pool(&self) -> &Pool<P> {
+        &self.pool
+    }
+
+    /// The pool's memory limit.
     #[must_use]
     pub fn limit(&self) -> usize {
-        self.limit
+        self.pool.budget.borrow().limit()
     }
 
-    /// The memory the cached chunks take.
+    /// The memory this cache's chunks take.
     #[must_use]
     pub fn used(&self) -> usize {
-        self.used
+        self.pool.budget.borrow().member(self.id).used
     }
 
-    /// How many chunks were evicted to make room, since the cache was made.
-    /// Chunks removed by [`remove`](Cache::remove) and the like are not
-    /// counted.
+    /// How many of this cache's chunks were evicted to make room, by any
+    /// cache of the pool, since the cache was made. Chunks removed by
+    /// [`remove`](Cache::remove) and the like are not counted.
     #[must_use]
     pub fn evictions(&self) -> u64 {
-        self.evictions
+        self.pool.budget.borrow().member(self.id).evictions
     }
 
     /// The number of cached chunks.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.chunks.len()
+        self.pool.budget.borrow().member(self.id).chunks.len()
     }
 
     /// Whether no chunk is cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.len() == 0
     }
 
     /// The cached chunk with `key`.
     #[must_use]
     pub fn get(&self, key: ChunkKey) -> Option<Rc<Chunk>> {
-        self.chunks.get(&key).cloned()
+        self.pool
+            .budget
+            .borrow()
+            .member(self.id)
+            .chunks
+            .get(&key)
+            .cloned()
     }
 
-    /// Whether `bytes` more fit under the limit right now, without evicting.
+    /// Whether `bytes` more fit under the pool's limit right now, without
+    /// evicting.
     #[must_use]
     pub fn has_room(&self, bytes: usize) -> bool {
-        self.used + bytes <= self.limit
+        self.pool.budget.borrow().has_room(bytes)
+    }
+
+    /// Tells `watch` the memory this cache's chunks take each time it
+    /// changes, and now.
+    pub fn set_watch(&mut self, watch: Box<dyn Watch>) {
+        self.pool.budget.borrow_mut().set_watch(self.id, watch);
     }
 
     /// Caches `chunk`, making room for it, and returns it. When a chunk with
     /// its key is already cached, returns that one instead.
     pub fn insert(&mut self, chunk: Rc<Chunk>, now: Instant) -> Rc<Chunk> {
-        if let Some(existing) = self.chunks.get(&chunk.key()) {
-            return existing.clone();
-        }
-        self.make_room(chunk.capacity(), now);
-        self.used += chunk.capacity();
-        self.chunks.insert(chunk.key(), chunk.clone());
-        chunk
+        self.pool.budget.borrow_mut().insert(self.id, chunk, now)
     }
 
     /// Drops the chunk with `key` from the cache, referenced or not.
     pub fn remove(&mut self, key: ChunkKey) -> Option<Rc<Chunk>> {
-        let chunk = self.chunks.remove(&key)?;
-        self.used -= chunk.capacity();
-        Some(chunk)
+        self.pool.budget.borrow_mut().remove(self.id, key)
     }
 
     /// Drops the chunks of the segment with base offset `segment` from chunk
     /// `index` on.
     pub fn remove_from(&mut self, segment: u64, index: u64) {
-        let keys: Vec<ChunkKey> = self
-            .chunks
-            .range(ChunkKey::new(segment, index)..=ChunkKey::new(segment, u64::MAX))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in keys {
-            self.remove(key);
-        }
+        self.pool
+            .budget
+            .borrow_mut()
+            .remove_from(self.id, segment, index);
     }
 
     /// Drops every chunk of the segment with base offset `segment`.
@@ -120,55 +130,18 @@ impl<P> Cache<P> {
 
     /// Drops every chunk.
     pub fn clear(&mut self) {
-        self.chunks.clear();
-        self.used = 0;
+        self.pool.budget.borrow_mut().clear(self.id);
     }
 
     /// Tracks a cursor's slot, so its refs can be released when it idles.
     pub fn register(&mut self, slot: &Rc<CursorSlot<P>>) {
-        self.slots.retain(|slot| slot.strong_count() > 0);
-        self.slots.push(Rc::downgrade(slot));
+        self.pool.budget.borrow_mut().register(self.id, slot);
     }
+}
 
-    fn make_room(&mut self, bytes: usize, now: Instant) {
-        if self.has_room(bytes) {
-            return;
-        }
-        self.evict(bytes);
-        if !self.has_room(bytes) {
-            self.expire(now);
-            self.evict(bytes);
-        }
-    }
-
-    /// Evicts unreferenced chunks, earliest offset first, until `bytes` fit
-    /// or nothing more can go.
-    fn evict(&mut self, bytes: usize) {
-        let mut freed = 0;
-        let mut victims = Vec::new();
-        for (key, chunk) in &self.chunks {
-            if self.used - freed + bytes <= self.limit {
-                break;
-            }
-            if Rc::strong_count(chunk) == 1 {
-                victims.push(*key);
-                freed += chunk.capacity();
-            }
-        }
-        self.evictions += victims.len() as u64;
-        for key in victims {
-            self.remove(key);
-        }
-    }
-
-    /// Releases the refs of cursors idle for longer than the TTL.
-    fn expire(&mut self, now: Instant) {
-        self.slots.retain(|slot| slot.strong_count() > 0);
-        for slot in self.slots.iter().filter_map(Weak::upgrade) {
-            if now.saturating_duration_since(slot.settle(now)) >= self.ttl {
-                slot.release();
-            }
-        }
+impl<P> Drop for Cache<P> {
+    fn drop(&mut self) {
+        self.pool.budget.borrow_mut().leave(self.id);
     }
 }
 
