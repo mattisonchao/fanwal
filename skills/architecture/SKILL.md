@@ -55,6 +55,24 @@ flowchart LR
 - A cursor idle for longer than `cursor_ttl` (30 s) gives up its ref when the cache needs room; its next read goes to disk if its chunk was evicted.
 - Referenced chunks are never evicted, so held `Entry` values and idle cursors can take the cache over its limit. Drop entries promptly.
 
+### Sharing a cache
+
+Logs of one thread can share one memory budget: `Cache::new(limit)`, given to each log with `LogBuilder::cache(&cache)`, replaces their `memory_limit`. A `Cache` is `!Send`, like a `Log`, so every log sharing it is on its thread.
+
+```mermaid
+flowchart LR
+  A[log 0] --> C[Cache: one limit]
+  B[log 1] --> C
+  N[log n] --> C
+  C -->|full| E[evict from the log holding the most:\nits earliest unreferenced chunk]
+```
+
+- Each log keeps its own chunks, keyed as before; the cache only counts them against one limit. Closing, deleting, truncating or trimming a log drops only its chunks, and dropping its last handle gives back whatever it held.
+- When an insert doesn't fit, the log that holds the most memory gives up its earliest unreferenced chunk, and so on until it fits (on a tie, the inserting log makes room from its own). A log under its fair share keeps its chunks while a busy one churns through its own, so one catch-up reader can't flush every other log's tail. With one log this is exactly the eviction above.
+- If that isn't enough, cursors idle past their log's `cursor_ttl`, in every log, give up their refs, and eviction runs again.
+- Lookups stay per log and per chunk: sharing adds no work per entry.
+- Opening a log warms the cache only with what it has room for when the log opens (at least two chunks).
+
 ## Sizing
 
 | Setting | Default | Raise it when |
@@ -65,4 +83,4 @@ flowchart LR
 | `prefetch` | 1 | catch-up cursors wait on disk reads |
 | `max_entry_size` | 1 MiB | entries are larger (framed, at most a quarter of a segment) |
 
-A process with many logs on one thread (one per shard, say) gives each a small `memory_limit`: each log's cache fills up to its own limit.
+A process with many logs on one thread (one per shard, say) gives them one `Cache` instead of a `memory_limit` each; see below.

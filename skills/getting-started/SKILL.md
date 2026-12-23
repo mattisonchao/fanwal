@@ -30,6 +30,15 @@ let log = Log::builder("/data/wal")
 
 `open` creates the directory or recovers what is in it. It must run inside a compio runtime (`Error::NoRuntime` otherwise). `Log` is a cheap handle: clone it for every task that appends or reads.
 
+A server with many logs on one thread (a log per shard, say) gives them one memory budget instead of a `memory_limit` each:
+
+```rust
+let cache = fanwal::Cache::new(256 << 20);          // for every log of this thread
+let shard = Log::builder("/data/wal/7").cache(&cache).open().await?;
+```
+
+Each log keeps its own chunks in it; when it is full, the log holding the most memory gives up its oldest unreferenced chunk. `cache.used()` is what they take together.
+
 ## Append
 
 ```rust

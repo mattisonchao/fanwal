@@ -126,14 +126,16 @@ that keeps up records 0.
 
 | Metric | Instrument | Unit | What it measures |
 |---|---|---|---|
-| `fanwal.cache.usage` | up-down counter | By | Memory the log's cached chunks take |
-| `fanwal.cache.limit` | up-down counter | By | The log's `memory_limit` |
+| `fanwal.cache.usage` | up-down counter | By | Memory the log's own cached chunks take |
+| `fanwal.cache.limit` | up-down counter | By | The log's `memory_limit`, or the limit of the `Cache` it shares |
 | `fanwal.cache.lookups` | counter | `{lookup}` | Chunks cursors looked for, by `fanwal.cache.result` |
 | `fanwal.cache.prefetches` | counter | `{chunk}` | Chunks read from disk ahead of the cursors |
 | `fanwal.cache.evictions` | counter | `{chunk}` | Chunks evicted to make room |
 
 A miss is a read from disk; cursors waiting for the same chunk share one read.
 Chunks dropped by `trim`, `truncate` or `close` are not evictions.
+
+Logs that share a `Cache` (`LogBuilder::cache`) report per log: `fanwal.cache.usage` is the memory of the log's own chunks, so the sum over the logs is the cache's usage, and it drops when another log's insert evicts this log's chunks. `fanwal.cache.evictions` counts the log's chunks that were evicted, whichever log made room. Each log reports the shared limit as its `fanwal.cache.limit`, so summing that series over logs that share a cache overstates the budget: take it per log, or use `Cache::memory_limit`.
 
 ## Lifecycle
 
