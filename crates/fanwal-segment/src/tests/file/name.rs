@@ -78,8 +78,12 @@ fn v1_names_parse() {
 
 #[test]
 fn names_before_v1_are_recognised() {
-    assert_eq!(parse_file_name("7.txn"), Some(FileName::BeforeV1(7)));
-    assert_eq!(parse_file_name("7.idx"), Some(FileName::BeforeV1(7)));
+    assert_eq!(parse_file_name("7.txn"), Some(FileName::V0Segment(7)));
+    assert_eq!(parse_file_name("7.idx"), Some(FileName::V0Index(7)));
+    let dir = Path::new("/wal");
+    assert_eq!(v0_segment_path(dir, 7), Path::new("/wal/7.txn"));
+    assert_eq!(v0_index_path(dir, 7), Path::new("/wal/7.idx"));
+    assert_eq!(parse_file_name("x.txn"), None);
 }
 
 #[test]

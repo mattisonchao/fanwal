@@ -14,6 +14,15 @@ pub enum Format {
     /// are preallocated with zeros and end at a zero size; each sealed
     /// segment has an index file, `<first offset>.idxx`, with every
     /// entry's position. Segments are at most 4 GiB and never recycled.
+    ///
+    /// A V1 directory may also start with segments of the Go WAL's format
+    /// before V1 (`<first offset>.txn`: a 4-byte size then the entry, no
+    /// CRC; indexes `<first offset>.idx`, bare positions). fanwal reads them
+    /// and never writes them: their entries have no checksum, the V1 chain
+    /// after them starts from 0, and trimming deletes them. When the last
+    /// segment is one (the one the Go WAL was writing), opening seals it and
+    /// writes on in a new segment; a truncate into one cuts it there and
+    /// does the same.
     V1,
     /// fanwal's own format: batches of entries framed into fragments in
     /// 32 KiB blocks, with a CRC chained through each segment. Segments are

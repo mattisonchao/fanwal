@@ -37,7 +37,8 @@ pub use error::SegmentError;
 pub use file::{
     FileName, create_dir_durable, cut_path, list_dir, next_path, parse_file_name, read_index_file,
     remove_dir_all, remove_file_if_exists, reset_path, segment_path, spare_path, sync_dir,
-    v1_index_path, v1_reset_path, v1_segment_path, write_index_file,
+    v0_index_path, v0_segment_path, v1_index_path, v1_reset_path, v1_segment_path,
+    write_index_file, write_index_file_durable,
 };
 pub use io_mode::{IoMode, resolve_io_mode};
 pub use prepared::PreparedFile;

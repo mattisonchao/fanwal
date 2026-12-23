@@ -262,7 +262,8 @@ impl LogBuilder {
     /// `V2` seals the V1 segment being written (writes its index) and writes
     /// new segments in V2, while the V1 ones are read until trimmed. Opening
     /// a directory that holds any V2 segment with `V1` fails with
-    /// [`Error::InvalidOption`].
+    /// [`Error::InvalidOption`]. Segments of the Go WAL's format before V1
+    /// (see [`Format::V1`]) are read in either format until trimmed.
     ///
     /// In V1, `segment_size` is below 4 GiB, an entry with its 12-byte
     /// header fits in a segment, and `recycle_segments` doesn't apply.
@@ -298,7 +299,8 @@ impl LogBuilder {
     /// - [`Error::InvalidOption`] for settings that can't work.
     /// - [`Error::Corrupt`] when the data is damaged other than at its tail
     ///   (in V1, see [`commit`](LogBuilder::commit)).
-    /// - [`Error::UnsupportedFormat`] for segments of the format before V1.
+    /// - [`Error::UnsupportedFormat`] for a segment of the format before V1
+    ///   after a newer one.
     /// - [`Error::Io`] when the file system fails.
     pub async fn open(self) -> Result<Log, Error> {
         super::open::open(self.dir, self.options).await

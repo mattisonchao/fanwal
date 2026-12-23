@@ -14,12 +14,14 @@ pub struct EntryMeta {
     pub offset: u64,
     /// The record's CRC in V1: the CRC-32C of the entry's bytes continued
     /// from the previous record's, masked, as the record stores it. `None`
-    /// in V2, whose CRC covers fragments, not entries.
+    /// in V2, whose CRC covers fragments, not entries, and in a segment of
+    /// the format before V1, which has none.
     pub checksum: Option<u32>,
     /// The previous record's CRC as this V1 record stores it: the previous
     /// entry's `checksum`, or for the first entry after a
     /// [`reset`](crate::Log::reset), the checksum it was given (0 for the
-    /// first entry of a new log). `None` in V2.
+    /// first entry of a new log, and for the first after segments of the
+    /// format before V1). `None` in V2 and before V1.
     pub previous_checksum: Option<u32>,
 }
 

@@ -54,9 +54,11 @@ pub enum Error {
         /// Where in the segment.
         position: u64,
     },
-    /// The directory holds segments of a format fanwal doesn't read: the
-    /// format before V1 (`.txn` and `.idx` files, with no CRC).
-    #[error("{} is in the format before V1, which fanwal doesn't read", file.display())]
+    /// The directory holds a segment fanwal can't read: one of the Go WAL's
+    /// format before V1 (`.txn`) after a V1 or V2 segment. fanwal reads
+    /// `.txn` segments only before the newer ones, as the Go WAL leaves
+    /// them (see [`Format::V1`](crate::Format::V1)).
+    #[error("{} is in the format before V1 and comes after a newer segment", file.display())]
     UnsupportedFormat {
         /// The first such file.
         file: PathBuf,

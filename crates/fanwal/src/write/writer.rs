@@ -1,13 +1,16 @@
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use compio::runtime::JoinHandle;
 use fanwal_cache::{Chunk, ChunkKey};
+use fanwal_codec::v0;
 use fanwal_codec::v1;
 use fanwal_codec::{BatchBuilder, RecordWriter, decode_batch, log_number};
 use fanwal_segment::{
     AnySegment, Segment, SegmentReader, cut_path, end_marker_len, remove_file_if_exists,
-    segment_path, spare_path, sync_dir, v1_index_path, write_index_file,
+    segment_path, spare_path, sync_dir, v0_index_path, v0_segment_path, v1_index_path,
+    write_index_file, write_index_file_durable,
 };
 
 use crate::error::Error;
@@ -756,20 +759,23 @@ impl Writer {
     ) -> Result<(), Error> {
         // A V1 index being written goes on disk before its segment goes.
         self.index_written().await?;
-        let bases: Vec<(u64, Format)> = {
+        let bases: Vec<(u64, PathBuf, Option<PathBuf>)> = {
             let state = shared.state.borrow();
             state
                 .segments
                 .range(base..)
-                .map(|(base, info)| (*base, info.format))
-                .filter(|(candidate, _)| including || *candidate != base)
+                .filter(|(candidate, _)| including || **candidate != base)
+                .map(|(base, info)| {
+                    let segment = info.segment_path(&shared.dir, *base);
+                    (*base, segment, info.index_path(&shared.dir, *base))
+                })
                 .collect()
         };
-        for (base, format) in bases.iter().rev() {
-            if *format == Format::V1 {
-                remove_file_if_exists(&v1_index_path(&shared.dir, *base)).await?;
+        for (base, segment, index) in bases.iter().rev() {
+            if let Some(index) = index {
+                remove_file_if_exists(index).await?;
             }
-            compio::fs::remove_file(format.segment_path(&shared.dir, *base)).await?;
+            compio::fs::remove_file(segment).await?;
             // Only once its file is gone: a segment whose removal fails
             // stays in the log, readable.
             if self.active.as_ref().map(Segment::base_offset) == Some(*base) {
@@ -836,8 +842,18 @@ impl Writer {
             if new_head == head {
                 return Ok(());
             }
+            let before_v1 = new_head > first && {
+                let state = shared.state.borrow();
+                state
+                    .segments
+                    .range(..new_head)
+                    .next_back()
+                    .is_some_and(|(_, info)| info.v0)
+            };
             if new_head <= first {
                 self.clear(shared, new_head, 0).await?;
+            } else if before_v1 {
+                self.cut_v0(shared, new_head).await?;
             } else {
                 let (base, format) = {
                     let state = shared.state.borrow();
@@ -984,6 +1000,82 @@ impl Writer {
             self.start_segment(shared, new_head).await?;
         }
         Ok(())
+    }
+
+    /// Truncates so that `new_head` is next, where `new_head - 1` is in a
+    /// segment of the format before V1. fanwal never writes that format (the
+    /// Go WAL would go on writing the segment): it removes the segments
+    /// after that one, zeroes it after the record of `new_head - 1` and
+    /// rewrites its index, both durably, then starts a segment in the log's
+    /// format at `new_head`, whose V1 chain starts from 0.
+    ///
+    /// A crash part way leaves the log as it was or shorter, never with a
+    /// hole; when it leaves the segment last, opening seals it again from
+    /// its data.
+    async fn cut_v0(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+        let options = &shared.options;
+        let last = new_head - 1;
+        let (base, reader) = {
+            let state = shared.state.borrow();
+            let (base, info) = state
+                .segments
+                .range(..=last)
+                .next_back()
+                .expect("a segment holds every offset from the first");
+            (*base, info.reader.clone())
+        };
+        let path = v0_segment_path(&shared.dir, base);
+        let reader = match reader {
+            Some(reader) => reader,
+            None => SegmentReader::open(&path, shared.direct).await?,
+        };
+        let corrupt = |position| Error::Corrupt {
+            segment: base,
+            position,
+        };
+        let limit = reader.file_len().await?;
+        let mut scanner = V1Scanner::new(reader, options.chunk_size, limit, 0, base, 0).v0();
+        let mut positions = Vec::new();
+        let mut found = None;
+        while let V1Scan::Record(record) = scanner.next().await? {
+            if record.offset <= last {
+                let at = u32::try_from(record.position).map_err(|_| corrupt(0))?;
+                positions.extend_from_slice(&at.to_be_bytes());
+                found = Some(record);
+            }
+        }
+        let (reads, bytes) = scanner.reads();
+        shared.metrics.disk_read(reads, bytes);
+        let cut = found
+            .filter(|record| record.offset == last)
+            .ok_or(corrupt(scanner.position()))?
+            .end();
+        let old_end = scanner.position();
+
+        self.remove_segments(shared, base, false).await?;
+        {
+            let mut state = shared.state.borrow_mut();
+            state.head = new_head;
+            state.next_offset = new_head;
+            if let Some(info) = state.segments.get_mut(&base) {
+                info.index.retain(|point| point.first_offset <= last);
+            }
+        }
+        shared
+            .cache
+            .borrow_mut()
+            .remove_from(base, cut / options.chunk_size_u64());
+        if old_end > cut {
+            let zeros = usize::try_from(old_end - cut).expect("inside a segment");
+            zero_durably(&path, cut, zeros).await?;
+        }
+        write_index_file_durable(
+            &v0_index_path(&shared.dir, base),
+            v0::encode_index(&positions),
+        )
+        .await?;
+        self.chain = 0;
+        self.start_segment(shared, new_head).await
     }
 
     /// Makes the segment with `base`, cut at `position`, the one being
@@ -1258,7 +1350,7 @@ impl Writer {
                 (info, keep)
             };
             shared.cache.borrow_mut().remove_segment(*base);
-            if let Err(error) = self.remove_trimmed(shared, *base, *format, keep).await {
+            if let Err(error) = self.remove_trimmed(shared, *base, &info, keep).await {
                 let mut state = shared.state.borrow_mut();
                 state.segments.insert(*base, info);
                 state.first_offset = *base;
@@ -1278,12 +1370,12 @@ impl Writer {
         &self,
         shared: &Rc<Shared>,
         base: u64,
-        format: Format,
+        info: &SegmentInfo,
         keep: bool,
     ) -> Result<(), Error> {
-        let path = format.segment_path(&shared.dir, base);
-        if format == Format::V1 {
-            remove_file_if_exists(&v1_index_path(&shared.dir, base)).await?;
+        let path = info.segment_path(&shared.dir, base);
+        if let Some(index) = info.index_path(&shared.dir, base) {
+            remove_file_if_exists(&index).await?;
         }
         if keep {
             compio::fs::rename(&path, spare_path(&shared.dir, base)).await?;
@@ -1306,6 +1398,21 @@ fn end_generation(shared: &Rc<Shared>, ended: u64, head: u64) {
     state.open_checksums = None;
     state.head = head;
     state.next_offset = head;
+}
+
+/// Writes `len` zeros at `at` in the file at `path`, and syncs them.
+async fn zero_durably(path: &std::path::Path, at: u64, len: usize) -> Result<(), Error> {
+    use compio::io::AsyncWriteAtExt;
+
+    let mut file = compio::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await?;
+    let compio::BufResult(result, _) = file.write_all_at(vec![0; len], at).await;
+    result?;
+    file.sync_data().await?;
+    file.close().await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -104,7 +104,7 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
         (
             info.reader.clone(),
             info.active.then_some(info.written),
-            info.format.segment_path(&shared.dir, key.segment()),
+            info.segment_path(&shared.dir, key.segment()),
             shared.direct,
             shared.options.chunk_size,
             info.format,

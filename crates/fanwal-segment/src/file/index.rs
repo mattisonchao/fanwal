@@ -24,6 +24,26 @@ pub async fn write_index_file(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
     file.close().await
 }
 
+/// Writes `bytes` as the whole file at `path`, created or truncated, and
+/// syncs it: for an index with no CRC, which a crash must not leave torn.
+/// The directory isn't synced: an index file that is missing is rebuilt.
+///
+/// # Errors
+///
+/// When the file can't be written or synced.
+pub async fn write_index_file_durable(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .await?;
+    let BufResult(result, _) = file.write_all_at(bytes, 0).await;
+    result?;
+    file.sync_all().await?;
+    file.close().await
+}
+
 /// The bytes of the file at `path`, or `None` when there is no such file.
 ///
 /// # Errors

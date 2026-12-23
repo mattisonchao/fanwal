@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use fanwal_cache::{Chunk, ChunkKey, CursorSlot};
+use fanwal_codec::v0;
 use fanwal_codec::v1;
 use fanwal_codec::{
     End, Fragment, FragmentKind, HEADER_SIZE, RecordAssembler, Step, chain_seed, decode_batch,
@@ -50,8 +51,11 @@ fn fragment_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8], place: Place
 }
 
 /// The V1 record at `in_chunk` in `chunk`, where `bytes` starts, checked
-/// like [`fragment_at`].
-fn v1_record_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8]) -> v1::Step<'a> {
+/// like [`fragment_at`]; with `v0`, the V0 record there, which has no CRC.
+fn v1_record_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8], v0: bool) -> v1::Step<'a> {
+    if v0 {
+        return v0::next_record(bytes);
+    }
     let verified = chunk.verified();
     if in_chunk < verified
         && let v1::Step::Record(record) = v1::next_record_unchecked(bytes)
@@ -64,6 +68,15 @@ fn v1_record_at<'a>(chunk: &Chunk, in_chunk: usize, bytes: &'a [u8]) -> v1::Step
         chunk.mark_verified(in_chunk, in_chunk + record.size);
     }
     step
+}
+
+/// The record at the start of `bytes`: a V0 one with `v0`, else a V1 one.
+fn parse_record(bytes: &[u8], v0: bool) -> v1::Step<'_> {
+    if v0 {
+        v0::next_record(bytes)
+    } else {
+        v1::next_record(bytes)
+    }
 }
 
 /// A position in the log that reads forward. `!Send`; dropping it releases
@@ -88,6 +101,8 @@ pub struct Cursor {
 /// A V1 record that runs past its chunk, copied as the chunks come.
 struct Joining {
     start: IndexPoint,
+    /// A V0 record.
+    v0: bool,
     /// The record's size, header included.
     size: usize,
     bytes: Vec<u8>,
@@ -279,7 +294,7 @@ impl Cursor {
                     place
                 }
             };
-            let (written, format) = {
+            let (written, format, v0) = {
                 let state = self.shared.state.borrow();
                 // Past its segment: on to the next one.
                 if !self.assembler.is_partial()
@@ -303,7 +318,7 @@ impl Cursor {
                             position: 0,
                         }));
                     }
-                    Some(info) => (info.active.then_some(info.written), info.format),
+                    Some(info) => (info.active.then_some(info.written), info.format, info.v0),
                     None => {
                         // Its segment was trimmed or truncated away.
                         drop(state);
@@ -334,7 +349,7 @@ impl Cursor {
                 valid = valid.min(durable);
             }
             if format == Format::V1 {
-                match self.step_v1(place, &chunk, chunk_start, valid, written) {
+                match self.step_v1(place, &chunk, chunk_start, valid, written, v0) {
                     Some(result) => return Poll::Ready(result),
                     None => continue,
                 }
@@ -439,6 +454,7 @@ impl Cursor {
         chunk_start: u64,
         valid: usize,
         written: Option<u64>,
+        v0: bool,
     ) -> Option<Result<(), Error>> {
         let chunk_size = self.shared.options.chunk_size;
         let in_chunk = usize::try_from(place.position - chunk_start).expect("inside a chunk");
@@ -461,7 +477,7 @@ impl Cursor {
                 }
                 return self.stale_chunk(&place, chunk, chunk_start, written);
             }
-            if let v1::Step::Continues(size) = v1::next_record(&joining.bytes)
+            if let v1::Step::Continues(size) = parse_record(&joining.bytes, joining.v0)
                 && size > joining.size
             {
                 // The header was what crossed; now its size is known.
@@ -469,8 +485,13 @@ impl Cursor {
                 return None;
             }
             let joining = self.joining.take().expect("a record being joined");
-            let (previous, crc, len) = match v1::next_record(&joining.bytes) {
-                v1::Step::Record(record) => (record.previous, record.crc, record.payload.len()),
+            let (previous, crc, header, len) = match parse_record(&joining.bytes, joining.v0) {
+                v1::Step::Record(record) => (
+                    record.previous,
+                    record.crc,
+                    record.size - record.payload.len(),
+                    record.payload.len(),
+                ),
                 _ => return corrupt(joining.start.position),
             };
             place.offset += 1;
@@ -478,10 +499,11 @@ impl Cursor {
             let storage = Storage::Owned(Rc::new(joining.bytes));
             let mut start = joining.start;
             start.crc = previous;
-            self.set_v1_record(place.segment, start, storage, 0, len, crc);
+            let crc = (!joining.v0).then_some(crc);
+            self.set_v1_record(place.segment, start, storage, header, len, crc);
             return Some(Ok(()));
         }
-        match v1_record_at(chunk, in_chunk, bytes) {
+        match v1_record_at(chunk, in_chunk, bytes, v0) {
             v1::Step::Record(mut record) => {
                 // Takes the run of whole records here at once, rather than
                 // one record per call.
@@ -499,16 +521,18 @@ impl Cursor {
                             crc: record.previous,
                         });
                     }
-                    let from = at + v1::HEADER_SIZE;
+                    let from = at + record.size - record.payload.len();
                     entries.push(from..from + record.payload.len());
-                    checksums.push((record.previous, record.crc));
+                    if !v0 {
+                        checksums.push((record.previous, record.crc));
+                    }
                     place.position += record.size as u64;
                     place.offset += 1;
                     at += record.size;
                     if entries.len() == V1_RUN {
                         break;
                     }
-                    match v1_record_at(chunk, at, &bytes[at - in_chunk..]) {
+                    match v1_record_at(chunk, at, &bytes[at - in_chunk..], v0) {
                         v1::Step::Record(next) => record = next,
                         // The next call reads on from here.
                         _ => break,
@@ -528,6 +552,7 @@ impl Cursor {
                 // The header can be cut too; its previous CRC is read once
                 // the record is whole.
                 self.joining = Some(Joining {
+                    v0,
                     start: IndexPoint {
                         first_offset: place.offset,
                         position: place.position,
@@ -579,27 +604,26 @@ impl Cursor {
     }
 
     /// Puts the V1 record that starts at `start` (whose `crc` is the previous
-    /// record's, as stored) into the slot: its entry is `len` bytes after the
-    /// header at `at` in `storage`, and its CRC `crc`.
+    /// record's, as stored) into the slot: its entry is `len` bytes from
+    /// `from` in `storage`, and its CRC `crc` (`None` in V0, which has none).
     fn set_v1_record(
         &mut self,
         segment: u64,
         start: IndexPoint,
         storage: Storage,
-        at: usize,
+        from: usize,
         len: usize,
-        crc: u32,
+        crc: Option<u32>,
     ) {
         if let Some(info) = self.shared.state.borrow_mut().segments.get_mut(&segment) {
             info.add_point(start);
         }
-        let from = at + v1::HEADER_SIZE;
         let entry = from..from + len;
         self.slot.set_pending(Some(Pending {
             first_offset: start.first_offset,
             entries: vec![entry],
             storage,
-            checksums: vec![(start.crc, crc)],
+            checksums: crc.map(|crc| (start.crc, crc)).into_iter().collect(),
         }));
     }
 

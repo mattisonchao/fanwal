@@ -7,12 +7,15 @@ use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_segment::{
     FileName, Segment, cut_path, list_dir, next_path, parse_file_name, remove_file_if_exists,
-    resolve_io_mode, spare_path, sync_dir, v1_index_path, write_index_file,
+    resolve_io_mode, spare_path, sync_dir, v0_index_path, v0_segment_path, v1_index_path,
+    write_index_file,
 };
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::recover::{Recovered, SealedError, load_sealed_v1, recover_v1, recover_v2};
+use crate::log::recover::{
+    Recovered, SealedError, load_sealed_v0, load_sealed_v1, recover_v1, recover_v2,
+};
 use crate::log::{Format, Options};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
@@ -22,6 +25,8 @@ use crate::write::Writer;
 /// The segment files found in a log's directory, by base offset.
 #[derive(Default)]
 struct Listing {
+    /// Segments of the Go WAL's format before V1 (`.txn`), read only.
+    v0: Vec<u64>,
     v1: Vec<u64>,
     v2: Vec<u64>,
     spares: Vec<u64>,
@@ -53,14 +58,10 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             Some(FileName::Segment(base)) => listing.v2.push(base),
             Some(FileName::Spare(base)) => listing.spares.push(base),
             Some(FileName::V1Segment(base)) => listing.v1.push(base),
-            Some(FileName::BeforeV1(_)) => {
-                return Err(Error::UnsupportedFormat {
-                    file: dir.join(name),
-                });
-            }
+            Some(FileName::V0Segment(base)) => listing.v0.push(base),
             Some(FileName::Reset(base)) => listing.reset = Some((base, Format::V2)),
             Some(FileName::V1Reset(base)) => listing.reset = Some((base, Format::V1)),
-            Some(FileName::V1Index(_)) | None => {}
+            Some(FileName::V1Index(_) | FileName::V0Index(_)) | None => {}
         }
     }
     // A next segment file a crash left behind was never named after a
@@ -92,6 +93,25 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         remove_empty_v1(&dir, v1).await?;
         listing.v1.pop();
     }
+    listing.v0.sort_unstable();
+    let newer = listing.v1.first().into_iter().chain(listing.v2.first());
+    if let Some(&first_newer) = newer.min() {
+        // A segment of the format before V1 at the base of a newer one is
+        // the empty one sealing it was removing when it crashed (see
+        // `seal_v0_tail`); any other one after a newer segment isn't a log
+        // the Go WAL or fanwal writes.
+        while let Some(&v0) = listing.v0.last()
+            && v0 >= first_newer
+        {
+            if !listing.v1.contains(&v0) && !listing.v2.contains(&v0) {
+                return Err(Error::UnsupportedFormat {
+                    file: v0_segment_path(&dir, v0),
+                });
+            }
+            remove_v0(&dir, v0).await?;
+            listing.v0.pop();
+        }
+    }
     while listing.spares.len() > options.recycle_segments {
         let base = listing.spares.pop().expect("more spares than kept");
         compio::fs::remove_file(spare_path(&dir, base)).await?;
@@ -100,21 +120,31 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let mut segments = BTreeMap::new();
     let mut tail = if let Some(last) = listing.v2.last() {
         recover_v2(&dir, *last, true, &options, direct, &metrics).await?
-    } else if listing.v1.is_empty() {
-        match options.format {
-            Format::V1 => recover_v1(&dir, 0, 0, false, &options, direct, &metrics).await?,
-            Format::V2 => recover_v2(&dir, 0, false, &options, direct, &metrics).await?,
-        }
+    } else if listing.v1.is_empty() && listing.v0.is_empty() {
+        create_tail(&dir, 0, &options, direct, &metrics).await?
     } else {
         // The last V1 segment is the one being written. The one before it
-        // seeds its chain; when that one holds no entry, the last one was
-        // never acknowledged either and goes.
+        // (V1, or before V1, whose chain ends at 0) seeds its chain; when
+        // that one holds no entry, the last one was never acknowledged
+        // either and goes.
         let mut seed = 0;
-        while listing.v1.len() > 1 {
-            let last = listing.v1[listing.v1.len() - 1];
-            let before = listing.v1[listing.v1.len() - 2];
-            match load_sealed_v1(&dir, before, &options, direct, &metrics).await {
-                Ok(sealed) => {
+        while let Some(&last) = listing.v1.last() {
+            let loaded = match listing.v1.len() {
+                1 => match listing.v0.last() {
+                    Some(&before) => {
+                        let loaded = load_sealed_v0(&dir, before, &options, direct, &metrics).await;
+                        loaded.map(|sealed| (before, sealed))
+                    }
+                    None => break,
+                },
+                len => {
+                    let before = listing.v1[len - 2];
+                    let loaded = load_sealed_v1(&dir, before, &options, direct, &metrics).await;
+                    loaded.map(|sealed| (before, sealed))
+                }
+            };
+            match loaded {
+                Ok((before, sealed)) => {
                     seed = sealed.last_crc;
                     segments.insert(before, sealed.info);
                     break;
@@ -128,13 +158,17 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
                 Err(SealedError::Failed(error)) => return Err(error),
             }
         }
-        let last = *listing.v1.last().expect("a V1 segment");
-        listing.v1.pop();
-        recover_v1(&dir, last, seed, true, &options, direct, &metrics).await?
+        match listing.v1.pop() {
+            Some(last) => recover_v1(&dir, last, seed, true, &options, direct, &metrics).await?,
+            None => {
+                let last = listing.v0.pop().expect("a segment before V1");
+                seal_v0_tail(&dir, last, &mut segments, &options, direct, &metrics).await?
+            }
+        }
     };
 
-    // The other sealed V1 segments; one that can't be read stays listed and
-    // fails the reads that reach it.
+    // The other sealed V1 segments, and those before V1; one that can't be
+    // read stays listed and fails the reads that reach it.
     for base in &listing.v1 {
         if segments.contains_key(base) {
             continue;
@@ -143,6 +177,20 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             Ok(sealed) => sealed.info,
             Err(_) => {
                 let mut info = SegmentInfo::sealed(Format::V1);
+                info.damaged = true;
+                info
+            }
+        };
+        segments.insert(*base, info);
+    }
+    for base in &listing.v0 {
+        if segments.contains_key(base) {
+            continue;
+        }
+        let info = match load_sealed_v0(&dir, *base, &options, direct, &metrics).await {
+            Ok(sealed) => sealed.info,
+            Err(_) => {
+                let mut info = SegmentInfo::sealed_v0();
                 info.damaged = true;
                 info
             }
@@ -297,12 +345,17 @@ async fn finish_reset(
 ) -> Result<(), Error> {
     listing.v2.sort_unstable();
     listing.v1.sort_unstable();
+    listing.v0.sort_unstable();
     for old in listing.v2.drain(..).rev() {
         compio::fs::remove_file(Format::V2.segment_path(dir, old)).await?;
     }
     for old in listing.v1.drain(..).rev() {
         remove_file_if_exists(&v1_index_path(dir, old)).await?;
         compio::fs::remove_file(Format::V1.segment_path(dir, old)).await?;
+    }
+    for old in listing.v0.drain(..).rev() {
+        remove_file_if_exists(&v0_index_path(dir, old)).await?;
+        compio::fs::remove_file(v0_segment_path(dir, old)).await?;
     }
     compio::fs::rename(format.reset_path(dir, base), format.segment_path(dir, base)).await?;
     sync_dir(dir).await?;
@@ -320,6 +373,61 @@ async fn remove_empty_v1(dir: &std::path::Path, base: u64) -> Result<(), Error> 
     compio::fs::remove_file(Format::V1.segment_path(dir, base)).await?;
     sync_dir(dir).await?;
     Ok(())
+}
+
+/// Removes the segment of the format before V1 at `base`, which holds no
+/// entry or is replaced, and its index, durably.
+async fn remove_v0(dir: &std::path::Path, base: u64) -> Result<(), Error> {
+    remove_file_if_exists(&v0_index_path(dir, base)).await?;
+    compio::fs::remove_file(v0_segment_path(dir, base)).await?;
+    sync_dir(dir).await?;
+    Ok(())
+}
+
+/// Creates the segment the log writes next, at `base`, in its format.
+async fn create_tail(
+    dir: &std::path::Path,
+    base: u64,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<Recovered, Error> {
+    match options.format {
+        Format::V1 => recover_v1(dir, base, 0, false, options, direct, metrics).await,
+        Format::V2 => recover_v2(dir, base, false, options, direct, metrics).await,
+    }
+}
+
+/// The last segment is of the format before V1: the one the Go WAL was
+/// writing. fanwal never writes that format, so it seals it, rebuilding its
+/// index from the segment (one left next to it may be stale, as the Go WAL
+/// has it), and starts a segment in the log's format at the head. The V1
+/// chain starts from 0 there, as the Go WAL's does after a segment with no
+/// CRC. One with no entry is replaced by the new segment at its base.
+async fn seal_v0_tail(
+    dir: &std::path::Path,
+    base: u64,
+    segments: &mut BTreeMap<u64, SegmentInfo>,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<Recovered, Error> {
+    remove_file_if_exists(&v0_index_path(dir, base)).await?;
+    match load_sealed_v0(dir, base, options, direct, metrics).await {
+        Ok(sealed) => {
+            segments.insert(base, sealed.info);
+            create_tail(dir, sealed.head, options, direct, metrics).await
+        }
+        Err(SealedError::Empty) => {
+            // The new segment is made, its name durable, before the empty
+            // one goes: a crash in between leaves both at the same base,
+            // and the next open removes the old one.
+            let tail = create_tail(dir, base, options, direct, metrics).await?;
+            remove_v0(dir, base).await?;
+            Ok(tail)
+        }
+        Err(SealedError::Failed(error)) => Err(error),
+    }
 }
 
 #[cfg(test)]

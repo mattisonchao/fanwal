@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
+use fanwal_codec::v0;
 use fanwal_codec::v1;
 use fanwal_codec::{RecordWriter, decode_batch, log_number};
 use fanwal_segment::{
     AnySegment, Segment, SegmentReader, read_index_file, remove_file_if_exists, v1_index_path,
-    write_index_file,
+    write_index_file, write_index_file_durable,
 };
 
 use crate::error::Error;
@@ -37,6 +38,8 @@ impl Recovered {
 pub(crate) struct SealedV1 {
     pub(crate) info: SegmentInfo,
     pub(crate) last_crc: u32,
+    /// The offset after its last entry.
+    pub(crate) head: u64,
 }
 
 /// Why a sealed V1 segment can't be read.
@@ -62,16 +65,51 @@ pub(crate) async fn load_sealed_v1(
     direct: bool,
     metrics: &LogMetrics,
 ) -> Result<SealedV1, SealedError> {
-    let reader = SegmentReader::open(&Format::V1.segment_path(dir, base), direct)
+    let info = SegmentInfo::sealed(Format::V1);
+    load_sealed(dir, info, base, options, direct, metrics).await
+}
+
+/// The same for a segment of the format before V1 (`.txn`). Its index has
+/// no CRC and its records none either: a rebuild ends at the first record
+/// that doesn't fit, as the Go WAL's does.
+pub(crate) async fn load_sealed_v0(
+    dir: &Path,
+    base: u64,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<SealedV1, SealedError> {
+    let info = SegmentInfo::sealed_v0();
+    load_sealed(dir, info, base, options, direct, metrics).await
+}
+
+async fn load_sealed(
+    dir: &Path,
+    mut info: SegmentInfo,
+    base: u64,
+    options: &Options,
+    direct: bool,
+    metrics: &LogMetrics,
+) -> Result<SealedV1, SealedError> {
+    let v0 = info.v0;
+    let reader = SegmentReader::open(&info.segment_path(dir, base), direct)
         .await
         .map_err(Error::from)?;
     let limit = reader.file_len().await.map_err(Error::from)?;
-    let index_path = v1_index_path(dir, base);
+    let index_path = info.index_path(dir, base).expect("a V1 or V0 segment");
     let stored = read_index_file(&index_path).await.map_err(Error::Io)?;
-    let positions = match stored.as_deref().map(v1::decode_index) {
+    let decoded = stored.as_deref().map(|file| {
+        if v0 {
+            v0::decode_index(file)
+        } else {
+            v1::decode_index(file)
+        }
+    });
+    let positions = match decoded {
         Some(Ok(positions)) => positions.to_vec(),
         _ => {
-            let mut scanner = V1Scanner::new(reader.clone(), options.chunk_size, limit, 0, base, 0);
+            let scanner = V1Scanner::new(reader.clone(), options.chunk_size, limit, 0, base, 0);
+            let mut scanner = if v0 { scanner.v0() } else { scanner };
             let mut positions = Vec::new();
             loop {
                 match scanner.next().await? {
@@ -79,6 +117,7 @@ pub(crate) async fn load_sealed_v1(
                         positions.extend_from_slice(&position_bytes(base, record.position)?);
                     }
                     V1Scan::End => break,
+                    V1Scan::Bad if v0 => break,
                     V1Scan::Bad => {
                         return Err(SealedError::Failed(Error::Corrupt {
                             segment: base,
@@ -94,14 +133,18 @@ pub(crate) async fn load_sealed_v1(
             }
             // As the format has it, a failed write leaves the index to be
             // rebuilt again next time.
-            let _ = write_index_file(&index_path, v1::encode_index(&positions)).await;
+            let _ = if v0 {
+                write_index_file_durable(&index_path, v0::encode_index(&positions)).await
+            } else {
+                write_index_file(&index_path, v1::encode_index(&positions)).await
+            };
             positions
         }
     };
     let count = positions.len() / 4;
     let last_position = v1::index_position(&positions, count - 1).expect("a last entry");
     let last_offset = base + count as u64 - 1;
-    let mut scanner = V1Scanner::new(
+    let scanner = V1Scanner::new(
         reader.clone(),
         options.chunk_size,
         limit,
@@ -109,6 +152,7 @@ pub(crate) async fn load_sealed_v1(
         last_offset,
         0,
     );
+    let mut scanner = if v0 { scanner.v0() } else { scanner };
     let next = scanner.next().await?;
     let (reads, bytes) = scanner.reads();
     metrics.disk_read(reads, bytes);
@@ -118,7 +162,6 @@ pub(crate) async fn load_sealed_v1(
             position: last_position.into(),
         }));
     };
-    let mut info = SegmentInfo::sealed(Format::V1);
     info.reader = Some(reader);
     for (offset, position) in (base..).zip(positions.as_chunks::<4>().0) {
         let position = u32::from_be_bytes(*position);
@@ -131,6 +174,7 @@ pub(crate) async fn load_sealed_v1(
     Ok(SealedV1 {
         info,
         last_crc: last.crc,
+        head: last_offset + 1,
     })
 }
 

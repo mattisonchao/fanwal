@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use fanwal_codec::v0;
 use fanwal_codec::v1;
 use fanwal_segment::SegmentReader;
 
@@ -26,6 +27,8 @@ pub(crate) struct V1Scanner {
     keep: usize,
     /// Reads from disk, and their bytes.
     reads: (u64, u64),
+    /// Reads V0 records.
+    v0: bool,
 }
 
 /// A record the scanner read.
@@ -77,7 +80,15 @@ impl V1Scanner {
             kept: VecDeque::new(),
             keep,
             reads: (0, 0),
+            v0: false,
         }
+    }
+
+    /// The same scanner, reading V0 records. They have no CRC: only one
+    /// that runs past the limit is [`V1Scan::Bad`].
+    pub(crate) fn v0(mut self) -> V1Scanner {
+        self.v0 = true;
+        self
     }
 
     /// The position of the next record.
@@ -102,15 +113,25 @@ impl V1Scanner {
 
     /// The next record.
     pub(crate) async fn next(&mut self) -> Result<V1Scan, Error> {
-        let header = v1::HEADER_SIZE as u64;
-        if self.position + header > self.limit {
+        let header_size = if self.v0 {
+            v0::HEADER_SIZE
+        } else {
+            v1::HEADER_SIZE
+        };
+        if self.position + header_size as u64 > self.limit {
             return Ok(V1Scan::End);
         }
-        let mut need = v1::HEADER_SIZE;
+        let mut need = header_size;
         loop {
             let (offset, position) = (self.offset, self.position);
+            let v0 = self.v0;
             let bytes = self.fill(need).await?;
-            match v1::next_record(bytes) {
+            let step = if v0 {
+                v0::next_record(bytes)
+            } else {
+                v1::next_record(bytes)
+            };
+            match step {
                 v1::Step::Record(record) => {
                     let scanned = V1Scanned {
                         offset,

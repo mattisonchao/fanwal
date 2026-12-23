@@ -1,13 +1,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use compio::runtime::JoinHandle;
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
-use fanwal_segment::SegmentReader;
+use fanwal_segment::{SegmentReader, v0_index_path, v0_segment_path, v1_index_path};
 
 use crate::error::Error;
 use crate::log::{Format, Options};
@@ -122,6 +122,9 @@ pub(crate) struct SegmentInfo {
     /// A sealed V1 segment whose index couldn't be read or rebuilt: reading
     /// it fails.
     pub(crate) damaged: bool,
+    /// A sealed segment of the Go WAL's format before V1 (`.txn`), read as
+    /// a V1 one with V0 records: always sealed, never written.
+    pub(crate) v0: bool,
 }
 
 impl SegmentInfo {
@@ -129,10 +132,37 @@ impl SegmentInfo {
         SegmentInfo {
             format,
             damaged: false,
+            v0: false,
             reader: None,
             written: 0,
             active: false,
             index: Vec::new(),
+        }
+    }
+
+    /// A sealed segment of the format before V1.
+    pub(crate) fn sealed_v0() -> SegmentInfo {
+        let mut info = SegmentInfo::sealed(Format::V1);
+        info.v0 = true;
+        info
+    }
+
+    /// The path of the segment with `base` in `dir`.
+    pub(crate) fn segment_path(&self, dir: &Path, base: u64) -> PathBuf {
+        if self.v0 {
+            v0_segment_path(dir, base)
+        } else {
+            self.format.segment_path(dir, base)
+        }
+    }
+
+    /// The path of the index file of the segment with `base` in `dir`, for
+    /// the formats that have one.
+    pub(crate) fn index_path(&self, dir: &Path, base: u64) -> Option<PathBuf> {
+        match (self.v0, self.format) {
+            (true, _) => Some(v0_index_path(dir, base)),
+            (false, Format::V1) => Some(v1_index_path(dir, base)),
+            (false, Format::V2) => None,
         }
     }
 

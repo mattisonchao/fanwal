@@ -3,11 +3,12 @@ use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use fanwal_codec::v0;
 use fanwal_codec::v1::Step as V1Step;
 
 use super::*;
 use crate::testing::{
-    CHUNK, SEGMENT, TestCommit, append_all, builder, file_names, read_all, shared, temp_dir,
+    CHUNK, SEGMENT, TestCommit, append_all, builder, entry, file_names, read_all, shared, temp_dir,
     v1_builder, v1_path, v2_path,
 };
 
@@ -181,22 +182,341 @@ async fn spares_beyond_the_count_kept_are_removed() {
 }
 
 #[compio::test]
-async fn files_of_the_format_before_v1_are_refused() {
-    for name in ["0.txn", "0.idx"] {
+async fn a_segment_before_v1_after_a_newer_one_is_refused() {
+    for v2 in [false, true] {
         let dir = temp_dir();
-        std::fs::write(dir.path().join(name), [0; 16]).expect("writes");
-        for opened in [
-            builder(dir.path()).open().await,
-            v1_builder(dir.path()).open().await,
-        ] {
-            match opened {
-                Err(Error::UnsupportedFormat { file }) => {
-                    assert_eq!(file, dir.path().join(name), "the file is named");
-                }
-                other => panic!("{name} is refused, got {other:?}"),
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        let log = opened.open().await.expect("opens");
+        append_all(&log, 0..5).await;
+        log.close().await.expect("closes");
+        write_v0(dir.path(), 3, 3..4, false);
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        match opened.open().await {
+            Err(Error::UnsupportedFormat { file }) => {
+                assert_eq!(file, v0_segment_path(dir.path(), 3), "the file is named");
             }
+            other => panic!("refused, got {other:?}"),
         }
     }
+}
+
+#[compio::test]
+async fn an_index_before_v1_alone_is_left_alone() {
+    let dir = temp_dir();
+    std::fs::write(v0_index_path(dir.path(), 0), [0; 8]).expect("writes");
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.head(), 0, "a new log");
+    assert!(v0_index_path(dir.path(), 0).exists(), "not a log's file");
+}
+
+/// Writes the segment of the format before V1 with `base` holding
+/// `entry(offsets)`, preallocated with zeros as the Go WAL does, and its
+/// index when `index`. The positions written.
+fn write_v0(dir: &Path, base: u64, offsets: std::ops::Range<u64>, index: bool) -> Vec<u8> {
+    let mut segment = Vec::new();
+    let mut positions = Vec::new();
+    for offset in offsets {
+        let position = u32::try_from(segment.len()).expect("small");
+        positions.extend_from_slice(&position.to_be_bytes());
+        let bytes = entry(offset);
+        let size = u32::try_from(bytes.len()).expect("small");
+        segment.extend_from_slice(&size.to_be_bytes());
+        segment.extend_from_slice(&bytes);
+    }
+    segment.resize(segment.len() + 1000, 0);
+    std::fs::write(v0_segment_path(dir, base), segment).expect("writes");
+    if index {
+        std::fs::write(v0_index_path(dir, base), v0::encode_index(&positions)).expect("writes");
+    }
+    positions
+}
+
+/// The bases of the log's segments, with whether each is before V1.
+fn v0_segments(log: &Log) -> Vec<(u64, bool)> {
+    shared(log)
+        .state
+        .borrow()
+        .segments
+        .iter()
+        .map(|(base, info)| (*base, info.v0))
+        .collect()
+}
+
+/// Reads `[from, to)` and checks the checksums: none before V1, then a V1
+/// chain from 0 after it, from offset `v1` on.
+async fn read_across(log: &Log, from: u64, to: u64, v1: u64) {
+    read_all(log, from, to).await;
+    let mut cursor = log.cursor(from).expect("a cursor inside the log");
+    let mut previous = 0;
+    for offset in from..to {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        if offset < v1 {
+            assert_eq!(read.checksum(), None, "no CRC before V1, at {offset}");
+            assert_eq!(read.meta().previous_checksum, None);
+        } else {
+            previous = v1::checksum(previous, &entry(offset));
+            assert_eq!(read.checksum(), Some(previous), "the V1 chain at {offset}");
+        }
+    }
+}
+
+#[compio::test]
+async fn the_go_wal_golden_log_reads_and_goes_on() {
+    // Written by the Go WAL: 0..=10 in the format before V1, from an empty
+    // `0.txn`, then 11 in V1, chained from 0.
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fanwal-codec/testdata/v0/log");
+    let dir = temp_dir();
+    for name in ["0.txn", "0.idx", "11.txnx", "11.idxx"] {
+        std::fs::copy(golden.join(name), dir.path().join(name)).expect("copies");
+    }
+    let raw = std::fs::read(golden.join("0.txn")).expect("reads");
+    let mut expected = Vec::new();
+    let mut at = 0;
+    while let V1Step::Record(record) = v0::next_record(&raw[at..]) {
+        expected.push(record.payload.to_vec());
+        at += record.size;
+    }
+    assert_eq!(expected.len(), 11, "Go wrote 0..=10 before V1");
+    let raw = std::fs::read(golden.join("11.txnx")).expect("reads");
+    let V1Step::Record(last) = v1::next_record(&raw) else {
+        panic!("Go's V1 record");
+    };
+    assert_eq!(last.previous, 0, "Go's V1 chain starts from 0");
+    expected.push(last.payload.to_vec());
+
+    let mut tail_crc = last.crc;
+    for _ in 0..2 {
+        let log = v1_builder(dir.path()).open().await.expect("opens");
+        assert_eq!(log.first_offset(), 0);
+        assert_eq!(v0_segments(&log)[0], (0, true), "0.txn is read only");
+        let mut cursor = log.cursor(0).expect("a cursor at the start");
+        for (offset, bytes) in (0..).zip(&expected) {
+            let read = cursor.next().await.expect("reads").expect("an entry");
+            assert_eq!(read.offset(), offset);
+            assert_eq!(*read, **bytes, "entry {offset}");
+            if offset == 11 {
+                assert_eq!(read.checksum(), Some(last.crc), "Go's CRC");
+            } else if offset < 11 {
+                assert_eq!(read.checksum(), None, "no CRC before V1");
+            }
+        }
+        let appended = log.append(b"fanwal").await.expect("appends");
+        assert_eq!(
+            appended.previous_checksum,
+            Some(tail_crc),
+            "the chain goes on"
+        );
+        tail_crc = appended.checksum.expect("a V1 checksum");
+        expected.push(b"fanwal".to_vec());
+        log.close().await.expect("closes");
+    }
+    for name in ["0.txn", "0.idx"] {
+        assert_eq!(
+            std::fs::read(dir.path().join(name)).expect("reads"),
+            std::fs::read(golden.join(name)).expect("reads"),
+            "{name} is never written"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_last_segment_before_v1_is_sealed_and_rolled_over() {
+    for v2 in [false, true] {
+        let dir = temp_dir();
+        write_v0(dir.path(), 0, 0..10, true);
+        let positions = write_v0(dir.path(), 10, 10..30, false);
+        // A stale index from an older run of the Go WAL.
+        std::fs::write(v0_index_path(dir.path(), 10), [0, 0, 0, 0]).expect("writes");
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        let log = opened.open().await.expect("opens");
+        assert_eq!((log.first_offset(), log.head()), (0, 30));
+        assert_eq!(v0_segments(&log), [(0, true), (10, true), (30, false)]);
+        let format = if v2 { Format::V2 } else { Format::V1 };
+        assert_eq!(
+            segments(&log)[2],
+            (30, format, true),
+            "written in the log's format"
+        );
+        assert_eq!(
+            std::fs::read(v0_index_path(dir.path(), 10)).expect("reads"),
+            positions,
+            "the index is rebuilt from the segment"
+        );
+        append_all(&log, 30..40).await;
+        if v2 {
+            read_all(&log, 0, 40).await;
+        } else {
+            read_across(&log, 0, 40, 30).await;
+        }
+        log.close().await.expect("closes");
+
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        let log = opened.open().await.expect("reopens");
+        assert_eq!((log.first_offset(), log.head()), (0, 40));
+        if v2 {
+            read_all(&log, 0, 40).await;
+        } else {
+            read_across(&log, 0, 40, 30).await;
+        }
+    }
+}
+
+#[compio::test]
+async fn an_empty_last_segment_before_v1_is_replaced() {
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..10, true);
+    write_v0(dir.path(), 10, 10..10, false);
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.head(), 10);
+    assert_eq!(segments(&log)[1], (10, Format::V1, true));
+    assert!(
+        !v0_segment_path(dir.path(), 10).exists(),
+        "the empty one is gone"
+    );
+    append_all(&log, 10..20).await;
+    read_across(&log, 0, 20, 10).await;
+
+    // Replacing one left beside the new segment by a crash is finished.
+    drop(log);
+    write_v0(dir.path(), 10, 10..10, false);
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert!(!v0_segment_path(dir.path(), 10).exists(), "removed again");
+    read_across(&log, 0, 20, 10).await;
+}
+
+#[compio::test]
+async fn a_v1_segment_after_an_empty_one_before_v1_is_removed() {
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..10, true);
+    write_v0(dir.path(), 10, 10..10, false);
+    // Never acknowledged: the segment before it holds nothing.
+    std::fs::write(v1_path(dir.path(), 10), vec![0; 100]).expect("writes");
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.head(), 10);
+    assert_eq!(v0_segments(&log), [(0, true), (10, false)]);
+    assert!(!v0_segment_path(dir.path(), 10).exists());
+}
+
+#[compio::test]
+async fn an_empty_sealed_segment_before_v1_fails_only_its_reads() {
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..10, false);
+    write_v0(dir.path(), 10, 10..10, false);
+    write_v0(dir.path(), 20, 20..30, true);
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.head(), 30);
+    read_all(&log, 0, 10).await;
+    read_all(&log, 20, 30).await;
+    let mut cursor = log.cursor(10).expect("a cursor");
+    assert!(matches!(
+        cursor.next().await,
+        Err(Error::Corrupt { segment: 10, .. })
+    ));
+}
+
+#[compio::test]
+async fn trimming_removes_segments_before_v1_and_their_indexes() {
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..10, true);
+    write_v0(dir.path(), 10, 10..20, true);
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 20..25).await;
+    log.trim(15).await.expect("trims");
+    assert_eq!(log.first_offset(), 10);
+    assert!(!v0_segment_path(dir.path(), 0).exists());
+    assert!(!v0_index_path(dir.path(), 0).exists());
+    log.trim(25).await.expect("trims");
+    assert_eq!(log.first_offset(), 20);
+    assert!(!v0_segment_path(dir.path(), 10).exists());
+    assert!(!v0_index_path(dir.path(), 10).exists());
+    read_across(&log, 20, 25, 20).await;
+}
+
+#[compio::test]
+async fn truncating_into_a_segment_before_v1_cuts_it_and_starts_a_new_one() {
+    for v2 in [false, true] {
+        let dir = temp_dir();
+        write_v0(dir.path(), 0, 0..10, true);
+        let positions = write_v0(dir.path(), 10, 10..20, true);
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        let log = opened.open().await.expect("opens");
+        append_all(&log, 20..30).await;
+        read_all(&log, 0, 30).await;
+
+        log.truncate(15).await.expect("truncates");
+        assert_eq!(log.head(), 15);
+        assert_eq!(v0_segments(&log), [(0, true), (10, true), (15, false)]);
+        assert_eq!(
+            std::fs::read(v0_index_path(dir.path(), 10)).expect("reads"),
+            positions[..20],
+            "the index keeps 10..15"
+        );
+        let segment = std::fs::read(v0_segment_path(dir.path(), 10)).expect("reads");
+        let cut =
+            usize::try_from(u32::from_be_bytes(positions[20..24].try_into().unwrap())).unwrap();
+        assert!(
+            segment[cut..].iter().all(|byte| *byte == 0),
+            "zeroed after 14"
+        );
+        append_all(&log, 15..25).await;
+        read_all(&log, 0, 25).await;
+        if !v2 {
+            read_across(&log, 0, 25, 15).await;
+        }
+        log.close().await.expect("closes");
+        let opened = if v2 {
+            builder(dir.path())
+        } else {
+            v1_builder(dir.path())
+        };
+        let log = opened.open().await.expect("reopens");
+        assert_eq!(log.head(), 25);
+        read_all(&log, 0, 25).await;
+
+        // At a segment's base: nothing to cut, the next one goes.
+        log.truncate(10).await.expect("truncates");
+        assert_eq!(v0_segments(&log), [(0, true), (10, false)]);
+        assert!(!v0_segment_path(dir.path(), 10).exists());
+        assert!(!v0_index_path(dir.path(), 10).exists());
+        append_all(&log, 10..12).await;
+        read_all(&log, 0, 12).await;
+
+        // Before the first: a reset.
+        log.truncate(0).await.expect("truncates");
+        assert_eq!(v0_segments(&log), [(0, false)]);
+        assert!(!v0_segment_path(dir.path(), 0).exists());
+    }
+}
+
+#[compio::test]
+async fn a_reset_cut_short_removes_segments_before_v1() {
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..10, true);
+    std::fs::write(Format::V1.reset_path(dir.path(), 50), vec![0; 100]).expect("writes");
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!((log.first_offset(), log.head()), (50, 50));
+    assert!(!v0_segment_path(dir.path(), 0).exists());
+    assert!(!v0_index_path(dir.path(), 0).exists());
 }
 
 #[compio::test]
@@ -546,4 +866,19 @@ async fn a_cut_file_left_behind_is_removed() {
     let log = builder(dir.path()).open().await.expect("reopens");
     assert_eq!(log.head(), 10, "the log is as it was");
     assert!(!dir.path().join("cut.seg").exists(), "the file is gone");
+}
+
+#[compio::test]
+async fn records_before_v1_across_chunks_read_back() {
+    // About 70 KiB: records, and headers, cross the 32 KiB chunks.
+    let dir = temp_dir();
+    write_v0(dir.path(), 0, 0..200, true);
+    write_v0(dir.path(), 200, 200..400, false);
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    assert_eq!(log.head(), 400);
+    for from in [0, 1, 57, 199, 200, 333] {
+        read_across(&log, from, 400, 400).await;
+    }
+    append_all(&log, 400..410).await;
+    read_across(&log, 150, 410, 400).await;
 }

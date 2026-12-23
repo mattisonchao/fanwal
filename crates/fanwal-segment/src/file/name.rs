@@ -15,9 +15,11 @@ pub enum FileName {
     V1Segment(u64),
     /// A V1 segment's index (`<base>.idxx`), with the segment's base offset.
     V1Index(u64),
-    /// A segment or index of the format before V1 (`.txn`, `.idx`), which
-    /// fanwal doesn't read.
-    BeforeV1(u64),
+    /// A segment of the Go WAL's format before V1 (`<base>.txn`), read only,
+    /// with its base offset.
+    V0Segment(u64),
+    /// Its index (`<base>.idx`), with the segment's base offset.
+    V0Index(u64),
     /// The V2 segment a reset made at this base offset, waiting for the old
     /// segments to go before it is named (`reset-<base>.seg`). Once it
     /// exists, the reset is decided: opening the log finishes it.
@@ -82,6 +84,20 @@ pub fn v1_index_path(dir: &Path, base: u64) -> PathBuf {
     dir.join(format!("{base}.idxx"))
 }
 
+/// The path of the segment of the format before V1 with `base` offset: the
+/// offset in decimal.
+#[must_use]
+pub fn v0_segment_path(dir: &Path, base: u64) -> PathBuf {
+    dir.join(format!("{base}.txn"))
+}
+
+/// The path of the index of the segment of the format before V1 with `base`
+/// offset.
+#[must_use]
+pub fn v0_index_path(dir: &Path, base: u64) -> PathBuf {
+    dir.join(format!("{base}.idx"))
+}
+
 /// What the file `name` is, or `None` for a file that isn't a log's.
 #[must_use]
 pub fn parse_file_name(name: &str) -> Option<FileName> {
@@ -109,7 +125,8 @@ pub fn parse_file_name(name: &str) -> Option<FileName> {
     match extension {
         "txnx" => Some(FileName::V1Segment(base)),
         "idxx" => Some(FileName::V1Index(base)),
-        "txn" | "idx" => Some(FileName::BeforeV1(base)),
+        "txn" => Some(FileName::V0Segment(base)),
+        "idx" => Some(FileName::V0Index(base)),
         _ => None,
     }
 }

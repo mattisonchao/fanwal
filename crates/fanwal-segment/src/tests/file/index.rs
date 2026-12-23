@@ -98,3 +98,22 @@ async fn a_directory_is_no_index_file() {
         "a directory opens but can't be read as an index"
     );
 }
+
+#[compio::test]
+async fn durable_index_files_are_written_whole_and_read_back() {
+    let dir = temp_dir();
+    let path = crate::file::v0_index_path(dir.path(), 3);
+    write_index_file_durable(&path, vec![0, 0, 0, 1, 0, 0, 0, 9])
+        .await
+        .unwrap();
+    write_index_file_durable(&path, vec![0, 0, 0, 1])
+        .await
+        .unwrap();
+    assert_eq!(
+        read_index_file(&path).await.unwrap(),
+        Some(vec![0, 0, 0, 1]),
+        "a rewrite truncates the longer file it replaces"
+    );
+    let missing = dir.path().join("missing").join("3.idx");
+    assert!(write_index_file_durable(&missing, vec![1]).await.is_err());
+}
