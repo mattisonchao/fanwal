@@ -18,6 +18,9 @@ pub enum IndexError {
     /// The CRC doesn't match the positions.
     #[error("the index file's CRC doesn't match")]
     Checksum,
+    /// Not a whole number of positions.
+    #[error("the index file isn't a whole number of positions")]
+    Length,
 }
 
 /// The index file for `positions`: each entry's position in the segment as

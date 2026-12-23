@@ -1,6 +1,6 @@
 [package]
 name = "fanwal-codec"
-description = "fanwal's segment formats, V1 and V2: records, the chained CRC, batches and the V1 index (internal)"
+description = "fanwal's segment formats, V1 and V2 (and reading the Go WAL's format before V1): records, the chained CRC, batches and the V1 index (internal)"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
