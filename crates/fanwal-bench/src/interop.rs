@@ -84,7 +84,9 @@ pub(crate) fn dump_command(args: &Args) -> Result<(), String> {
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or("the log closed")?;
-                let crc = entry.checksum().ok_or("an entry without a V1 checksum")?;
+                // The Go WAL reports 0 for an entry of its format before V1,
+                // which has no CRC.
+                let crc = entry.checksum().unwrap_or(0);
                 writeln!(out, "{} {crc:08x} {}", entry.offset(), to_hex(&entry))
                     .map_err(|error| error.to_string())?;
             }
