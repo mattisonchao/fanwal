@@ -13,6 +13,10 @@
 //! with the earliest offset, so a slow cursor reads from disk and the writer
 //! is never blocked.
 //!
+//! Logs of one thread (a log per shard, say) can share one memory budget, a
+//! [`Cache`] given to each with [`LogBuilder::cache`]: each keeps its own
+//! chunks, and when it is full the log holding the most memory gives one up.
+//!
 //! ```no_run
 //! # async fn example(encoded: &[u8], from: u64) -> Result<(), fanwal::Error> {
 //! use fanwal::Log;
@@ -61,5 +65,5 @@ mod write;
 
 pub use error::Error;
 pub use fanwal_segment::IoMode;
-pub use log::{Append, Commit, Format, Log, LogBuilder, LogStatus, WeakLog};
+pub use log::{Append, Cache, Commit, Format, Log, LogBuilder, LogStatus, WeakLog};
 pub use read::{Cursor, Entry, EntryMeta};

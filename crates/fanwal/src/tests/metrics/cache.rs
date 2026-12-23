@@ -8,13 +8,17 @@ fn chunk(index: u64) -> Rc<Chunk> {
 
 #[test]
 fn inserting_counts_what_the_cache_evicted() {
-    let mut cache = LogCache::new(&Meter::default(), 2 * CHUNK, Duration::from_secs(1));
+    let mut cache = LogCache::new(
+        &Meter::default(),
+        &Pool::new(2 * CHUNK),
+        Duration::from_secs(1),
+    );
     let now = Instant::now();
     cache.insert(chunk(0), now);
     cache.insert(chunk(1), now);
-    assert_eq!(cache.evicted, 0, "two chunks fit");
+    assert_eq!(cache.evictions(), 0, "two chunks fit");
     cache.insert(chunk(2), now);
-    assert_eq!(cache.evicted, 1, "the third evicted the first");
+    assert_eq!(cache.evictions(), 1, "the third evicted the first");
     assert!(
         cache.get(ChunkKey::new(0, 0)).is_none(),
         "the earliest went"
@@ -24,7 +28,11 @@ fn inserting_counts_what_the_cache_evicted() {
 
 #[test]
 fn removing_frees_room() {
-    let mut cache = LogCache::new(&Meter::default(), 4 * CHUNK, Duration::from_secs(1));
+    let mut cache = LogCache::new(
+        &Meter::default(),
+        &Pool::new(4 * CHUNK),
+        Duration::from_secs(1),
+    );
     let now = Instant::now();
     for index in 0..4 {
         cache.insert(chunk(index), now);
@@ -49,5 +57,23 @@ fn removing_frees_room() {
     cache.insert(chunk(6), now);
     cache.clear();
     assert!(cache.get(ChunkKey::new(0, 6)).is_none(), "clear empties it");
-    assert_eq!(cache.evicted, 0, "removing isn't evicting");
+    assert_eq!(cache.evictions(), 0, "removing isn't evicting");
+}
+
+#[test]
+fn logs_sharing_a_pool_count_their_own_chunks() {
+    let pool = Pool::new(3 * CHUNK);
+    let mut first = LogCache::new(&Meter::default(), &pool, Duration::from_secs(1));
+    let mut second = LogCache::new(&Meter::default(), &pool, Duration::from_secs(1));
+    let now = Instant::now();
+    first.insert(chunk(0), now);
+    first.insert(chunk(1), now);
+    second.insert(chunk(0), now);
+    assert_eq!((first.used(), second.used()), (2 * CHUNK, CHUNK));
+    second.insert(chunk(1), now);
+    assert_eq!(first.evictions(), 1, "the second log's insert evicted it");
+    assert_eq!(second.evictions(), 0);
+    assert_eq!((first.used(), second.used()), (CHUNK, 2 * CHUNK));
+    drop(first);
+    assert_eq!(pool.used(), 2 * CHUNK, "a dropped log's share goes back");
 }

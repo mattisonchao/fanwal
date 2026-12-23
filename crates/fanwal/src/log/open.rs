@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use fanwal_cache::{Chunk, ChunkKey};
+use fanwal_cache::{Chunk, ChunkKey, Pool};
 use fanwal_codec::v1;
 use fanwal_segment::{
     FileName, Segment, cut_path, list_dir, next_path, parse_file_name, remove_file_if_exists,
@@ -44,7 +44,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     }
     options.validate()?;
     let meter = Meter::new(&dir, &options);
-    let metrics = LogMetrics::new(&meter, options.memory_limit);
+    let metrics = LogMetrics::new(&meter, options.cache_limit());
     let started = metrics.recovery_duration.start();
     fanwal_segment::create_dir_durable(&dir).await?;
     let direct = resolve_io_mode(&dir, options.io_mode).await?;
@@ -221,7 +221,11 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
 
     let chunk_size = options.chunk_size;
     let chunk_size_u64 = options.chunk_size_u64();
-    let mut cache = LogCache::new(&meter, options.memory_limit, options.cursor_ttl);
+    let pool = match &options.cache {
+        Some(cache) => cache.pool().clone(),
+        None => Pool::new(options.memory_limit),
+    };
+    let mut cache = LogCache::new(&meter, &pool, options.cursor_ttl);
     let now = crate::state::now();
     let mut tail_chunk = None;
     let tail_index = written / chunk_size_u64;

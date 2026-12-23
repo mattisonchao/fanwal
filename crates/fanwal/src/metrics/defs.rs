@@ -112,12 +112,12 @@ pub(crate) const CURSOR_LAG: Def = Def {
 pub(crate) const CACHE_USAGE: Def = Def {
     name: "fanwal.cache.usage",
     unit: "By",
-    description: "Memory the log's cached chunks take",
+    description: "Memory the log's own cached chunks take",
 };
 pub(crate) const CACHE_LIMIT: Def = Def {
     name: "fanwal.cache.limit",
     unit: "By",
-    description: "Memory the log's cache may take: its memory_limit",
+    description: "Memory the log's cache may take: its memory_limit, or its shared cache's limit",
 };
 pub(crate) const CACHE_LOOKUPS: Def = Def {
     name: "fanwal.cache.lookups",

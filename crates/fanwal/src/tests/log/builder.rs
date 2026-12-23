@@ -256,3 +256,24 @@ async fn a_log_records_through_its_meter_provider() {
     read_all(&log, 0, 300).await;
     log.close().await.expect("closes");
 }
+
+#[test]
+fn a_shared_cache_replaces_the_memory_limit() {
+    let cache = Cache::new(4 * CHUNK);
+    let shared = Options {
+        memory_limit: 1,
+        cache: Some(cache.clone()),
+        ..options(Format::V2)
+    };
+    assert!(shared.validate().is_ok(), "memory_limit is ignored");
+    assert_eq!(shared.cache_limit(), 4 * CHUNK);
+    assert_eq!(shared.warm_chunks(), 4, "the whole cache is free");
+    let too_small = Options {
+        cache: Some(Cache::new(2 * CHUNK - 1)),
+        ..options(Format::V2)
+    };
+    assert_eq!(refused(&too_small), "cache", "under two chunks");
+    let own = options(Format::V2);
+    assert_eq!(own.cache_limit(), 2 * CHUNK);
+    assert_eq!(own.warm_chunks(), 2);
+}

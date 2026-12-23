@@ -217,7 +217,7 @@ pub(crate) async fn recover_v1(
     let mut end = 0;
     let mut kept = VecDeque::new();
     if exists {
-        let keep = (options.memory_limit / options.chunk_size).max(2);
+        let keep = options.warm_chunks();
         let mut scanner = V1Scanner::new(segment.reader(), options.chunk_size, size, 0, base, keep);
         loop {
             match scanner.next().await? {
@@ -304,7 +304,7 @@ pub(crate) async fn recover_v2(
     let mut kept = VecDeque::new();
     let mut end = (0, IndexPoint::start(base).crc);
     if exists {
-        let keep = (options.memory_limit / options.chunk_size).max(2);
+        let keep = options.warm_chunks();
         let mut scanner = Scanner::new(
             segment.reader(),
             base,

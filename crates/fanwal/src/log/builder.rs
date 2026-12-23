@@ -6,7 +6,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{Commit, CommitSource, Format};
+use crate::log::{Cache, Commit, CommitSource, Format};
 
 /// The settings of a log.
 #[derive(Clone, Debug)]
@@ -28,6 +28,8 @@ pub(crate) struct Options {
     pub(crate) metric_attributes: Vec<opentelemetry::KeyValue>,
     pub(crate) format: Format,
     pub(crate) commit: Option<CommitSource>,
+    /// A cache shared with other logs, which replaces `memory_limit`.
+    pub(crate) cache: Option<Cache>,
 }
 
 impl Default for Options {
@@ -48,6 +50,7 @@ impl Default for Options {
             metric_attributes: Vec::new(),
             format: Format::V2,
             commit: None,
+            cache: None,
         }
     }
 }
@@ -55,6 +58,24 @@ impl Default for Options {
 impl Options {
     pub(crate) fn chunk_size_u64(&self) -> u64 {
         self.chunk_size as u64
+    }
+
+    /// The memory the log's cache may take: the shared cache's limit, or
+    /// `memory_limit`.
+    pub(crate) fn cache_limit(&self) -> usize {
+        self.cache
+            .as_ref()
+            .map_or(self.memory_limit, Cache::memory_limit)
+    }
+
+    /// How many chunks recovery keeps to warm the cache: what the cache has
+    /// room for, and at least two.
+    pub(crate) fn warm_chunks(&self) -> usize {
+        let room = match &self.cache {
+            Some(cache) => cache.memory_limit().saturating_sub(cache.used()),
+            None => self.memory_limit,
+        };
+        (room / self.chunk_size).max(2)
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -81,12 +102,17 @@ impl Options {
                 ),
             );
         }
-        if self.memory_limit < 2 * self.chunk_size {
+        if self.cache_limit() < 2 * self.chunk_size {
             return invalid(
-                "memory_limit",
+                if self.cache.is_some() {
+                    "cache"
+                } else {
+                    "memory_limit"
+                },
                 format!(
                     "{} is less than two chunks of {}",
-                    self.memory_limit, self.chunk_size
+                    self.cache_limit(),
+                    self.chunk_size
                 ),
             );
         }
@@ -153,9 +179,23 @@ impl LogBuilder {
 
     /// All the log's memory: cached chunks, shared by every cursor. Default
     /// 64 MiB. Chunks that cursors or entries hold can take it over the
-    /// limit; nothing else does.
+    /// limit; nothing else does. Ignored when the log is given a shared
+    /// [`cache`](LogBuilder::cache).
     pub fn memory_limit(mut self, bytes: usize) -> LogBuilder {
         self.options.memory_limit = bytes;
+        self
+    }
+
+    /// Reads through `cache`, a memory budget shared with other logs of the
+    /// thread, instead of a cache of its own; [`memory_limit`](LogBuilder::memory_limit)
+    /// is then ignored. The log keeps its own chunks in it and gives them
+    /// back when it closes or its last handle drops; see [`Cache`] for how
+    /// the logs share it. Default none: a cache of the log's own.
+    ///
+    /// Opening fails with [`Error::InvalidOption`] when the cache's limit is
+    /// less than two of this log's chunks.
+    pub fn cache(mut self, cache: &Cache) -> LogBuilder {
+        self.options.cache = Some(cache.clone());
         self
     }
 
