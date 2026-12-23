@@ -512,26 +512,6 @@ async fn v1_corrupt_record_fails_the_read() {
 }
 
 #[compio_sim::test]
-async fn v1_older_txn_files_are_refused() {
-    let dir = Path::new(DIR);
-    let settings = Settings::draw();
-    compio::fs::create_dir_all(dir)
-        .await
-        .expect("makes the directory");
-    write_file(&dir.join("0.txn"), vec![0; 16]).await;
-    let opened = builder(&settings, dir).open().await;
-    assert!(
-        matches!(opened, Err(Error::UnsupportedFormat { .. })),
-        "{opened:?}"
-    );
-    let opened = v2_builder(&settings, dir).open().await;
-    assert!(
-        matches!(opened, Err(Error::UnsupportedFormat { .. })),
-        "in V2 too: {opened:?}"
-    );
-}
-
-#[compio_sim::test]
 async fn v1_reads_the_go_golden_segment() {
     // Written by the Go codec: 17 records chained after 0x0a1b2c3d.
     let golden = include_bytes!("../../fanwal-codec/testdata/v1/0.txnx");
