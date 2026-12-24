@@ -1,7 +1,37 @@
 ---
 name: migrating
-description: Move code from fanwal 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5.
+description: Move code from fanwal 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5 or 0.6.
 ---
+
+# Migrating from 0.6 to 0.7
+
+## A failed write no longer stops the log
+
+In 0.6 a failed write or sync of the log's files stopped the log: every later call got `Error::Failed(cause)` until it was reopened. In 0.7 the log recovers:
+
+| 0.6 | 0.7 |
+|---|---|
+| a failed write or sync of a batch, a roll-over or its directory sync: `Error::Failed(cause)`, the log stops | `Error::WriteFailed(cause)` for that batch and the appends after it not yet durable; the log cuts its segment back to the last durable entry and takes appends again |
+| a failed `truncate`: `Error::Failed`, the log stops | `Error::Io` for a failed read (nothing changed); `Error::WriteFailed` for a failed write the log couldn't redo at once: the recovery finishes the truncate |
+| a failed last write in `close`: `Error::Failed` | `Error::WriteFailed` if the log couldn't recover; it closes either way |
+| a roll-over that can't make its file (not ENOSPC): `Error::Failed` | `Error::WriteFailed`, like `Error::DiskFull`: the next batch tries again |
+| no room inside a segment: `Error::Failed` | `Error::WriteFailed` whose cause's kind is `StorageFull` |
+| `Hooks::on_failed` for any failed write | `Hooks::on_write_error(cause)` for each failure the log recovers from; `on_failed` only when it stops for good |
+
+`Error::Failed` now means only what the log can't recover from: a panic in its writer task, a segment found corrupt while writing (a `truncate` into a damaged segment), or a write its own state forbids (a broken invariant). Code that reopened the log on `Failed` keeps working, and should retry on `WriteFailed`:
+
+```rust
+match log.append(&entry).await {
+    Ok(meta) => { /* durable */ }
+    // The log recovers by itself; retry (the entry gets the next offset).
+    Err(Error::WriteFailed(_) | Error::DiskFull) => { /* retry, or give up later */ }
+    // Stopped for good: reopen.
+    Err(Error::Failed(_)) => { /* reopen */ }
+    Err(other) => { /* ... */ }
+}
+```
+
+`Error` is `#[non_exhaustive]`, so a `match` already had a catch-all arm; new: `fanwal.write.recoveries` counts recoveries, and `fanwal.append.errors` has `error.type` `write_failed`.
 
 # Migrating from 0.5 to 0.6
 

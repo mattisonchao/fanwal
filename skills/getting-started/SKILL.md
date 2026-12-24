@@ -50,9 +50,23 @@ Appends resolve in offset order: when one resolves `Ok`, every append made befor
 
 ## Errors
 
-A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over and its directory sync), `truncate`, or the last write of `close`. So does a panic in the log's writer task. The call that saw it, and every later one, gets `Err(Failed(cause))` with the same `cause`, the `io::Error` that stopped the log (a `truncate` that finds a damaged segment gets `Err(Corrupt)`, and later calls `Failed` with it as the cause); reopen the log. `Hooks::on_failed` gets the same cause once. `Err(Io)` means the log goes on: a failed `trim`, open or read; a failed V1 index write is only counted.
+A failed write or sync of the log's files doesn't stop it. The batch it was writing fails, and so does every append after it not yet durable: `Err(WriteFailed(cause))`, with the `io::Error` as the cause. None of their entries is ever read, and their offsets go to the next appends: offsets, and the V1 CRC chain, go on from the last durable entry. The log then recovers on its own, and takes appends again:
 
-A disk with no room for the next segment doesn't stop the log: the appends waiting for that segment, and the ones after them not yet durable, fail with `Err(DiskFull)`, and nothing of theirs is written. Their offsets go to the next appends, and the next batch tries the roll-over again. No room inside a segment is a failed write: it stops the log.
+```mermaid
+flowchart LR
+    F[write or sync fails] --> D[fail the batch and the appends after it]
+    D --> R[reopen the segment file]
+    R --> Z[zero what the write may have reached, sync it and the directory]
+    Z --> A[take appends]
+    Z -- fails --> W[appends fail with WriteFailed; try again on the next append, waiting 10 ms doubling to 1 s]
+    W --> R
+```
+
+The failed batch is never synced again: after a failed `fsync` Linux may drop the dirty pages and report the next `fsync` clean, so the log writes over what it may have left instead. This covers a batch's write and sync, a segment roll-over and its directory sync, and `truncate`. A `truncate` reads first (a failed read changes nothing: `Err(Io)`); when one of its writes fails and the recovery can't finish it at once, it returns `Err(WriteFailed)`, and the recovery finishes it before the log takes appends again (appends made meanwhile get `Err(OutOfRange)`, as a truncate gives them). While the disk stays bad, `append`, `truncate` and a `trim` that has a truncate to finish fail with `Err(WriteFailed)`; retry them. `close` tries once more and returns `Err(WriteFailed)` if it couldn't. `Hooks::on_write_error` hears of each failure; `fanwal.write.recoveries` counts the recoveries.
+
+A disk with no room for the next segment is the same, but the error is `Err(DiskFull)`: the appends waiting for that segment, and the ones after them not yet durable, fail, and nothing of theirs is written. The next batch tries the roll-over again. No room inside a segment is a failed write: `Err(WriteFailed)` whose cause is `StorageFull`.
+
+Only what the log can't recover from stops it: a panic in its writer task, a segment a `truncate` finds damaged, or a write its own state forbids (a broken invariant). The call that saw it, and every later one, gets `Err(Failed(cause))` with the same `cause` (a `truncate` that finds a damaged segment gets `Err(Corrupt)`, and later calls `Failed` with it as the cause); reopen the log. `Hooks::on_failed` gets the same cause once. `Err(Io)` means the log goes on: a failed `trim`, open or read; a failed V1 index write is only counted.
 
 ## Read
 
@@ -185,7 +199,7 @@ let log = Log::builder("/data/wal").commit_watch(&applied).hooks(Flush(db)).open
 ```
 
 - `before_trim(offset)` runs in the trimmer, beside the writer, before the sealed segments up to `offset` (at most the applied offset) go. An error skips that trim, is counted in `fanwal.trim.errors`, and the trimmer waits for the next seal or move of the applied offset.
-- The others run in order from one queue on the log's thread, never on the writer's path: `on_recover(Recovery)` first, then `on_seal(SealedSegment)`, `after_trim(first_offset)`, `on_disk_full()` when the next segment found no room, and `on_failed(cause)` once when the log stops.
+- The others run in order from one queue on the log's thread, never on the writer's path: `on_recover(Recovery)` first, then `on_seal(SealedSegment)`, `after_trim(first_offset)`, `on_disk_full()` when the next segment found no room, `on_write_error(cause)` for each failed write or sync the log recovers from (and each failed try to recover), and `on_failed(cause)` once when the log stops for good.
 - `close` and `delete` run what is queued, then drop the hooks (and the watches) before they return.
 
 ## Rewind and delete

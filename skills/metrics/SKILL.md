@@ -63,7 +63,7 @@ passing `fanwal.log` names the log yourself.
 | Attribute | On | Values |
 |---|---|---|
 | `fanwal.log` | everything | the log's directory, or the name you gave it |
-| `error.type` | `fanwal.append.errors`, `fanwal.trim.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format`, `below_commit`, `disk_full`; on `fanwal.trim.errors` also `before_trim` |
+| `error.type` | `fanwal.append.errors`, `fanwal.trim.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format`, `below_commit`, `disk_full`, `write_failed`; on `fanwal.trim.errors` also `before_trim` |
 | `fanwal.trim.trigger` | `fanwal.trims` | `manual` (`Log::trim`), `auto` (the trimmer, with an applied watch) |
 | `disk.io.direction` | `fanwal.disk.io`, `fanwal.disk.operations` | `read`, `write` |
 | `fanwal.cache.result` | `fanwal.cache.lookups` | `hit`, `miss` |
@@ -145,6 +145,7 @@ Logs that share a `Buffer` (`LogBuilder::buffer`) report per log: `fanwal.cache.
 | `fanwal.trim.errors` | counter | `{error}` | Automatic trims that failed, by `error.type`: `before_trim` when the hook failed and the trim was skipped, or the error removing files (`io`). A manual trim returns its error instead |
 | `fanwal.truncates` | counter | `{truncate}` | Truncates that succeeded |
 | `fanwal.index.errors` | counter | `{error}` | V1 index files (`.idxx`) that failed to write. Not fatal: the log goes on, and the next open rebuilds the index from its segment |
+| `fanwal.write.recoveries` | counter | `{recovery}` | Times the log recovered from a failed write or sync: it cut its segment back to the last durable entry and took appends again. The appends the failure dropped are `fanwal.append.errors` with `error.type` `write_failed` |
 | `fanwal.recovery.duration` | histogram | s | Time `open` takes, the scan of the last segment included |
 
 ## Sizes are up-down counters
