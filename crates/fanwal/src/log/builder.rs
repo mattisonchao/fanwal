@@ -45,6 +45,9 @@ pub(crate) struct Options {
     pub(crate) initial_crc: Option<u32>,
     /// The applied offset: the trim limit.
     pub(crate) commit_watch: Option<CommitWatch>,
+    /// The applied bytes the automatic trimmer keeps after a segment before
+    /// it trims it.
+    pub(crate) retain_size: u64,
     /// The quorum commit offset: the barrier.
     pub(crate) quorum_commit_watch: Option<CommitWatch>,
     /// The application's hooks.
@@ -72,6 +75,7 @@ impl Default for Options {
             initial_offset: 0,
             initial_crc: None,
             commit_watch: None,
+            retain_size: 0,
             quorum_commit_watch: None,
             hooks: None,
             buffer: None,
@@ -404,7 +408,9 @@ impl LogBuilder {
     /// It is the trim limit, and with it the log trims itself: one task
     /// waits until the applied offset reaches the last entry of the oldest
     /// sealed segment, then the writer removes the sealed segments whose
-    /// entries are all at or below it. There is no timer: a segment waits
+    /// entries are all at or below it ([`retain_size`](LogBuilder::retain_size)
+    /// can make a segment wait for more applied bytes after it). There is
+    /// no timer: a segment waits
     /// to be sealed and applied, so the log may hold about one segment more
     /// than the applied offset needs. [`Log::trim`](crate::Log::trim) never
     /// removes an entry past it either. Without an applied watch the log
@@ -419,6 +425,40 @@ impl LogBuilder {
     /// or this one's quorum watch, holds `watch`.
     pub fn commit_watch(mut self, watch: &CommitWatch) -> LogBuilder {
         self.options.commit_watch = Some(watch.clone());
+        self
+    }
+
+    /// How many applied bytes the automatic trimmer keeps after a segment
+    /// before it trims the segment. Default 0: a sealed segment is trimmed
+    /// as soon as all its entries are applied.
+    ///
+    /// For a state machine that makes what it applies durable only later,
+    /// when its memtables flush, rather than in
+    /// [`Hooks::before_trim`](crate::Hooks::before_trim): set it to the
+    /// bytes it can hold unflushed (memtable size × count, plus a margin).
+    /// Once that many applied bytes follow a segment, its entries have
+    /// certainly left the memtables, and the segment can go.
+    ///
+    /// The log trims the oldest sealed segment once the entries after its
+    /// last one, up to and including the applied offset (see
+    /// [`commit_watch`](LogBuilder::commit_watch)), take at least `bytes`;
+    /// entries appended but not applied don't count. Segments are still
+    /// trimmed whole and oldest first.
+    ///
+    /// The bytes are segment bytes on disk, record framing included,
+    /// counted from what the log knows without reading: record by record
+    /// at the starts it indexes (about one per 32 KiB block), so the count
+    /// is never more than the real bytes and at most about a block plus a
+    /// record less. A segment sealed before the log was opened counts only
+    /// what the log has indexed of it (a V2 one nothing until it is read),
+    /// so after a reopen the log keeps more until new applied bytes make
+    /// up the difference.
+    ///
+    /// Only the automatic trimmer, which needs an applied watch, keeps
+    /// these bytes: [`Log::trim`](crate::Log::trim) stops only at the
+    /// applied offset.
+    pub fn retain_size(mut self, bytes: u64) -> LogBuilder {
+        self.options.retain_size = bytes;
         self
     }
 
