@@ -11,9 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
-use fanwal::{Error, Format, Log};
+use fanwal::{CommitWatch, Error, Format, Log};
 
-use common::{Appender, Settings, check_range, entry, pause};
+use common::{Appender, Settings, SimHooks, check_live, check_range, entry, pause};
 
 const DIR: &str = "/wal";
 
@@ -292,5 +292,52 @@ async fn a_writer_panic_stops_the_log() {
     }
     assert!(log.head() >= head, "and every durable one");
     check_range(&log, 0, log.head()).await;
+    log.close().await.expect("closes");
+}
+
+/// The disk is full at a roll-over: `on_disk_full` fires, the application
+/// applies what it has (here, everything), the trimmer removes the sealed
+/// segments, and the next appends succeed.
+#[compio_sim::test]
+async fn a_full_disk_then_a_trim_then_appends_succeed() {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let applied = CommitWatch::new(None);
+    let hooks = SimHooks::new(&applied, 5, 0.0);
+    let disk_full = hooks.disk_full.clone();
+    let log = settings
+        .builder(dir)
+        .format(draw_format())
+        .commit_watch(&applied)
+        .hooks(hooks)
+        .open()
+        .await
+        .expect("opens");
+    append_bytes(&log, 2 * settings.segment_size()).await;
+    no_room_for_segments(compio_sim::rand::range(2..6));
+    let outcome = append_bytes(&log, 2 * settings.segment_size()).await;
+    assert!(outcome.disk_full > 0, "a roll-over found the disk full");
+    for _ in 0..100 {
+        if disk_full.get() > 0 {
+            break;
+        }
+        pause(10).await;
+    }
+    assert!(disk_full.get() > 0, "on_disk_full fired");
+    Disk::current().stop_failing();
+    // The application frees space: everything is applied.
+    applied.set(log.head() - 1);
+    let mut first = log.first_offset();
+    for _ in 0..100 {
+        first = log.first_offset();
+        if first > 0 {
+            break;
+        }
+        pause(10).await;
+    }
+    assert!(first > 0, "the trimmer removed the sealed segments");
+    let after = append_bytes(&log, settings.segment_size()).await;
+    assert_eq!(after.disk_full, 0, "appends succeed again");
+    check_live(&log).await;
     log.close().await.expect("closes");
 }

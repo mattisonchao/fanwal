@@ -33,7 +33,8 @@ use opentelemetry_sdk::metrics::{
 };
 
 use common::{
-    BLOCK, CHUNK, Settings, append_all, entry, file_names, own_buffer, pause, segment_files,
+    BLOCK, CHUNK, Settings, SimHooks, append_all, entry, file_names, own_buffer, pause,
+    segment_files,
 };
 
 const DIR: &str = "/wal";
@@ -793,6 +794,25 @@ async fn automatic_trims_are_counted_apart() {
         "no manual trim"
     );
     assert_eq!(get(&points, "fanwal.trim.errors", &[]), 0, "no error");
+    log.close().await.expect("closes");
+}
+
+#[compio_sim::test]
+async fn a_failed_before_trim_is_counted_and_skips_the_trim() {
+    let run = Run::new();
+    let applied = CommitWatch::new(Some(u64::MAX - 1));
+    let log = run
+        .builder(Path::new(DIR), &[])
+        .commit_watch(&applied)
+        .hooks(SimHooks::new(&applied, 5, 1.0))
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..2000).await;
+    let points = counted(&run, "fanwal.trim.errors", &[("error.type", "before_trim")]).await;
+    assert_eq!(get(&points, "fanwal.trims", &[]), 0, "nothing trimmed");
+    assert_eq!(log.first_offset(), 0, "every segment kept");
+    log.append(&entry(2000)).await.expect("the log goes on");
     log.close().await.expect("closes");
 }
 

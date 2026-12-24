@@ -117,6 +117,27 @@ sequenceDiagram
 
 With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards a damaged tail of the last segment that starts past the quorum offset (a write a crash cut short) and zeroes it; damage at or below it, or any damage without a quorum watch, fails the open with `Corrupt`. This is the same in V1 and V2. `truncate` refuses a head at or below the quorum offset with `BelowCommit`, and with an applied watch (`LogBuilder::commit_watch`) `trim` goes no further than the applied offset.
 
+## Hooks
+
+`LogBuilder::hooks` takes your `Hooks`: async methods, each a no-op by default.
+
+```rust
+struct Flush(Rc<Db>);
+
+impl fanwal::Hooks for Flush {
+    /// Runs before the entries up to `offset` leave the log.
+    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
+        self.0.flush().await   // make what they did durable first
+    }
+}
+
+let log = Log::builder("/data/wal").commit_watch(&applied).hooks(Flush(db)).open().await?;
+```
+
+- `before_trim(offset)` runs in the trimmer, beside the writer, before the sealed segments up to `offset` (at most the applied offset) go. An error skips that trim, is counted in `fanwal.trim.errors`, and the trimmer waits for the next seal or move of the applied offset.
+- The others run in order from one queue on the log's thread, never on the writer's path: `on_recover(Recovery)` first, then `on_seal(SealedSegment)`, `after_trim(first_offset)`, `on_disk_full()` when the next segment found no room, and `on_failed(cause)` once when the log stops.
+- `close` and `delete` run what is queued, then drop the hooks (and the watches) before they return.
+
 ## Rewind and delete
 
 - `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot. Appends made after `truncate` is called fail with `Err(OutOfRange)` until it is done: it would drop them.

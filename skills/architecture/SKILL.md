@@ -38,6 +38,7 @@ flowchart LR
 - Trimming is by whole segments, run by the writer between batches like every change to the files, so it never races an append, a truncate. A segment goes from the log's state before its file is removed (or renamed to a spare), and the directory is synced after. A file that can't be removed puts its segment back and ends the trim there, so the files on disk never have a hole.
 - `log.trim(before)` trims by hand. With an applied watch (`LogBuilder::commit_watch`), the log also trims itself: one long-lived trimmer task waits on the watch (a `CommitWatch`: an offset, a target and one waker) until it reaches the last entry of the oldest sealed segment, or for a seal when nothing is sealed, then queues a trim for the writer of the sealed segments wholly at or below the applied offset. A seal, a truncate or a trim wakes it to look again; a trim that removed nothing waits for the next change rather than retrying in a loop. No timer.
 - File removal stays on the writer. `close` and `delete` stop and join the trimmer.
+- Hooks (`LogBuilder::hooks`): `before_trim` runs in the trimmer before it queues a trim. The others go on one queue that one task runs in order on the log's thread (`on_recover`, `on_seal`, `after_trim`, `on_disk_full`, `on_failed`); the writer only pushes to it. `close` and `delete` run what is queued, join the task and drop the hooks.
 - A segment not yet applied waits: about one segment more stays on disk than the applied offset needs.
 
 ## Truncating

@@ -1,13 +1,15 @@
 //! The log's handle and how it is made: [`Log`], its builder, segment
 //! [`Format`], the [`Permits`] and [`Buffer`] logs take memory from, the
 //! future an append returns, what opening found ([`Recovery`]), the
-//! [`CommitWatch`]es it reads, its [`LogStatus`], and opening (recovery).
+//! [`CommitWatch`]es it reads, the application's [`Hooks`], its
+//! [`LogStatus`], and opening (recovery).
 
 mod append;
 mod buffer;
 mod builder;
 mod format;
 mod handle;
+mod hooks;
 mod open;
 mod permits;
 mod recover;
@@ -22,6 +24,8 @@ pub use builder::LogBuilder;
 pub(crate) use builder::Options;
 pub use format::Format;
 pub use handle::Log;
+pub(crate) use hooks::{HookEvent, HookQueue, HooksSource};
+pub use hooks::{Hooks, SealedSegment};
 pub use permits::Permits;
 pub use recovery::Recovery;
 pub use remove::remove;

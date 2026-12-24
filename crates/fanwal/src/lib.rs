@@ -67,7 +67,7 @@ mod write;
 pub use error::Error;
 pub use fanwal_segment::IoMode;
 pub use log::{
-    Append, Buffer, BufferBuilder, CommitWatch, Format, Log, LogBuilder, LogStatus, Permits,
-    Recovery, remove,
+    Append, Buffer, BufferBuilder, CommitWatch, Format, Hooks, Log, LogBuilder, LogStatus, Permits,
+    Recovery, SealedSegment, remove,
 };
 pub use read::{Cursor, Entry, EntryMeta};

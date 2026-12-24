@@ -274,3 +274,59 @@ pub fn own_buffer(memory: usize) -> Buffer {
         .build()
         .expect("the permits have it all")
 }
+
+/// Hooks whose `before_trim` takes a random time below `hook_ms` and fails
+/// with the chance `fail`, and checks that it is never asked past the
+/// applied offset. They count the calls of each hook.
+#[derive(Clone)]
+pub struct SimHooks {
+    applied: fanwal::CommitWatch,
+    hook_ms: u64,
+    fail: f64,
+    /// `before_trim` calls, then their failures.
+    pub before_trims: std::rc::Rc<std::cell::Cell<u64>>,
+    pub failures: std::rc::Rc<std::cell::Cell<u64>>,
+    /// `on_disk_full` calls.
+    pub disk_full: std::rc::Rc<std::cell::Cell<u64>>,
+    /// `on_seal` calls.
+    pub seals: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl SimHooks {
+    pub fn new(applied: &fanwal::CommitWatch, hook_ms: u64, fail: f64) -> SimHooks {
+        SimHooks {
+            applied: applied.clone(),
+            hook_ms,
+            fail,
+            before_trims: std::rc::Rc::default(),
+            failures: std::rc::Rc::default(),
+            disk_full: std::rc::Rc::default(),
+            seals: std::rc::Rc::default(),
+        }
+    }
+}
+
+impl fanwal::Hooks for SimHooks {
+    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
+        self.before_trims.set(self.before_trims.get() + 1);
+        let applied = self.applied.get();
+        assert!(
+            applied.is_some_and(|applied| offset <= applied),
+            "before_trim({offset}) is never past the applied offset {applied:?}"
+        );
+        pause(self.hook_ms).await;
+        if compio_sim::rand::chance(self.fail) {
+            self.failures.set(self.failures.get() + 1);
+            return Err(std::io::Error::other("the hook failed"));
+        }
+        Ok(())
+    }
+
+    async fn on_seal(&self, _segment: fanwal::SealedSegment) {
+        self.seals.set(self.seals.get() + 1);
+    }
+
+    async fn on_disk_full(&self) {
+        self.disk_full.set(self.disk_full.get() + 1);
+    }
+}

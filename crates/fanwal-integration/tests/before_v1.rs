@@ -19,8 +19,8 @@ use fanwal::{CommitWatch, Error, Format};
 use fanwal_codec::{v0, v1};
 
 use common::{
-    Appender, Settings, append_all, check_live, check_range, entry, exists, file_names, pause,
-    remove_file, write_file,
+    Appender, Settings, SimHooks, append_all, check_live, check_range, entry, exists, file_names,
+    pause, remove_file, write_file,
 };
 
 const DIR: &str = "/wal";
@@ -276,6 +276,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format, truncate: bool
         .format(format)
         .quorum_commit_watch(&quorum)
         .commit_watch(&applied)
+        .hooks(SimHooks::new(&applied, 50, 0.2))
         .open()
         .await
         .expect("the log opens after a power loss");

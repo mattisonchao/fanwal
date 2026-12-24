@@ -16,7 +16,7 @@ use crate::log::Log;
 use crate::log::recover::{
     Recovered, SealedError, load_sealed_v0, load_sealed_v1, recover_v1, recover_v2,
 };
-use crate::log::{Format, Options, Recovery, Watches, remove_leftovers};
+use crate::log::{Format, HookEvent, HookQueue, Options, Recovery, Watches, remove_leftovers};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
 use crate::state::{SegmentInfo, Shared, State, Status};
@@ -291,6 +291,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         tail_chunk = Some(cache.insert(chunk, now));
     }
 
+    let hooks = options.hooks.take();
     let shared = Rc::new(Shared {
         dir,
         max_entry: options.max_entry(),
@@ -322,6 +323,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         metrics,
         recovery,
         watches: RefCell::new(Some(watches)),
+        hooks: Rc::new(HookQueue::new(hooks)),
+        hook_task: RefCell::new(None),
         head: Rc::new(Signal::new()),
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
@@ -330,6 +333,12 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         trimmer_stop: Cell::new(false),
     });
     shared.files_changed();
+    // The first hook: what recovery found.
+    shared.hooks.push(HookEvent::Recover(shared.recovery));
+    if shared.hooks.has_hooks() {
+        let task = compio::runtime::spawn(HookQueue::run(shared.hooks.clone()));
+        *shared.hook_task.borrow_mut() = Some(task);
+    }
     let writer = Writer::new(&shared, segment, resume, tail_chunk);
     let task = compio::runtime::spawn(supervise(writer));
     *shared.task.borrow_mut() = Some(task);

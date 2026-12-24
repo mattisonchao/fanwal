@@ -12,7 +12,7 @@ use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::{SegmentReader, v0_index_path, v0_segment_path, v1_index_path};
 
 use crate::error::Error;
-use crate::log::{Format, Options, Recovery, Watches};
+use crate::log::{Format, HookQueue, Options, Recovery, Watches};
 use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
 use crate::state::{Checksums, Reply, Signal};
@@ -29,13 +29,13 @@ pub(crate) struct Shared {
     pub(crate) cache: RefCell<LogCache>,
     pub(crate) metrics: LogMetrics,
     /// What opening the log found and did.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the hooks that report it come in a later change")
-    )]
     pub(crate) recovery: Recovery,
     /// The commit watches the log holds, until it closes.
     pub(crate) watches: RefCell<Option<Watches>>,
+    /// The application's hooks and their queue.
+    pub(crate) hooks: Rc<HookQueue>,
+    /// The task that runs the queued hooks, with hooks.
+    pub(crate) hook_task: RefCell<Option<JoinHandle<()>>>,
     /// The head moved, or the log's status, segments or generation changed.
     pub(crate) head: Rc<Signal>,
     /// Wakes the writer coroutine.
@@ -112,14 +112,16 @@ pub(crate) struct State {
 impl State {
     /// Stops the log with `cause`, unless it stopped already (the first
     /// cause is kept): no more appends, and the appends not yet durable
-    /// fail.
-    pub(crate) fn fail(&mut self, cause: Arc<io::Error>) {
-        if self.status != Status::Failed {
+    /// fail. Returns the cause when this call stopped the log.
+    pub(crate) fn fail(&mut self, cause: Arc<io::Error>) -> Option<Arc<io::Error>> {
+        let stopped = (self.status != Status::Failed).then(|| {
             self.status = Status::Failed;
-            self.failure = Some(cause);
-        }
+            self.failure = Some(cause.clone());
+            cause
+        });
         self.open_batch = None;
         self.open_checksums = None;
+        stopped
     }
 
     /// The error every call on the stopped log gets.
@@ -274,9 +276,11 @@ pub(crate) enum Command {
         reply: Rc<Reply<Result<(), Error>>>,
     },
     Trim(u64, Rc<Reply<Result<(), Error>>>),
-    /// An automatic trim of the sealed segments wholly at or below the
-    /// applied offset: skipped if the log is no longer at `generation`.
+    /// An automatic trim of the sealed segments wholly below `before`, whose
+    /// `before_trim` hook has run, never past the applied offset: skipped if
+    /// the log is no longer at `generation`.
     AutoTrim {
+        before: u64,
         generation: u64,
     },
     Close {

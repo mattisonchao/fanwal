@@ -7,7 +7,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{Buffer, CommitWatch, Format, Permits};
+use crate::log::{Buffer, CommitWatch, Format, Hooks, HooksSource, Permits};
 
 /// The memory of a log opened without a [`Buffer`]: permits of its own.
 pub(crate) const DEFAULT_MEMORY: usize = 64 << 20;
@@ -48,6 +48,8 @@ pub(crate) struct Options {
     pub(crate) commit_watch: Option<CommitWatch>,
     /// The quorum commit offset: the barrier.
     pub(crate) quorum_commit_watch: Option<CommitWatch>,
+    /// The application's hooks.
+    pub(crate) hooks: Option<HooksSource>,
     /// The thread's buffer; without one, `open` makes one of the log's own.
     pub(crate) buffer: Option<Buffer>,
 }
@@ -73,6 +75,7 @@ impl Default for Options {
             initial_crc: None,
             commit_watch: None,
             quorum_commit_watch: None,
+            hooks: None,
             buffer: None,
         }
     }
@@ -444,6 +447,13 @@ impl LogBuilder {
     /// or this one's applied watch, holds `watch`.
     pub fn quorum_commit_watch(mut self, watch: &CommitWatch) -> LogBuilder {
         self.options.quorum_commit_watch = Some(watch.clone());
+        self
+    }
+
+    /// What the application does when things happen to the log: see
+    /// [`Hooks`]. Default none. The log drops them when it closes.
+    pub fn hooks(mut self, hooks: impl Hooks + 'static) -> LogBuilder {
+        self.options.hooks = Some(HooksSource::new(hooks));
         self
     }
 

@@ -16,7 +16,7 @@ use fanwal_segment::{
 };
 
 use crate::error::Error;
-use crate::log::Format;
+use crate::log::{Format, HookEvent, SealedSegment};
 use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
@@ -188,6 +188,13 @@ impl Writer {
                 shared.cache.borrow_mut().clear();
                 shared.metrics.closed();
                 shared.head.notify();
+                // The hooks queued run, then the log lets go of them.
+                shared.hooks.close();
+                let hook_task = shared.hook_task.borrow_mut().take();
+                if let Some(hook_task) = hook_task {
+                    let _ = hook_task.await;
+                }
+                shared.hooks.drop_hooks();
                 // The application's watches are free for another log.
                 let watches = shared.watches.borrow_mut().take();
                 drop(watches);
@@ -253,17 +260,25 @@ impl Writer {
                 reply.send(result);
                 false
             }
-            Command::AutoTrim { generation } => {
+            Command::AutoTrim { before, generation } => {
                 let current = {
                     let state = shared.state.borrow();
                     state.status == Status::Open && state.generation == generation
                 };
-                // The sealed segments wholly at or below the applied offset.
-                if current && let Some(before) = shared.trim_limit() {
-                    let result = self.trim(shared, before).await;
+                // The sealed segments the hook ran for, never past the
+                // applied offset.
+                if current && let Some(limit) = shared.trim_limit() {
+                    let first = shared.state.borrow().first_offset;
+                    let result = self.trim(shared, before.min(limit)).await;
                     shared.files_changed();
                     match result {
-                        Ok(()) => shared.metrics.trimmed(Trigger::Auto),
+                        Ok(()) => {
+                            shared.metrics.trimmed(Trigger::Auto);
+                            let now = shared.state.borrow().first_offset;
+                            if now != first {
+                                shared.hooks.push(HookEvent::AfterTrim(now));
+                            }
+                        }
                         Err(error) => shared.metrics.auto_trim_failed(&error),
                     }
                 }
@@ -284,10 +299,13 @@ impl Writer {
             other => (other.duplicate().into_cause(), Some(other)),
         };
         let mut state = shared.state.borrow_mut();
-        state.fail(cause);
+        let stopped = state.fail(cause);
         let failed = state.failed();
         drop(state);
         shared.head.notify();
+        if let Some(cause) = stopped {
+            shared.hooks.push(HookEvent::Failed(cause));
+        }
         returned.unwrap_or(failed)
     }
 
@@ -304,7 +322,7 @@ impl Writer {
         };
         end_generation(shared, head, head);
         shared.head.notify();
-        // The `on_disk_full` hook fires here.
+        shared.hooks.push(HookEvent::DiskFull);
     }
 
     /// Writes every open batch. Appends that fail for a full disk are
@@ -760,11 +778,25 @@ impl Writer {
                 return Err(error);
             }
         };
+        let sealed = self.active.as_ref().map(Segment::base_offset);
         self.mark_sealed(shared);
         self.adopt(shared, base, segment);
         shared.files_changed();
         // The trimmer looks at the segment sealed.
         shared.trimmer_wake.notify();
+        if let Some(first) = sealed.filter(|first| *first < base) {
+            let bytes = shared
+                .state
+                .borrow()
+                .segments
+                .get(&first)
+                .map_or(0, |info| info.written);
+            shared.hooks.push(HookEvent::Seal(SealedSegment {
+                first_offset: first,
+                last_offset: base - 1,
+                bytes,
+            }));
+        }
         Ok(())
     }
 
@@ -1530,7 +1562,7 @@ fn writer_stopped(shared: &Rc<Shared>, in_flight: Option<Rc<Reply<Result<(), Err
     let Ok(mut state) = shared.state.try_borrow_mut() else {
         return;
     };
-    state.fail(Arc::new(io::Error::other("the log's writer task panicked")));
+    let stopped = state.fail(Arc::new(io::Error::other("the log's writer task panicked")));
     state.writer_stopped = true;
     state.truncating = false;
     let commands: Vec<Command> = state.commands.drain(..).collect();
@@ -1541,6 +1573,9 @@ fn writer_stopped(shared: &Rc<Shared>, in_flight: Option<Rc<Reply<Result<(), Err
         reply.send(Err(failed.duplicate()));
     }
     shared.head.notify();
+    if let Some(cause) = stopped {
+        shared.hooks.push(HookEvent::Failed(cause));
+    }
 }
 
 /// Ends the log's generation, whose head was `ended`, and continues at

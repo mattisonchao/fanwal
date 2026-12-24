@@ -18,7 +18,7 @@ use std::task::Poll;
 
 use fanwal::{CommitWatch, Cursor, Entry, Error, Format, Log, LogBuilder};
 
-use common::{Settings, pause};
+use common::{Settings, SimHooks, pause};
 
 const DIR: &str = "/wal";
 
@@ -292,7 +292,9 @@ impl Commits {
     fn give(&self, mut builder: LogBuilder) -> LogBuilder {
         let watches = self.watches.borrow();
         if self.applied_watch {
-            builder = builder.commit_watch(&watches.0);
+            builder = builder
+                .commit_watch(&watches.0)
+                .hooks(SimHooks::new(&watches.0, 10, 0.1));
         }
         if self.quorum_watch {
             builder = builder.quorum_commit_watch(&watches.1);

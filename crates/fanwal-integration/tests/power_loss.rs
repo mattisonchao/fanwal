@@ -14,7 +14,7 @@ use std::rc::Rc;
 use compio_sim::{machine, process};
 use fanwal::{CommitWatch, Format};
 
-use common::{Appender, Settings, check_live, pause};
+use common::{Appender, Settings, SimHooks, check_live, pause};
 
 #[derive(Default)]
 struct Seen {
@@ -34,6 +34,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
         .sync(true)
         .format(format)
         .commit_watch(&applied)
+        .hooks(SimHooks::new(&applied, 50, 0.2))
         .open()
         .await
         .expect("the log opens after a power loss");

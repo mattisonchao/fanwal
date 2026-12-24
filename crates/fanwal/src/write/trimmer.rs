@@ -27,12 +27,30 @@ fn oldest_sealed_last(state: &State) -> Option<u64> {
     state.next_segment(*base).map(|next| next - 1)
 }
 
+/// The last offset of the newest sealed segment whose entries are all at
+/// or below `applied`: a trim up to `applied` removes the segments up to
+/// it. `None` when it would remove nothing.
+fn trimmable_last(state: &State, applied: u64) -> Option<u64> {
+    let mut last = None;
+    for (base, info) in &state.segments {
+        if info.active {
+            break;
+        }
+        match state.next_segment(*base) {
+            Some(next) if next - 1 <= applied => last = Some(next - 1),
+            _ => break,
+        }
+    }
+    last
+}
+
 /// The trimmer: waits until the applied offset reaches the last offset of
-/// the oldest sealed segment (with none sealed, for a seal), then has the
-/// writer remove the sealed segments wholly at or below the applied offset,
-/// and waits for it to be done. A seal, a truncate, a trim or the log
-/// closing wakes it to look again. It holds the log only between awaits,
-/// and stops when the log closes or is gone.
+/// the oldest sealed segment (with none sealed, for a seal), runs the
+/// application's `before_trim` for the sealed segments wholly at or below
+/// it, then has the writer remove them and waits for it to be done. A
+/// failed `before_trim` skips the trim until the next change. A seal, a
+/// truncate, a trim or the log closing wakes it to look again. It holds
+/// the log only between awaits, and stops when the log closes or is gone.
 async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
     loop {
         let seen = wake.generation();
@@ -53,6 +71,31 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
         if !first_of(applied.reached(last), wake.changed(seen)).await {
             continue;
         }
+        let (upto, hooks) = {
+            let Some(shared) = log.upgrade() else {
+                return;
+            };
+            let state = shared.state.borrow();
+            let upto = applied
+                .get()
+                .and_then(|applied| trimmable_last(&state, applied));
+            (upto, shared.hooks.clone())
+        };
+        let Some(upto) = upto else {
+            continue;
+        };
+        let seen = wake.generation();
+        if hooks.before_trim(upto).await.is_err() {
+            let Some(shared) = log.upgrade() else {
+                return;
+            };
+            shared.metrics.before_trim_failed();
+            drop(shared);
+            // No spinning: the next seal or move of the applied offset.
+            let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
+            first_of(applied.reached(past), wake.changed(seen)).await;
+            continue;
+        }
         let seen = {
             let Some(shared) = log.upgrade() else {
                 return;
@@ -62,7 +105,10 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
                 return;
             }
             let generation = state.generation;
-            state.commands.push_back(Command::AutoTrim { generation });
+            state.commands.push_back(Command::AutoTrim {
+                before: upto + 1,
+                generation,
+            });
             drop(state);
             shared.work.notify();
             wake.generation()

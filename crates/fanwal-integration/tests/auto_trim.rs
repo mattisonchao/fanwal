@@ -10,7 +10,7 @@ use std::path::Path;
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
 use fanwal::{CommitWatch, Error, Format, Log};
 
-use common::{Appender, Settings, check_live, check_range, pause};
+use common::{Appender, Settings, SimHooks, check_live, check_range, pause};
 
 const DIR: &str = "/wal";
 
@@ -62,10 +62,13 @@ async fn follow(log: Log, from: u64) {
 async fn trims_follow_the_applied_offset(format: Format) {
     let settings = Settings::draw();
     let applied = CommitWatch::new(None);
+    let hooks = SimHooks::new(&applied, 20, 0.1);
+    let (before_trims, failures) = (hooks.before_trims.clone(), hooks.failures.clone());
     let log = settings
         .builder(Path::new(DIR))
         .format(format)
         .commit_watch(&applied)
+        .hooks(hooks)
         .open()
         .await
         .expect("opens");
@@ -110,12 +113,20 @@ async fn trims_follow_the_applied_offset(format: Format) {
         if files == 1 {
             break;
         }
+        // A failed hook waits for the next move: one more entry, applied.
+        log.append(&common::entry(log.head()))
+            .await
+            .expect("appends");
+        applied.set(log.head() - 1);
         compio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(
         files, 1,
         "everything applied: only the segment being written stays"
     );
+    if before_trims.get() > failures.get() {
+        assert!(log.first_offset() > 0, "a hook succeeded, so a trim ran");
+    }
     log.clone().close().await.expect("closes");
     let (first, head) = (log.first_offset(), log.head());
     for reader in readers {
@@ -249,12 +260,15 @@ fn disk_ops() -> u64 {
 }
 
 #[compio_sim::test]
-async fn close_and_delete_stop_the_trimmer_and_let_go_of_the_watch() {
+async fn close_and_delete_stop_the_trimmer_and_let_go_of_watch_and_hooks() {
     let settings = Settings::draw();
     let applied = CommitWatch::new(None);
+    let hooks = SimHooks::new(&applied, compio_sim::rand::range(1..80), 0.0);
+    let calls = hooks.before_trims.clone();
     let log = settings
         .builder(Path::new(DIR))
         .commit_watch(&applied)
+        .hooks(hooks)
         .open()
         .await
         .expect("opens");
@@ -290,6 +304,11 @@ async fn close_and_delete_stop_the_trimmer_and_let_go_of_the_watch() {
     } else {
         log.close().await.expect("closes");
     }
+    assert_eq!(
+        std::rc::Rc::strong_count(&calls),
+        1,
+        "the log dropped its hooks, though a handle lives"
+    );
     let ops = disk_ops();
     appending.await.expect("the appends end");
     applied.set(u64::MAX - 1);
