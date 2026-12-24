@@ -55,7 +55,8 @@ pub(crate) struct Shared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
     Open,
-    /// A write failed; no more appends.
+    /// The log stopped for good (a writer panic, corruption found while
+    /// writing, a broken invariant); no more appends.
     Failed,
     Closed,
 }

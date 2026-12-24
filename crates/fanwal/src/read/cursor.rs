@@ -261,7 +261,7 @@ impl Cursor {
     ///
     /// - [`Error::Trimmed`]: the cursor's offset was trimmed.
     /// - [`Error::OutOfRange`]: a truncate moved the head below it.
-    /// - [`Error::Failed`]: at the head of a log whose write failed.
+    /// - [`Error::Failed`]: at the head of a log that stopped for good.
     /// - [`Error::Corrupt`], [`Error::Io`]: reading failed.
     pub async fn next(&mut self) -> Result<Option<Entry>, Error> {
         poll_fn(|cx| self.poll_entry(cx)).await

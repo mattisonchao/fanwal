@@ -374,3 +374,71 @@ fn only_write_failures_are_recovered_from() {
         "a write to a sealed segment is a broken invariant: {sealed:?}"
     );
 }
+
+/// Hooks that keep every default.
+struct Defaults;
+
+impl Hooks for Defaults {}
+
+/// Hooks that don't hear of failed writes go on as the log does.
+#[compio::test]
+async fn hooks_by_default_ignore_failed_writes() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .hooks(Defaults)
+        .open()
+        .await
+        .expect("opens");
+    inject(&[Fault::Write]);
+    append_failing(&log, 0..2).await;
+    append_all(&log, 0..2).await;
+    log.close().await.expect("closes");
+}
+
+/// A roll-over that fails, and then fails to remove the file it made: the
+/// log takes no appends until the file is gone, durably, as a later crash
+/// mustn't find it beside the entries the segment before takes.
+async fn a_failed_roll_over_removes_its_file(make: fn(&Path) -> LogBuilder) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    inject(&[Fault::RollOver, Fault::Cleanup, Fault::Repair]);
+    let mut offset = 0;
+    let failed = loop {
+        match log.append(&entry(offset)).await {
+            Ok(_) => offset += 1,
+            Err(error) => break error,
+        }
+        assert!(offset < 10_000, "a roll-over came");
+    };
+    assert!(
+        matches!(failed, Error::WriteFailed(_)),
+        "the batch that needed the segment failed: {failed:?}"
+    );
+    let head = log.head();
+    assert_eq!(head, offset, "what was acknowledged");
+    assert_eq!(faults_left(), 1, "the removal failed");
+    append_failing(&log, head..head + 1).await;
+    assert_eq!(faults_left(), 0, "the next append tried to remove it again");
+    compio::time::sleep(FIRST_BACKOFF + Duration::from_millis(5)).await;
+    append_all(&log, head..head + 30).await;
+    read_all(&log, 0, head + 30).await;
+    log.close().await.expect("closes");
+    let log = make(dir.path()).open().await.expect("reopens");
+    assert_eq!(
+        log.head(),
+        head + 30,
+        "every acknowledged entry, and no other"
+    );
+    read_all(&log, 0, head + 30).await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn v2_a_failed_roll_over_removes_its_file() {
+    a_failed_roll_over_removes_its_file(builder).await;
+}
+
+#[compio::test]
+async fn v1_a_failed_roll_over_removes_its_file() {
+    a_failed_roll_over_removes_its_file(v1_builder).await;
+}

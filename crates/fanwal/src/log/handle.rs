@@ -50,8 +50,10 @@ impl Log {
     /// [`Error::EntryTooLarge`] (nothing written),
     /// [`Error::OutOfRange`] when a truncate called before it drops it,
     /// [`Error::DiskFull`] when the disk had no room for the next segment
-    /// (nothing written; the log goes on), [`Error::Failed`] once the log
-    /// stopped, or [`Error::Closed`].
+    /// (nothing written; the log goes on), [`Error::WriteFailed`] when a
+    /// write or sync failed (never read; the log recovers, retry),
+    /// [`Error::Failed`] once the log stopped for good, or
+    /// [`Error::Closed`].
     pub fn append(&self, entry: &[u8]) -> Append {
         if entry.is_empty() {
             return self.failed(Error::Io(std::io::Error::new(
@@ -149,8 +151,13 @@ impl Log {
     ///
     /// [`Error::BelowCommit`] when `head` is at or below the quorum commit
     /// offset; nothing changes. [`Error::OutOfRange`] when `head` is past
-    /// the head; [`Error::Failed`] when the log stopped, or when the file
-    /// system fails, which stops it; [`Error::Closed`].
+    /// the head; [`Error::Io`] when a read fails (nothing changes);
+    /// [`Error::WriteFailed`] when a write fails and the log couldn't redo
+    /// it at once: the log ends anywhere between `head` and the old head
+    /// until its recovery, on the next call that writes, finishes the
+    /// truncate (appends made meanwhile get [`Error::OutOfRange`]);
+    /// [`Error::Corrupt`] for a damaged segment, which stops the log;
+    /// [`Error::Failed`] once the log stopped; [`Error::Closed`].
     pub async fn truncate(&self, head: u64) -> Result<(), Error> {
         if let Some(commit) = self.shared.quorum().filter(|commit| head <= *commit) {
             return Err(Error::BelowCommit { commit });
@@ -175,6 +182,7 @@ impl Log {
     ///
     /// [`Error::Failed`], [`Error::Closed`], or [`Error::Io`]; a segment
     /// whose file can't be removed stays in the log, with the ones after it.
+    /// [`Error::WriteFailed`] while a failed truncate can't be finished yet.
     pub async fn trim(&self, before: u64) -> Result<(), Error> {
         self.command(|reply| Command::Trim(before, reply)).await
     }
@@ -212,8 +220,10 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// When the last write fails, which stops the log; [`Error::Failed`]
-    /// when its writer task panicked: the log stays failed.
+    /// [`Error::WriteFailed`] when the log couldn't recover from a failed
+    /// write (it tries once more first); it closes anyway, and reopening
+    /// finds every entry acknowledged. [`Error::Failed`] when its writer
+    /// task panicked: the log stays failed.
     pub async fn close(self) -> Result<(), Error> {
         self.command(|reply| Command::Close {
             delete: false,

@@ -281,6 +281,10 @@ pub(crate) enum Fault {
     Repair,
     /// A truncate fails before it changes anything, after its reads.
     Truncate,
+    /// A roll-over fails once its new file is made.
+    RollOver,
+    /// Removing the file of a roll-over that failed fails.
+    Cleanup,
 }
 
 #[cfg(test)]

@@ -378,11 +378,11 @@ impl Writer {
         }
     }
 
-    /// Stops the log after a failed write with `error` as its cause (unless
-    /// it stopped already): no more appends, and appends not yet durable
-    /// fail. Returns the error the caller gets: a failure of the file
-    /// system as [`Error::Failed`] with the log's cause, any other error
-    /// (a segment found [`Error::Corrupt`]) as it is.
+    /// Stops the log for good with `error` as its cause (unless it stopped
+    /// already): no more appends, and appends not yet durable fail. Returns
+    /// the error the caller gets: an I/O error as [`Error::Failed`] with the
+    /// log's cause, any other error (a segment found [`Error::Corrupt`]) as
+    /// it is.
     fn fail(&mut self, shared: &Rc<Shared>, error: Error) -> Error {
         let (cause, returned) = match error {
             Error::Io(_) | Error::Failed(_) | Error::WriteFailed(_) => (error.into_cause(), None),
@@ -424,8 +424,9 @@ impl Writer {
         }
     }
 
-    /// Writes every open batch. Appends that fail for a full disk are
-    /// dropped (see [`Writer::disk_full`]); that is no error here.
+    /// Writes every open batch. Appends that fail for a full disk or a
+    /// failed write are dropped (see [`Writer::disk_full`] and
+    /// [`Writer::write_failed`]); that is no error here.
     async fn flush(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
         while shared.state.borrow().open_batch.is_some() {
             if let Err(error) = self.write_next(shared).await {
@@ -908,6 +909,11 @@ impl Writer {
             Some(file) => self.install(shared, base, file, &path).await,
             None => self.create_segment(shared, base, &path).await,
         };
+        #[cfg(test)]
+        let segment = match repair::meet(&[repair::Fault::RollOver]) {
+            Some(_) => segment.and(Err(Error::Io(repair::injected()))),
+            None => segment,
+        };
         let segment = match segment {
             Ok(segment) => segment,
             Err(error) => {
@@ -927,6 +933,11 @@ impl Writer {
                 let removed = match remove_file_if_exists(&path).await {
                     Ok(()) => self.sync_dir(shared).await,
                     Err(error) => Err(Error::Io(error)),
+                };
+                #[cfg(test)]
+                let removed = match repair::meet(&[repair::Fault::Cleanup]) {
+                    Some(_) => Err(Error::Io(repair::injected())),
+                    None => removed,
                 };
                 self.take_back_index(shared).await;
                 shared.files_changed();
