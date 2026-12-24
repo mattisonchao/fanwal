@@ -293,3 +293,48 @@ async fn a_read_past_the_end_of_a_v2_file_fails_the_load() {
         "nothing is cached"
     );
 }
+
+#[compio::test]
+async fn a_load_from_before_a_truncate_is_neither_joined_nor_cached() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    let key = ChunkKey::new(0, 1);
+    let old = start_load(&shared, key);
+    // A truncate ended the generation while the load was in progress.
+    shared.state.borrow_mut().generation += 1;
+    let new = start_load(&shared, key);
+    assert!(
+        !Rc::ptr_eq(&old, &new),
+        "a load of the new generation doesn't join the old one"
+    );
+    let stale = finished(&old).await.expect("the old load finishes");
+    let chunk = finished(&new).await.expect("the new load finishes");
+    assert!(!Rc::ptr_eq(&stale, &chunk), "two reads");
+    let cached = shared
+        .cache
+        .borrow()
+        .get(key)
+        .expect("the new chunk is cached");
+    assert!(Rc::ptr_eq(&cached, &chunk), "the new load's chunk");
+    assert!(
+        shared.state.borrow().loading.is_empty(),
+        "no load in progress"
+    );
+}
+
+#[compio::test]
+async fn a_load_that_finishes_during_a_truncate_is_not_cached() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    let key = ChunkKey::new(0, 1);
+    let slot = start_load(&shared, key);
+    shared.state.borrow_mut().truncating = true;
+    finished(&slot).await.expect("the load finishes");
+    shared.state.borrow_mut().truncating = false;
+    assert!(
+        shared.cache.borrow().get(key).is_none(),
+        "a chunk read while a truncate ran isn't cached"
+    );
+}

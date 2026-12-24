@@ -11,9 +11,12 @@ use crate::state::Shared;
 use crate::state::Signal;
 
 /// A chunk being read from disk. Every cursor that needs it waits on the
-/// same load.
+/// same load, as long as no truncate came between: a load keeps the
+/// generation it started in, and one from an earlier generation is neither
+/// joined nor cached, since it may hold bytes a truncate cut.
 pub(crate) struct LoadSlot {
     pub(crate) key: ChunkKey,
+    generation: u64,
     result: RefCell<Option<Result<Rc<Chunk>, LoadError>>>,
     pub(crate) signal: Signal,
 }
@@ -42,11 +45,14 @@ impl LoadSlot {
 /// Starts loading the chunk with `key`, or joins the load in progress.
 pub(crate) fn start_load(shared: &Rc<Shared>, key: ChunkKey) -> Rc<LoadSlot> {
     let mut state = shared.state.borrow_mut();
-    if let Some(slot) = state.loading.get(&key) {
+    if let Some(slot) = state.loading.get(&key)
+        && slot.generation == state.generation
+    {
         return slot.clone();
     }
     let slot = Rc::new(LoadSlot {
         key,
+        generation: state.generation,
         result: RefCell::new(None),
         signal: Signal::new(),
     });
@@ -71,7 +77,11 @@ pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
         } else {
             shared.options.segment_size
         };
-        if start >= end || state.loading.contains_key(&key) {
+        let loading = state
+            .loading
+            .get(&key)
+            .is_some_and(|slot| slot.generation == state.generation);
+        if start >= end || loading {
             return;
         }
         let cache = shared.cache.borrow();
@@ -84,15 +94,27 @@ pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
 }
 
 async fn load(shared: Weak<Shared>, slot: Rc<LoadSlot>) {
-    let result = read_chunk(&shared, slot.key).await;
+    let result = read_chunk(&shared, slot.key, slot.generation).await;
     if let Some(shared) = shared.upgrade() {
-        shared.state.borrow_mut().loading.remove(&slot.key);
+        let mut state = shared.state.borrow_mut();
+        // A load from after a truncate may have taken this one's place.
+        if state
+            .loading
+            .get(&slot.key)
+            .is_some_and(|current| Rc::ptr_eq(current, &slot))
+        {
+            state.loading.remove(&slot.key);
+        }
     }
     *slot.result.borrow_mut() = Some(result);
     slot.signal.notify();
 }
 
-async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, LoadError> {
+async fn read_chunk(
+    shared: &Weak<Shared>,
+    key: ChunkKey,
+    generation: u64,
+) -> Result<Rc<Chunk>, LoadError> {
     let io_error = |error: Error| match error {
         Error::Io(error) => LoadError::Io(error.kind(), error.to_string()),
         other => LoadError::Io(io::ErrorKind::Other, other.to_string()),
@@ -140,8 +162,16 @@ async fn read_chunk(shared: &Weak<Shared>, key: ChunkKey) -> Result<Rc<Chunk>, L
     let chunk = Rc::new(Chunk::from_vec(key, bytes));
     let shared = shared.upgrade().ok_or(LoadError::Gone)?;
     shared.metrics.disk_read(1, read);
-    if !shared.state.borrow().segments.contains_key(&key.segment()) {
-        return Ok(chunk);
+    {
+        // A truncate that started since the load did may have cut what it
+        // read, and written new entries where the cut ones were.
+        let state = shared.state.borrow();
+        if state.truncating
+            || state.generation != generation
+            || !state.segments.contains_key(&key.segment())
+        {
+            return Ok(chunk);
+        }
     }
     let chunk = shared.cache.borrow_mut().insert(chunk, crate::state::now());
     Ok(chunk)
