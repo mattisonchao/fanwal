@@ -119,11 +119,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: just no-default-features
 
-  # fanwal-integration on compio-sim (Linux only): lint under the cfg, then
-  # the simulated tests, each seed run twice to check that it replays. Every
-  # test file runs even after one fails, so one failure hides no other.
-  sim:
-    name: compio-sim, 512 seeds
+  # fanwal-integration on compio-sim (Linux only): 512 seeds of every
+  # simulated test, split by seed so no runner takes long. `sim-build`
+  # compiles the tests once into a nextest archive; the `sim` shards each run
+  # every test from it over their own seeds (`just sim-shard`), with every
+  # test run even after one fails, so one failure hides no other. Seeds 0 to
+  # 63 run twice to check that they replay, so their shards are narrower.
+  # A failure names the test and the seed: `just sim-replay <seed> <test>`.
+  # `sim-seeds` checks from the shards' sweep reports that together they ran
+  # seeds 0 to 511 of every test exactly once.
+  sim-lint:
+    name: compio-sim lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -137,7 +143,89 @@ jobs:
           tool: just@1.40.0
       - uses: Swatinem/rust-cache@v2
       - run: just sim-lint
-      - run: COMPIO_SIM_JOBS=0 just sim-test 512 --no-fail-fast
+
+  sim-build:
+    name: compio-sim build
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+      - run: just sim-archive sim.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sim-archive
+          path: sim.tar.zst
+          retention-days: 3
+
+  sim:
+    name: compio-sim, seeds ${{ matrix.first }}-${{ matrix.last }}
+    needs: sim-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Seeds 0 to 63, each run twice: 16 seeds a shard.
+          - { first: 0, last: 15, count: 16 }
+          - { first: 16, last: 31, count: 16 }
+          - { first: 32, last: 47, count: 16 }
+          - { first: 48, last: 63, count: 16 }
+          # Seeds 64 to 511, once: 32 seeds a shard.
+          - { first: 64, last: 95, count: 32 }
+          - { first: 96, last: 127, count: 32 }
+          - { first: 128, last: 159, count: 32 }
+          - { first: 160, last: 191, count: 32 }
+          - { first: 192, last: 223, count: 32 }
+          - { first: 224, last: 255, count: 32 }
+          - { first: 256, last: 287, count: 32 }
+          - { first: 288, last: 319, count: 32 }
+          - { first: 320, last: 351, count: 32 }
+          - { first: 352, last: 383, count: 32 }
+          - { first: 384, last: 415, count: 32 }
+          - { first: 416, last: 447, count: 32 }
+          - { first: 448, last: 479, count: 32 }
+          - { first: 480, last: 511, count: 32 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: sim-archive
+      - run: just sim-shard sim.tar.zst ${{ matrix.first }} ${{ matrix.count }}
+        env:
+          COMPIO_SIM_JOBS: "0"
+          COMPIO_SIM_REPORT: sim-report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sim-report-${{ matrix.first }}
+          path: sim-report
+          retention-days: 3
+
+  sim-seeds:
+    name: compio-sim, every seed once
+    needs: sim
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: sim-archive
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sim-report-*
+          path: sim-reports
+      - run: just sim-seeds sim.tar.zst sim-reports 512
 
   # Line coverage of the library crates' unit tests, direct I/O and the
   # buffered fallback merged (`just coverage`). The level is a little below
@@ -205,7 +293,7 @@ jobs:
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv, no-default-features, sim, coverage, interop]
+    needs: [changes, docs, check, msrv, no-default-features, sim-lint, sim-build, sim, sim-seeds, coverage, interop]
     runs-on: ubuntu-latest
     steps:
       - env:
