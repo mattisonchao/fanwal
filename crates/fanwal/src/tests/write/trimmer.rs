@@ -266,3 +266,44 @@ async fn first_of_tells_which_came_first() {
     assert!(!first_of(std::future::pending(), async {}).await, "other");
     assert!(first_of(async {}, async {}).await, "wanted when both are");
 }
+
+/// Hooks whose `before_trim` waits while `hold` is set.
+#[derive(Clone, Default)]
+struct Held {
+    hold: std::rc::Rc<std::cell::Cell<bool>>,
+    calls: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+impl crate::Hooks for Held {
+    async fn before_trim(&self, _offset: u64) -> std::io::Result<()> {
+        self.calls.set(self.calls.get() + 1);
+        while self.hold.get() {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+}
+
+#[compio::test]
+async fn close_during_before_trim_waits_for_it_and_trims_nothing() {
+    let dir = temp_dir();
+    let applied = CommitWatch::new(None);
+    let hooks = Held::default();
+    hooks.hold.set(true);
+    let log = builder(dir.path())
+        .commit_watch(&applied)
+        .hooks(hooks.clone())
+        .open()
+        .await
+        .expect("opens");
+    roll(&log).await;
+    let all = bases(&log);
+    applied.set(all[1] - 1);
+    until("the hook runs", || hooks.calls.get() == 1).await;
+    let closing = compio::runtime::spawn(log.clone().close());
+    settle().await;
+    assert!(!closing.is_finished(), "close waits for the hook");
+    hooks.hold.set(false);
+    closing.await.expect("the close task").expect("closes");
+    assert_eq!(bases(&log), all, "the trim the hook ran for never ran");
+}

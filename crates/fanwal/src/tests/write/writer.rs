@@ -1294,3 +1294,131 @@ async fn a_trim_goes_no_further_than_the_applied_offset() {
     log.trim(u64::MAX).await.expect("trims");
     assert_eq!(bases(&log), all[2..], "the segment being written stays");
 }
+
+/// A writer for `shared` that runs nothing: for the tests that call its
+/// methods one at a time.
+fn idle_writer(shared: &Rc<Shared>) -> Writer {
+    Writer {
+        shared: Rc::downgrade(shared),
+        work: shared.work.clone(),
+        active: None,
+        format: Format::V2,
+        record: RecordWriter::new(0),
+        chain: 0,
+        positions: Vec::new(),
+        tail: None,
+        framed: Vec::new(),
+        next: None,
+        dir_sync: None,
+        index_write: None,
+        in_flight: None,
+        finished: false,
+    }
+}
+
+#[compio::test]
+async fn a_writer_whose_log_is_gone_ends() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let mut writer = idle_writer(&shared(&log));
+    writer.shared = std::rc::Weak::new();
+    writer.run().await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn commands_queued_behind_a_close_fail_closed() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let close = Rc::new(Reply::new());
+    let second = Rc::new(Reply::new());
+    let trim = Rc::new(Reply::new());
+    {
+        let mut state = shared.state.borrow_mut();
+        state.commands.push_back(Command::Close {
+            delete: false,
+            reply: close.clone(),
+        });
+        state.commands.push_back(Command::Close {
+            delete: false,
+            reply: second.clone(),
+        });
+        state.commands.push_back(Command::AutoTrim {
+            before: 1,
+            generation: 0,
+        });
+        state.commands.push_back(Command::Trim(1, trim.clone()));
+    }
+    shared.work.notify();
+    close.wait().await.expect("the first close closes");
+    assert!(
+        matches!(second.wait().await, Err(Error::Closed)),
+        "a second close"
+    );
+    assert!(matches!(trim.wait().await, Err(Error::Closed)), "a trim");
+}
+
+#[compio::test]
+async fn a_full_disk_ends_the_generation_of_the_appends_not_written() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    let shared = shared(&log);
+    let mut writer = idle_writer(&shared);
+    writer.disk_full(&shared);
+    {
+        let state = shared.state.borrow();
+        assert_eq!(state.disk_full_generations, [0], "generation 0 ran out");
+        assert_eq!(state.generation, 1, "a new one goes on");
+        assert!(
+            matches!(state.dropped(0), Error::DiskFull),
+            "its appends were dropped for a full disk"
+        );
+    }
+    let next = log.append(b"next").await.expect("the log goes on");
+    assert_eq!(next.offset, 3, "at the head");
+}
+
+#[compio::test]
+async fn a_directory_sync_that_stopped_is_an_error() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let mut writer = idle_writer(&shared(&log));
+    writer.dir_sync = Some(compio::runtime::spawn(async {
+        panic!("the sync task stops");
+    }));
+    let synced = writer.dir_synced().await;
+    assert!(
+        matches!(&synced, Err(Error::Io(error)) if error.to_string().contains("stopped")),
+        "{synced:?}"
+    );
+    assert!(writer.dir_synced().await.is_ok(), "none left to wait for");
+}
+
+#[compio::test]
+async fn an_index_taken_back_is_removed() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let mut writer = idle_writer(&shared);
+    writer.take_back_index(&shared).await;
+    let base = 900;
+    let segment = AnySegment::create(
+        dir.path(),
+        &Format::V1.segment_path(dir.path(), base),
+        base,
+        SEGMENT + 1,
+        shared.direct,
+        None,
+    )
+    .await
+    .expect("makes a segment");
+    let index = v1_index_path(dir.path(), base);
+    std::fs::write(&index, [0; 8]).expect("writes an index");
+    writer.active = Some(segment);
+    writer.index_write = Some(compio::runtime::spawn(async { Ok(()) }));
+    writer.take_back_index(&shared).await;
+    assert!(!index.exists(), "the segment being written has no index");
+    assert!(writer.index_write.is_none(), "the write was awaited");
+}

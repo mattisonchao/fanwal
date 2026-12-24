@@ -185,3 +185,28 @@ async fn open_keeps_a_log_and_removes_only_its_own_leftovers() {
     assert_eq!(names(top.path()), ["log", "other.deleting-2"]);
     log.close().await.expect("closes");
 }
+
+#[compio::test]
+async fn the_root_has_no_leftovers() {
+    remove_leftovers(Path::new("/"))
+        .await
+        .expect("nothing named, nothing to clear");
+}
+
+#[compio::test]
+async fn a_parent_that_isnt_a_directory_fails() {
+    let dir = temp_dir();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"not a directory").expect("writes");
+    let log = file.join("log");
+    let removed = remove(&log).await;
+    assert!(
+        matches!(&removed, Err(Error::Io(error)) if error.kind() != io::ErrorKind::NotFound),
+        "the log's path can't be looked at: {removed:?}"
+    );
+    let cleared = remove_leftovers(&log).await;
+    assert!(
+        matches!(&cleared, Err(Error::Io(_))),
+        "its parent can't be listed: {cleared:?}"
+    );
+}

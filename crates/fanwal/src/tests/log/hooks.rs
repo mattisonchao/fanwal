@@ -301,3 +301,25 @@ fn the_default_hooks_do_nothing() {
             hooks.on_failed(Arc::new(io::Error::other("x"))).await;
         });
 }
+
+#[compio::test]
+async fn the_queue_runs_each_kind_of_event_and_stops_without_hooks() {
+    let hooks = Recorder::default();
+    let queue = Rc::new(HookQueue::new(Some(HooksSource::new(hooks.clone()))));
+    queue.push(HookEvent::DiskFull);
+    queue.push(HookEvent::AfterTrim(7));
+    queue.close();
+    HookQueue::run(queue.clone()).await;
+    assert_eq!(
+        hooks.seen(),
+        [Seen::DiskFull, Seen::AfterTrim(7)],
+        "in order"
+    );
+
+    // Hooks let go of while an event waits: the task stops.
+    let queue = Rc::new(HookQueue::new(Some(HooksSource::new(hooks.clone()))));
+    queue.push(HookEvent::DiskFull);
+    queue.hooks.borrow_mut().take();
+    HookQueue::run(queue).await;
+    assert_eq!(hooks.seen().len(), 2, "nothing more ran");
+}

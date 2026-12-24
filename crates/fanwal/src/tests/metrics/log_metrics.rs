@@ -28,6 +28,7 @@ fn a_log_without_a_provider_records_nothing_and_reads_no_clock() {
     metrics.auto_trim_failed(&Error::Io(io::Error::other("disk")));
     metrics.before_trim_failed();
     metrics.truncated();
+    metrics.index_write_failed();
     metrics.closed();
     let shown = format!("{metrics:?}");
     assert!(!shown.contains("Some("), "every handle is empty: {shown}");
