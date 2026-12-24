@@ -1,6 +1,7 @@
 //! The log's handle and how it is made: [`Log`], its builder, segment
 //! [`Format`], the [`Cache`] several logs can share, the application's
-//! [`Commit`], the future an append returns, its [`LogStatus`] and
+//! [`Commit`], the future an append returns, what opening
+//! found ([`Recovery`]), its [`LogStatus`] and
 //! [`WeakLog`] handle, and opening (recovery).
 
 mod append;
@@ -11,6 +12,7 @@ mod format;
 mod handle;
 mod open;
 mod recover;
+mod recovery;
 mod remove;
 mod status;
 mod weak;
@@ -23,6 +25,7 @@ pub use commit::Commit;
 pub(crate) use commit::CommitSource;
 pub use format::Format;
 pub use handle::Log;
+pub use recovery::Recovery;
 pub use remove::remove;
 pub(crate) use remove::remove_leftovers;
 pub use status::LogStatus;

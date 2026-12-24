@@ -186,7 +186,7 @@ async fn a_segment_before_v1_after_a_newer_one_is_refused() {
     for v2 in [false, true] {
         let dir = temp_dir();
         let opened = if v2 {
-            builder(dir.path())
+            builder(dir.path()).format(Format::V2)
         } else {
             v1_builder(dir.path())
         };
@@ -195,7 +195,7 @@ async fn a_segment_before_v1_after_a_newer_one_is_refused() {
         log.close().await.expect("closes");
         write_v0(dir.path(), 3, 3..4, false);
         let opened = if v2 {
-            builder(dir.path())
+            builder(dir.path()).format(Format::V2)
         } else {
             v1_builder(dir.path())
         };
@@ -336,7 +336,7 @@ async fn a_last_segment_before_v1_is_sealed_and_rolled_over() {
         // A stale index from an older run of the Go WAL.
         std::fs::write(v0_index_path(dir.path(), 10), [0, 0, 0, 0]).expect("writes");
         let opened = if v2 {
-            builder(dir.path())
+            builder(dir.path()).format(Format::V2)
         } else {
             v1_builder(dir.path())
         };
@@ -549,7 +549,11 @@ async fn a_v1_directory_moves_to_v2_at_the_head() {
     let v1 = segments(&log);
     drop(log);
 
-    let log = builder(dir.path()).open().await.expect("moves to V2");
+    let log = builder(dir.path())
+        .format(Format::V2)
+        .open()
+        .await
+        .expect("moves to V2");
     let after = segments(&log);
     let (tail, sealed) = after.split_last().expect("segments");
     assert_eq!(*tail, (600, Format::V2, true), "a V2 segment at the head");
@@ -576,7 +580,11 @@ async fn an_empty_v1_segment_is_removed_when_moving_to_v2() {
         .close()
         .await
         .expect("closes");
-    let log = builder(dir.path()).open().await.expect("moves to V2");
+    let log = builder(dir.path())
+        .format(Format::V2)
+        .open()
+        .await
+        .expect("moves to V2");
     assert_eq!(segments(&log), [(0, Format::V2, true)], "only V2 is left");
     assert!(
         !v1_path(dir.path(), 0).exists(),
@@ -587,10 +595,17 @@ async fn an_empty_v1_segment_is_removed_when_moving_to_v2() {
 #[compio::test]
 async fn an_empty_v1_segment_left_beside_the_v2_one_is_removed() {
     let dir = temp_dir();
-    let log = v1_builder(dir.path()).open().await.expect("opens");
-    log.reset(50, 0).await.expect("resets");
+    let log = v1_builder(dir.path())
+        .initial_offset(50)
+        .open()
+        .await
+        .expect("opens");
     log.close().await.expect("closes");
-    let log = builder(dir.path()).open().await.expect("moves to V2");
+    let log = builder(dir.path())
+        .format(Format::V2)
+        .open()
+        .await
+        .expect("moves to V2");
     log.close().await.expect("closes");
     // What a crash leaves when it lands between making the V2 segment and
     // removing the empty V1 one.
@@ -618,6 +633,7 @@ async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
         .await
         .expect("reopens");
     assert_eq!(commit.asked(), 0, "a clean tail needs no answer");
+    assert_eq!(shared(&log).recovery.dropped_bytes, 0, "nothing dropped");
     drop(log);
 
     let dir = temp_dir();
@@ -629,6 +645,16 @@ async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
         .expect("a damaged record past the commit offset is discarded");
     assert_eq!(commit.asked(), 1, "asked once, at the damaged record");
     assert_eq!(log.head(), 9, "the damaged record and after are gone");
+    let recovery = shared(&log).recovery;
+    assert!(
+        recovery.dropped_bytes > 0 && recovery.dropped_bytes < SEGMENT,
+        "the tail after record 8 was dropped: {recovery:?}"
+    );
+    assert_eq!(
+        (recovery.head, recovery.created),
+        (9, false),
+        "{recovery:?}"
+    );
 }
 
 #[compio::test]
@@ -881,4 +907,164 @@ async fn records_before_v1_across_chunks_read_back() {
     }
     append_all(&log, 400..410).await;
     read_across(&log, 150, 410, 400).await;
+}
+
+#[compio::test]
+async fn a_new_log_starts_at_its_initial_offset_and_an_old_one_ignores_it() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .initial_offset(70)
+        .open()
+        .await
+        .expect("opens");
+    assert_eq!((log.first_offset(), log.head()), (70, 70), "a new log");
+    assert_eq!(
+        shared(&log).recovery,
+        Recovery {
+            head: 70,
+            dropped_bytes: 0,
+            created: true,
+        },
+        "open made it"
+    );
+    append_all(&log, 70..73).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path())
+        .initial_offset(5)
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!(
+        (log.first_offset(), log.head()),
+        (70, 73),
+        "the log on disk wins"
+    );
+    assert_eq!(
+        shared(&log).recovery,
+        Recovery {
+            head: 73,
+            dropped_bytes: 0,
+            created: false,
+        },
+        "open found it"
+    );
+}
+
+#[compio::test]
+async fn the_first_segment_is_durable_before_open_returns() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .initial_offset(40)
+        .open()
+        .await
+        .expect("opens");
+    // Dropped without a close: what is on disk is what open made.
+    drop(log);
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 40, "the new log's segment is there");
+    assert!(!shared(&log).recovery.created, "and found");
+}
+
+/// The previous CRC the first record of the V1 segment at `base` stores.
+fn first_previous_crc(dir: &Path, base: u64) -> u32 {
+    let bytes = std::fs::read(v1_path(dir, base)).expect("reads");
+    let V1Step::Record(record) = v1::next_record(&bytes) else {
+        panic!("a first record");
+    };
+    record.previous
+}
+
+#[compio::test]
+async fn a_v1_log_with_no_entry_takes_its_initial_crc_again() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path())
+        .initial_offset(10)
+        .initial_crc(0xaaaa)
+        .open()
+        .await
+        .expect("opens");
+    log.close().await.expect("closes");
+    // Nothing on disk holds the seed yet: given again, it counts.
+    let log = v1_builder(dir.path())
+        .initial_crc(0xbbbb)
+        .open()
+        .await
+        .expect("reopens");
+    assert!(!shared(&log).recovery.created, "the log exists");
+    append_all(&log, 10..12).await;
+    log.close().await.expect("closes");
+    assert_eq!(first_previous_crc(dir.path(), 10), 0xbbbb, "the seed given");
+
+    // Once the log holds an entry, its chain wins.
+    let log = v1_builder(dir.path())
+        .initial_crc(0xcccc)
+        .open()
+        .await
+        .expect("reopens");
+    append_all(&log, 12..13).await;
+    log.close().await.expect("closes");
+    let bytes = std::fs::read(v1_path(dir.path(), 10)).expect("reads");
+    let mut at = 0;
+    let mut records = Vec::new();
+    while let V1Step::Record(record) = v1::next_record(&bytes[at..]) {
+        records.push((record.previous, record.crc));
+        at += record.size;
+    }
+    assert_eq!(records.len(), 3, "three entries");
+    assert_eq!(
+        records[2].0, records[1].1,
+        "the chain goes on: {records:x?}"
+    );
+
+    // Not given, an empty log starts its chain from 0.
+    let dir = temp_dir();
+    let log = v1_builder(dir.path())
+        .initial_crc(0xaaaa)
+        .open()
+        .await
+        .expect("opens");
+    log.close().await.expect("closes");
+    let log = v1_builder(dir.path()).open().await.expect("reopens");
+    append_all(&log, 0..1).await;
+    log.close().await.expect("closes");
+    assert_eq!(first_previous_crc(dir.path(), 0), 0, "from 0");
+}
+
+#[compio::test]
+async fn an_unset_format_keeps_what_is_on_disk() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..5).await;
+    log.close().await.expect("closes");
+    let log = Log::builder(dir.path())
+        .io_mode(crate::testing::io_mode())
+        .chunk_size(CHUNK)
+        .segment_size(SEGMENT)
+        .memory_limit(16 * CHUNK)
+        .max_entry_size(40 << 10)
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!(segments(&log), [(0, Format::V1, true)], "still V1");
+    assert_eq!(shared(&log).options.format, Format::V1, "and writes V1");
+    append_all(&log, 5..8).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path())
+        .format(Format::V2)
+        .open()
+        .await
+        .expect("moves to V2 when asked");
+    assert_eq!(
+        segments(&log),
+        [(0, Format::V1, false), (8, Format::V2, true)],
+        "V2 from the head"
+    );
+    read_all(&log, 0, 8).await;
+    log.close().await.expect("closes");
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(shared(&log).options.format, Format::V2, "stays V2");
+
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    assert_eq!(shared(&log).options.format, Format::V2, "a new log is V2");
 }

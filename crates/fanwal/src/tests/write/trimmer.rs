@@ -297,8 +297,8 @@ async fn one_trim_is_in_flight_at_a_time() {
 }
 
 #[compio::test]
-async fn a_truncate_or_reset_while_in_flight_skips_the_trim() {
-    for reset in [false, true] {
+async fn a_truncate_while_in_flight_skips_the_trim() {
+    for empty in [false, true] {
         let dir = temp_dir();
         let commit = TestCommit::new(dir.path());
         let log = builder(dir.path())
@@ -312,15 +312,15 @@ async fn a_truncate_or_reset_while_in_flight_skips_the_trim() {
         roll(&log).await;
         hooked(&commit, 1).await;
         let head = log.head();
-        if reset {
-            log.reset(head + 10, 0).await.expect("resets");
+        if empty {
+            log.truncate(0).await.expect("empties the log");
         } else {
             log.truncate(head - 1).await.expect("truncates");
         }
         let after = bases(&log);
         commit.hold(false);
         settle(&log).await;
-        assert_eq!(bases(&log), after, "reset {reset}: the old trim is skipped");
+        assert_eq!(bases(&log), after, "empty {empty}: the old trim is skipped");
     }
 }
 

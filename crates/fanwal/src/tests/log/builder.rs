@@ -14,6 +14,7 @@ fn options(format: Format) -> Options {
         memory_limit: 2 * CHUNK,
         max_entry_size: 1000,
         format,
+        requested_format: Some(format),
         ..Options::default()
     }
 }
@@ -31,11 +32,18 @@ fn the_defaults_are_valid() {
     let options = Options::default();
     assert!(options.validate().is_ok(), "the defaults must open a log");
     assert_eq!(options.format, Format::V2, "a new log writes V2");
+    assert_eq!(options.requested_format, None, "and an old one its own");
+    assert_eq!(
+        (options.initial_offset, options.initial_crc),
+        (0, None),
+        "a new log starts at 0, its chain from 0"
+    );
     assert!(options.sync, "appends are durable by default");
     assert_eq!(options.io_mode, IoMode::Auto, "direct I/O where possible");
     assert!(
         Options {
             format: Format::V1,
+            requested_format: Some(Format::V1),
             ..Options::default()
         }
         .validate()
@@ -59,6 +67,8 @@ async fn the_builder_sets_each_option() {
         .io_mode(IoMode::Buffered)
         .sync(false)
         .format(Format::V1)
+        .initial_offset(9)
+        .initial_crc(10)
         .commit(commit.clone());
     let options = &built.options;
     assert_eq!(built.dir, PathBuf::from("/somewhere"), "the directory");
@@ -78,6 +88,12 @@ async fn the_builder_sets_each_option() {
     assert_eq!(options.io_mode, IoMode::Buffered, "the I/O mode");
     assert!(!options.sync, "sync off");
     assert_eq!(options.format, Format::V1, "the format");
+    assert_eq!(options.requested_format, Some(Format::V1), "asked for");
+    assert_eq!(
+        (options.initial_offset, options.initial_crc),
+        (9, Some(10)),
+        "the creation parameters"
+    );
     let source = options.commit.as_ref().expect("a commit");
     assert_eq!(
         source.offset().await,
@@ -184,6 +200,7 @@ fn a_v1_entry_with_its_header_fits_in_a_segment() {
     assert_eq!(refused(&zero), "max_entry_size", "an entry of no bytes");
     let v2 = Options {
         format: Format::V2,
+        requested_format: Some(Format::V2),
         ..fits
     };
     assert_eq!(refused(&v2), "max_entry_size", "V2 frames into a quarter");
@@ -204,6 +221,7 @@ fn a_v1_segment_is_under_4_gib() {
     assert!(
         Options {
             format: Format::V2,
+            requested_format: Some(Format::V2),
             ..at(1 << 32)
         }
         .validate()

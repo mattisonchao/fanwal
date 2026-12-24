@@ -2,7 +2,8 @@
 //! against a simple model: a first offset, a head, and the bytes of every
 //! entry between them. Appends, reads, cursors and entries held across
 //! steps, trims (by hand and automatic, from a commit offset), truncates,
-//! resets, and closing and reopening, in V1, V2, or V1 then V2.
+//! deleting the log and making it again at an offset, and closing and
+//! reopening, in V1, V2, or V1 then V2.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -26,7 +27,7 @@ struct Model {
     first: u64,
     head: u64,
     entries: BTreeMap<u64, Vec<u8>>,
-    /// Bumped by every truncate and reset, so that an offset written again
+    /// Bumped by every truncate and new log, so that an offset written again
     /// gets different bytes.
     generation: u64,
 }
@@ -88,7 +89,7 @@ impl Model {
         }
     }
 
-    /// `reset(head)`.
+    /// The log emptied, or made again, at `head`.
     fn reset(&mut self, head: u64) {
         self.generation += 1;
         self.entries.clear();
@@ -295,8 +296,12 @@ async fn random_operations_match_a_model() {
     let auto_trim = compio_sim::rand::chance(0.5);
     // The commit offset the automatic trims go up to, moved by the test.
     let committed: Rc<Cell<Option<u64>>> = Rc::default();
-    let open = |opening: u32| {
+    // `initial` makes a new log at an offset, with a V1 seed.
+    let open = |opening: u32, initial: Option<(u64, u32)>| {
         let mut builder = settings.builder(Path::new(DIR)).format(formats.at(opening));
+        if let Some((offset, crc)) = initial {
+            builder = builder.initial_offset(offset).initial_crc(crc);
+        }
         if auto_trim {
             let committed = committed.clone();
             builder = builder.commit(SimCommit::new(move || committed.get(), 10, 0.1));
@@ -304,7 +309,7 @@ async fn random_operations_match_a_model() {
         builder.open()
     };
     let mut opening = 0;
-    let mut log = open(opening).await.expect("opens");
+    let mut log = open(opening, None).await.expect("opens");
     let mut model = Model::new(&log);
     let mut held = Held {
         cursors: Vec::new(),
@@ -401,16 +406,33 @@ async fn random_operations_match_a_model() {
                 );
                 check_cursors(&mut held, &model).await;
             }
-            // A reset, before or after the head.
+            // Deleted and made again, before or after the head (a snapshot
+            // installed).
             84..88 => {
                 let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
                 let checksum = u32::try_from(compio_sim::rand::below(1 << 32)).expect("32 bits");
-                log.reset(head, checksum)
+                log.delete().await.expect("deletes");
+                for cursor in &mut held.cursors {
+                    match cursor.next().await {
+                        Ok(None) | Err(Error::Closed) => {}
+                        other => panic!(
+                            "a cursor of a deleted log: {:?}",
+                            other.map(|entry| entry.map(|entry| entry.offset()))
+                        ),
+                    }
+                }
+                held.cursors.clear();
+                opening += 1;
+                log = open(opening, Some((head, checksum)))
                     .await
-                    .unwrap_or_else(|error| panic!("reset({head}): {error:?}"));
+                    .expect("opens anew");
                 model.reset(head);
                 committed.set(None);
-                assert_eq!(log.first_offset(), head, "reset({head}): first offset");
+                assert_eq!(
+                    (log.first_offset(), log.head()),
+                    (head, head),
+                    "made again at {head}"
+                );
                 check_cursors(&mut held, &model).await;
             }
             // Close and reopen, maybe in the next format.
@@ -432,7 +454,7 @@ async fn random_operations_match_a_model() {
                     "closed"
                 );
                 opening += 1;
-                log = open(opening).await.expect("reopens");
+                log = open(opening, None).await.expect("reopens");
                 // Opening may run an automatic trim of what was sealed.
                 assert_eq!(log.head(), model.head, "reopening keeps the head");
                 sync_first(&log, &mut model, committed.get());
@@ -449,7 +471,7 @@ async fn random_operations_match_a_model() {
     check_all(&log, &model).await;
     log.close().await.expect("closes");
     opening += 1;
-    let log = open(opening).await.expect("reopens");
+    let log = open(opening, None).await.expect("reopens");
     assert_eq!(log.head(), model.head, "the last reopening keeps the head");
     sync_first(&log, &mut model, committed.get());
     check_all(&log, &model).await;
@@ -468,7 +490,8 @@ enum Pending {
     },
     Trim(u64),
     Truncate(u64),
-    Reset(u64),
+    /// Deleting the log and making it again at this offset.
+    Recreate(u64),
     Close,
 }
 
@@ -538,15 +561,13 @@ fn reconcile(
                 "{what}: a truncate cuts at most to its head"
             );
         }
-        Pending::Reset(at) if emptied(*at) => {
+        Pending::Recreate(at) if emptied(*at) => {
             expected.clear();
             first_limit = *at;
         }
-        Pending::Reset(_) => {
-            // Not done, or done in part: what is left is still the old
-            // entries, maybe fewer at the start.
-            first_limit = model.head;
-            assert!(head <= model.head, "{what}: a reset adds nothing");
+        Pending::Recreate(_) => {
+            // Not deleted: a delete leaves the whole log or none of it.
+            assert_eq!(head, model.head, "{what}: the old log, whole");
         }
         Pending::None | Pending::Close => {
             assert_eq!(head, model.head, "{what}: the head");
@@ -591,15 +612,25 @@ async fn crash_life(
         world.booted
     };
     let disk = compio_sim::fs::Disk::current();
-    let commit = committed.clone();
-    let opened = settings
-        .builder(Path::new(DIR))
-        .format(formats.at(boot - 1))
-        .sync(sync)
-        .commit(SimCommit::new(move || commit.get(), 10, 0.1))
-        .open()
-        .await;
-    let log = match opened {
+    // A log made at `initial` when the directory holds none.
+    let open = |initial: u64| {
+        let commit = committed.clone();
+        settings
+            .builder(Path::new(DIR))
+            .format(formats.at(boot - 1))
+            .sync(sync)
+            .initial_offset(initial)
+            .commit(SimCommit::new(move || commit.get(), 10, 0.1))
+            .open()
+    };
+    // A delete that was cut short may have left no log: it is made again
+    // where the delete was to make it.
+    let initial = match world.borrow().pending {
+        Pending::Recreate(at) => at,
+        _ => 0,
+    };
+    let opened = open(initial).await;
+    let mut log = match opened {
         Ok(log) => log,
         // The disk crashed again while the log opened: the next boot checks.
         Err(_) if disk.is_crashed() => return std::future::pending().await,
@@ -708,8 +739,9 @@ async fn crash_life(
             }
             78..82 => {
                 let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
-                set(&model, Pending::Reset(head));
-                settle!(log.reset(head, 0).await);
+                set(&model, Pending::Recreate(head));
+                settle!(log.clone().delete().await);
+                log = settle!(open(head).await);
                 model.reset(head);
                 committed.set(None);
             }

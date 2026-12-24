@@ -103,8 +103,8 @@ pub trait Commit {
     ///
     /// An error skips this trim: the log goes on, the error is counted in
     /// `fanwal.trim.errors`, and the next sealed segment tries again. The
-    /// trim is also skipped if the log is truncated, reset or closed
-    /// meanwhile. [`Log::close`](crate::Log::close) and
+    /// trim is also skipped if the log is truncated or closed meanwhile.
+    /// [`Log::close`](crate::Log::close) and
     /// [`Log::delete`](crate::Log::delete) wait for a call in flight to
     /// return; if the log is dropped instead, the future is dropped with it.
     ///

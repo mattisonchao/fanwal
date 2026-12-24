@@ -138,10 +138,6 @@ async fn commands_after_close_are_refused() {
         "truncate"
     );
     assert!(
-        matches!(handle.reset(0, 0).await, Err(Error::Closed)),
-        "reset"
-    );
-    assert!(
         matches!(handle.clone().close().await, Err(Error::Closed)),
         "a second close"
     );
@@ -185,8 +181,8 @@ async fn next_offset_counts_the_appends_not_yet_durable() {
     assert_eq!((log.head(), log.next_offset()), (4, 4), "all durable");
     log.truncate(2).await.expect("truncates");
     assert_eq!(log.next_offset(), 2, "a truncate moves it back");
-    log.reset(100, 0).await.expect("resets");
-    assert_eq!(log.next_offset(), 100, "and a reset anywhere");
+    log.truncate(0).await.expect("empties the log");
+    assert_eq!(log.next_offset(), 0, "and one that empties the log");
 }
 
 #[compio::test]
@@ -194,13 +190,8 @@ async fn an_append_after_a_truncate_is_called_fails_until_it_is_done() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
-    for reset in [false, true] {
-        let to = if reset { 50 } else { 5 };
-        let mut rewind: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>>>> = if reset {
-            Box::pin(log.reset(to, 0))
-        } else {
-            Box::pin(log.truncate(to))
-        };
+    for to in [5, 0] {
+        let mut rewind = Box::pin(log.truncate(to));
         // Queued, not run yet.
         std::future::poll_fn(|cx| {
             assert!(
@@ -213,7 +204,7 @@ async fn an_append_after_a_truncate_is_called_fails_until_it_is_done() {
         let late = log.append(b"late").await;
         assert!(
             matches!(late, Err(Error::OutOfRange { .. })),
-            "reset {reset}: the truncate would drop it: {late:?}"
+            "to {to}: the truncate would drop it: {late:?}"
         );
         rewind.await.expect("truncates");
         let next = log.append(b"next").await.expect("appends again");
@@ -356,7 +347,7 @@ async fn wait_durable_from_before_a_truncate_checks_the_head_it_ended_at() {
         "dropped by the truncate"
     );
     {
-        // A reset moved the log past 15.
+        // A truncate emptied the log past 15.
         let mut state = shared.state.borrow_mut();
         state.first_offset = 20;
         state.head = 20;
@@ -366,12 +357,12 @@ async fn wait_durable_from_before_a_truncate_checks_the_head_it_ended_at() {
             poll_once(skipped.as_mut(), &waker),
             Poll::Ready(Err(Error::Trimmed { first: 20 }))
         ),
-        "skipped by a reset"
+        "skipped by emptying the log"
     );
 }
 
 #[compio::test]
-async fn wait_durable_across_a_real_truncate_and_reset() {
+async fn wait_durable_across_a_real_truncate() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
@@ -382,12 +373,6 @@ async fn wait_durable_across_a_real_truncate_and_reset() {
     assert!(
         matches!(beyond.await, Err(Error::OutOfRange { head: 5 })),
         "never durable in its history"
-    );
-    let skipped = log.wait_durable(50);
-    log.reset(100, 0).await.expect("resets");
-    assert!(
-        matches!(skipped.await, Err(Error::Trimmed { first: 100 })),
-        "the reset jumped past it"
     );
 }
 

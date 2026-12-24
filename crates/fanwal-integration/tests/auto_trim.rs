@@ -1,6 +1,6 @@
 //! A log given a `Commit` trims itself each time a segment is sealed: up to
 //! the commit offset, after the application's hook, while appends, cursors,
-//! truncates and resets go on, and while the disk fails.
+//! truncates go on, and while the disk fails.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -164,10 +164,10 @@ async fn trims_follow_the_commit_offset_in_v1() {
     trims_follow_the_commit_offset(Format::V1).await;
 }
 
-/// Truncates and resets race automatic trims whose hooks are slow: a trim
+/// Truncates race automatic trims whose hooks are slow: a trim
 /// computed before one of them is skipped, and what is left reads back.
 #[compio_sim::test]
-async fn truncates_and_resets_race_automatic_trims() {
+async fn truncates_race_automatic_trims() {
     let settings = Settings::draw();
     let committed = Rc::new(Cell::new(None::<u64>));
     let commit = {
@@ -200,8 +200,8 @@ async fn truncates_and_resets_race_automatic_trims() {
                 log.truncate(to).await.expect("truncates");
             }
             1 => {
-                let to = log.head() + compio_sim::rand::range(0..100);
-                log.reset(to, 0).await.expect("resets");
+                let to = compio_sim::rand::range(0..log.first_offset() + 1);
+                log.truncate(to).await.expect("empties the log");
             }
             _ => {}
         }

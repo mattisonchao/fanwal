@@ -521,15 +521,20 @@ async fn truncate_at_or_below_the_first_offset_empties_the_log() {
 }
 
 #[compio::test]
-async fn reset_starts_the_log_at_any_offset() {
+async fn a_log_made_again_starts_at_its_initial_offset() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..20).await;
-    log.reset(5000, 0xdead_beef).await.expect("resets");
+    log.delete().await.expect("deletes");
+    let log = builder(dir.path())
+        .initial_offset(5000)
+        .open()
+        .await
+        .expect("opens");
     assert_eq!(
         (log.first_offset(), log.head()),
         (5000, 5000),
-        "past the head"
+        "past the old head"
     );
     assert_eq!(bases(&log), [5000], "one segment at the new head");
     assert_eq!(
@@ -541,22 +546,32 @@ async fn reset_starts_the_log_at_any_offset() {
         "the old segment is gone from disk"
     );
     append_all(&log, 5000..5010).await;
-    log.reset(3, 0).await.expect("resets");
-    assert_eq!((log.first_offset(), log.head()), (3, 3), "or before it");
-    assert_eq!(shared(&log).state.borrow().generation, 2, "two generations");
+    log.truncate(3).await.expect("empties the log");
+    assert_eq!(
+        (log.first_offset(), log.head()),
+        (3, 3),
+        "a truncate below the first offset empties it"
+    );
+    assert_eq!(shared(&log).state.borrow().generation, 1, "one generation");
 }
 
 #[compio::test]
-async fn v1_reset_chains_from_the_checksum_given() {
+async fn a_new_v1_log_chains_from_its_initial_crc() {
     let dir = temp_dir();
     let log = v1_builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..20).await;
-    log.reset(100, 0x0102_0304).await.expect("resets");
+    log.delete().await.expect("deletes");
+    let log = v1_builder(dir.path())
+        .initial_offset(100)
+        .initial_crc(0x0102_0304)
+        .open()
+        .await
+        .expect("opens");
     append_all(&log, 100..103).await;
     log.close().await.expect("closes");
     let bytes = std::fs::read(v1_path(dir.path(), 100)).expect("reads");
     let records = v1_records(&bytes);
-    assert_eq!(records.len(), 3, "the entries after the reset");
+    assert_eq!(records.len(), 3, "the entries of the new log");
     assert_eq!(records[0].1, 0x0102_0304, "the first chains from the seed");
 }
 
@@ -817,7 +832,7 @@ async fn open_removes_a_next_file_left_behind() {
 }
 
 #[compio::test]
-async fn truncate_and_reset_keep_a_ready_file_for_the_next_roll_over() {
+async fn truncates_keep_a_ready_file_for_the_next_roll_over() {
     let dir = temp_dir();
     let log = builder(dir.path())
         .recycle_segments(0)
@@ -826,15 +841,15 @@ async fn truncate_and_reset_keep_a_ready_file_for_the_next_roll_over() {
         .expect("opens");
     let next = fill_to_half(&log, 0).await;
     log.truncate(next / 2).await.expect("truncates");
-    log.reset(500, 0).await.expect("resets");
-    let mut next = 500;
+    log.truncate(0).await.expect("empties the log");
+    let mut next = 0;
     next = fill_to_half(&log, next).await;
     assert!(file_names(dir.path()).contains(&NEXT.to_owned()));
     next = roll_over(&log, next).await;
-    read_all(&log, 500, next).await;
+    read_all(&log, 0, next).await;
     log.close().await.expect("closes");
     let log = builder(dir.path()).open().await.expect("reopens");
-    assert_eq!((log.first_offset(), log.head()), (500, next));
+    assert_eq!((log.first_offset(), log.head()), (0, next));
 }
 
 #[compio::test]
@@ -964,7 +979,11 @@ async fn a_v2_log_truncated_into_its_v1_segments_goes_on_in_v2() {
     append_tens(&log, 0, 300).await;
     log.close().await.expect("closes");
     // Moved to V2: the V1 segments stay until trimmed.
-    let log = builder(dir.path()).open().await.expect("moves to V2");
+    let log = builder(dir.path())
+        .format(Format::V2)
+        .open()
+        .await
+        .expect("moves to V2");
     log.truncate(5).await.expect("truncates");
     assert_eq!(log.head(), 5, "the new head");
     let segments: Vec<(u64, Format, bool)> = shared(&log)
@@ -1046,7 +1065,6 @@ async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
         "a failed log takes no appends"
     );
     assert!(log.truncate(1).await.is_err_and(same), "nor truncates");
-    assert!(log.reset(1, 0).await.is_err_and(same), "nor resets");
     assert!(log.trim(1).await.is_err_and(same), "nor trims");
     read_all(&log, 0, head).await;
     log.close().await.expect("a failed log closes");
@@ -1156,7 +1174,6 @@ async fn a_writer_panic_stops_the_log_with_its_cause() {
         state.rewinds += 1;
         state.commands.push_back(Command::Truncate {
             head: 1,
-            reset: None,
             reply: queued.clone(),
         });
     }

@@ -16,7 +16,7 @@ use crate::log::Log;
 use crate::log::recover::{
     Recovered, SealedError, load_sealed_v0, load_sealed_v1, recover_v1, recover_v2,
 };
-use crate::log::{Format, Options, remove_leftovers};
+use crate::log::{Format, Options, Recovery, remove_leftovers};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
 use crate::state::{SegmentInfo, Shared, State, Status};
@@ -43,6 +43,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         return Err(Error::NoRuntime);
     }
     options.validate()?;
+    let mut options = options;
     let meter = Meter::new(&dir, &options);
     let metrics = LogMetrics::new(&meter, options.cache_limit());
     let started = metrics.recovery_duration.start();
@@ -76,15 +77,25 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     if let Some((base, format)) = listing.reset.take() {
         finish_reset(&dir, &mut listing, base, format).await?;
     }
-    if options.format == Format::V1 && !(listing.v2.is_empty() && listing.spares.is_empty()) {
-        return Err(Error::InvalidOption {
-            name: "format",
-            reason: format!(
-                "{} holds V2 segments, and a log never goes back from V2 to V1",
-                dir.display()
-            ),
-        });
-    }
+    let holds_v2 = !(listing.v2.is_empty() && listing.spares.is_empty());
+    let holds_v1 = !(listing.v1.is_empty() && listing.v0.is_empty());
+    // Spares alone hold no entry: the log is made anew.
+    let created = listing.v2.is_empty() && !holds_v1;
+    options.format = match options.requested_format {
+        Some(Format::V1) if holds_v2 => {
+            return Err(Error::InvalidOption {
+                name: "format",
+                reason: format!(
+                    "{} holds V2 segments, and a log never goes back from V2 to V1",
+                    dir.display()
+                ),
+            });
+        }
+        Some(format) => format,
+        None if holds_v1 && !holds_v2 => Format::V1,
+        None => Format::V2,
+    };
+    options.validate_format(options.format)?;
     listing.v1.sort_unstable();
     listing.v2.sort_unstable();
     listing.spares.sort_unstable();
@@ -123,14 +134,24 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let mut segments = BTreeMap::new();
     let mut tail = if let Some(last) = listing.v2.last() {
         recover_v2(&dir, *last, true, &options, direct, &metrics).await?
-    } else if listing.v1.is_empty() && listing.v0.is_empty() {
-        create_tail(&dir, 0, &options, direct, &metrics).await?
+    } else if created {
+        let seed = options.initial_crc.unwrap_or(0);
+        create_tail(
+            &dir,
+            options.initial_offset,
+            seed,
+            &options,
+            direct,
+            &metrics,
+        )
+        .await?
     } else {
         // The last V1 segment is the one being written. The one before it
         // (V1, or before V1, whose chain ends at 0) seeds its chain; when
         // that one holds no entry, the last one was never acknowledged
-        // either and goes.
-        let mut seed = 0;
+        // either and goes. With no segment before it, a log that holds no
+        // entry starts its chain from `initial_crc` when it is given.
+        let mut seed = options.initial_crc.unwrap_or(0);
         while let Some(&last) = listing.v1.last() {
             let loaded = match listing.v1.len() {
                 1 => match listing.v0.last() {
@@ -213,6 +234,11 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let head = tail.head();
     let written = tail.info.written;
     let first_offset = segments.keys().next().copied().unwrap_or(base).min(base);
+    let recovery = Recovery {
+        head,
+        dropped_bytes: tail.dropped,
+        created,
+    };
     let Recovered {
         segment,
         info,
@@ -288,6 +314,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         }),
         cache: RefCell::new(cache),
         metrics,
+        recovery,
         head: Rc::new(Signal::new()),
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
@@ -399,12 +426,13 @@ async fn remove_v0(dir: &std::path::Path, base: u64) -> Result<(), Error> {
 async fn create_tail(
     dir: &std::path::Path,
     base: u64,
+    seed: u32,
     options: &Options,
     direct: bool,
     metrics: &LogMetrics,
 ) -> Result<Recovered, Error> {
     match options.format {
-        Format::V1 => recover_v1(dir, base, 0, false, options, direct, metrics).await,
+        Format::V1 => recover_v1(dir, base, seed, false, options, direct, metrics).await,
         Format::V2 => recover_v2(dir, base, false, options, direct, metrics).await,
     }
 }
@@ -427,13 +455,13 @@ async fn seal_v0_tail(
     match load_sealed_v0(dir, base, options, direct, metrics).await {
         Ok(sealed) => {
             segments.insert(base, sealed.info);
-            create_tail(dir, sealed.head, options, direct, metrics).await
+            create_tail(dir, sealed.head, 0, options, direct, metrics).await
         }
         Err(SealedError::Empty) => {
             // The new segment is made, its name durable, before the empty
             // one goes: a crash in between leaves both at the same base,
             // and the next open removes the old one.
-            let tail = create_tail(dir, base, options, direct, metrics).await?;
+            let tail = create_tail(dir, base, 0, options, direct, metrics).await?;
             remove_v0(dir, base).await?;
             Ok(tail)
         }

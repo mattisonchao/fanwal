@@ -198,7 +198,7 @@ impl Writer {
                 reply.send(result);
                 true
             }
-            Command::Truncate { head, reset, reply } => {
+            Command::Truncate { head, reply } => {
                 let result = match shared.state.borrow().status {
                     Status::Open => None,
                     Status::Failed => Some(Err(shared.state.borrow().failed())),
@@ -208,7 +208,7 @@ impl Writer {
                     Some(result) => result,
                     None => {
                         shared.state.borrow_mut().truncating = true;
-                        let result = self.truncate(shared, head, reset).await;
+                        let result = self.truncate(shared, head).await;
                         shared.state.borrow_mut().truncating = false;
                         let result = result.map_err(|error| match error {
                             Error::OutOfRange { .. } | Error::BelowCommit { .. } => error,
@@ -902,22 +902,16 @@ impl Writer {
         Ok(())
     }
 
-    /// Makes `new_head` the next offset. With `reset`, empties the log at any
-    /// `new_head`, a V1 chain starting from that CRC.
+    /// Makes `new_head` the next offset.
     ///
     /// When it fails after removing segments or cutting one, the log ends
     /// where the disk now does, as reopening it would find.
-    async fn truncate(
-        &mut self,
-        shared: &Rc<Shared>,
-        new_head: u64,
-        reset: Option<u32>,
-    ) -> Result<(), Error> {
+    async fn truncate(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
         let (bases, ended): (Vec<u64>, u64) = {
             let state = shared.state.borrow();
             (state.segments.keys().copied().collect(), state.head)
         };
-        let result = self.rewind(shared, new_head, reset).await;
+        let result = self.rewind(shared, new_head).await;
         if result.is_err() {
             let state = shared.state.borrow();
             let removed = bases
@@ -932,56 +926,47 @@ impl Writer {
         result
     }
 
-    async fn rewind(
-        &mut self,
-        shared: &Rc<Shared>,
-        new_head: u64,
-        reset: Option<u32>,
-    ) -> Result<(), Error> {
+    async fn rewind(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
         self.flush(shared).await?;
         let (head, first) = {
             let state = shared.state.borrow();
             (state.head, state.first_offset)
         };
-        if let Some(seed) = reset {
-            self.clear(shared, new_head, seed).await?;
+        if new_head > head {
+            return Err(Error::OutOfRange { head });
+        }
+        if new_head == head {
+            return Ok(());
+        }
+        let before_v1 = new_head > first && {
+            let state = shared.state.borrow();
+            state
+                .segments
+                .range(..new_head)
+                .next_back()
+                .is_some_and(|(_, info)| info.v0)
+        };
+        if new_head <= first {
+            self.clear(shared, new_head).await?;
+        } else if before_v1 {
+            self.cut_v0(shared, new_head).await?;
         } else {
-            if new_head > head {
-                return Err(Error::OutOfRange { head });
-            }
-            if new_head == head {
-                return Ok(());
-            }
-            let before_v1 = new_head > first && {
+            let (base, format) = {
                 let state = shared.state.borrow();
-                state
+                let (base, info) = state
                     .segments
-                    .range(..new_head)
+                    .range(..=new_head)
                     .next_back()
-                    .is_some_and(|(_, info)| info.v0)
+                    .expect("a segment holds every offset from the first");
+                (*base, info.format)
             };
-            if new_head <= first {
-                self.clear(shared, new_head, 0).await?;
-            } else if before_v1 {
-                self.cut_v0(shared, new_head).await?;
+            if format == Format::V1 {
+                self.cut_v1(shared, new_head).await?;
+            } else if base == new_head {
+                self.remove_segments(shared, base, true).await?;
+                self.start_segment(shared, new_head).await?;
             } else {
-                let (base, format) = {
-                    let state = shared.state.borrow();
-                    let (base, info) = state
-                        .segments
-                        .range(..=new_head)
-                        .next_back()
-                        .expect("a segment holds every offset from the first");
-                    (*base, info.format)
-                };
-                if format == Format::V1 {
-                    self.cut_v1(shared, new_head).await?;
-                } else if base == new_head {
-                    self.remove_segments(shared, base, true).await?;
-                    self.start_segment(shared, new_head).await?;
-                } else {
-                    self.cut_segment(shared, base, new_head).await?;
-                }
+                self.cut_segment(shared, base, new_head).await?;
             }
         }
         end_generation(shared, head, new_head);
@@ -989,22 +974,22 @@ impl Writer {
     }
 
     /// Removes every segment and starts the log at `head`, a V1 chain from
-    /// `seed`.
+    /// 0.
     ///
     /// The new segment is made first, under its reset name, durable: from
-    /// then on the reset is decided, and opening the log after a crash
+    /// then on emptying the log is decided, and opening the log after a crash
     /// finishes it. The old segments go next, newest first, and the new
     /// one takes its name last. A crash before that leaves the old
     /// entries, or fewer of them; never an empty directory, which would
     /// reopen as a new log at 0.
-    async fn clear(&mut self, shared: &Rc<Shared>, head: u64, seed: u32) -> Result<(), Error> {
+    async fn clear(&mut self, shared: &Rc<Shared>, head: u64) -> Result<(), Error> {
         let format = shared.options.format;
         let pending = format.reset_path(&shared.dir, head);
         let segment = self.create_segment(shared, head, &pending).await?;
         self.remove_segments(shared, 0, true).await?;
         compio::fs::rename(&pending, format.segment_path(&shared.dir, head)).await?;
         self.sync_dir(shared).await?;
-        self.chain = seed;
+        self.chain = 0;
         self.adopt(shared, head, segment);
         shared.state.borrow_mut().first_offset = head;
         Ok(())

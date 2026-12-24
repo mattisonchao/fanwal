@@ -31,7 +31,7 @@ pub(crate) fn segment_sealed(shared: &Rc<Shared>) {
 
 /// An automatic trim: asks the commit offset, finds the sealed segments
 /// wholly at or below it, runs the application's hook, then has the writer
-/// trim them, unless the log was truncated, reset or closed meanwhile. It
+/// trim them, unless the log was truncated or closed meanwhile. It
 /// holds the log only between awaits.
 async fn run(log: Weak<Shared>, commit: CommitSource, generation: u64) {
     let committed = commit.offset().await;

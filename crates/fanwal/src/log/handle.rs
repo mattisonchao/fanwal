@@ -50,8 +50,8 @@ impl Log {
     /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) for an empty entry
     /// (nothing written: a V1 record of size 0 reads as the end of a segment),
     /// [`Error::EntryTooLarge`] (nothing written),
-    /// [`Error::OutOfRange`] when a truncate or reset called before it drops
-    /// it, [`Error::DiskFull`] when the disk had no room for the next segment
+    /// [`Error::OutOfRange`] when a truncate called before it drops it,
+    /// [`Error::DiskFull`] when the disk had no room for the next segment
     /// (nothing written; the log goes on), [`Error::Failed`] once the log
     /// stopped, or [`Error::Closed`].
     pub fn append(&self, entry: &[u8]) -> Append {
@@ -80,7 +80,7 @@ impl Log {
             Status::Closed => return self.failed(Error::Closed),
         }
         if state.rewinds > 0 {
-            // A truncate or reset called before this append drops it.
+            // A truncate called before this append drops it.
             let head = state.head;
             drop(state);
             return self.failed(Error::OutOfRange { head });
@@ -149,33 +149,8 @@ impl Log {
     /// when the log stopped, or when the file system fails, which stops it;
     /// [`Error::Closed`].
     pub async fn truncate(&self, head: u64) -> Result<(), Error> {
-        self.command(|reply| Command::Truncate {
-            head,
-            reset: None,
-            reply,
-        })
-        .await
-    }
-
-    /// Empties the log, which continues at `head`, before or after its
-    /// current head (for example once a snapshot is installed). In a V1
-    /// segment the CRC chain starts from `checksum`: the first entry's record
-    /// stores it as its previous CRC; V2 ignores it. Appends made before the
-    /// call are written first; cursors get [`Error::Trimmed`] or
-    /// [`Error::OutOfRange`]. Appends made after the call fail with
-    /// [`Error::OutOfRange`] until the reset is done.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Failed`] when the log stopped, or when the file system
-    /// fails, which stops it; [`Error::Closed`].
-    pub async fn reset(&self, head: u64, checksum: u32) -> Result<(), Error> {
-        self.command(|reply| Command::Truncate {
-            head,
-            reset: Some(checksum),
-            reply,
-        })
-        .await
+        self.command(|reply| Command::Truncate { head, reply })
+            .await
     }
 
     /// Deletes whole segments below `before`; the segment being written is
@@ -231,12 +206,12 @@ impl Log {
     ///
     /// The future fails with [`Error::Failed`] or [`Error::Closed`] when the
     /// log fails or closes before `offset` is durable. A
-    /// [`truncate`](Log::truncate) or [`reset`](Log::reset) done after the
-    /// call drops what isn't durable yet, so `offset` then never becomes
-    /// durable: the future fails with [`Error::Trimmed`] when a reset moved
-    /// the log past `offset`, else with [`Error::OutOfRange`]. An `offset`
-    /// that was durable before the truncate or reset resolves `Ok`, even
-    /// though the entry is gone.
+    /// [`truncate`](Log::truncate) done after the call drops what isn't
+    /// durable yet, so `offset` then never becomes durable: the future fails
+    /// with [`Error::Trimmed`] when the truncate emptied the log past
+    /// `offset`, else with [`Error::OutOfRange`]. An `offset` that was
+    /// durable before the truncate resolves `Ok`, even though the entry is
+    /// gone.
     pub fn wait_durable(&self, offset: u64) -> impl Future<Output = Result<(), Error>> + use<> {
         let shared = self.shared.clone();
         let generation = shared.state.borrow().generation;

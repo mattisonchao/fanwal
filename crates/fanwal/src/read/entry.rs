@@ -18,10 +18,10 @@ pub struct EntryMeta {
     /// the format before V1, which has none.
     pub checksum: Option<u32>,
     /// The previous record's CRC as this V1 record stores it: the previous
-    /// entry's `checksum`, or for the first entry after a
-    /// [`reset`](crate::Log::reset), the checksum it was given (0 for the
-    /// first entry of a new log, and for the first after segments of the
-    /// format before V1). `None` in V2 and before V1.
+    /// entry's `checksum`; for the first entry of a new log, its
+    /// [`initial_crc`](crate::LogBuilder::initial_crc) (0 by default, and
+    /// for the first after segments of the format before V1). `None` in V2
+    /// and before V1.
     pub previous_checksum: Option<u32>,
 }
 

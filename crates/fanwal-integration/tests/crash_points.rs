@@ -1,11 +1,11 @@
 //! The power goes out, or the disk fails (EIO, ENOSPC), at every disk
 //! operation of one log operation in turn:
-//! a reset, truncates (inside a segment, at a segment's start, below the
-//! first offset), a trim (with and without spare files to recycle), a
+//! truncates (inside a segment, at a segment's start, below the first
+//! offset, which empties the log), a trim (with and without spare files to recycle), a
 //! close, and appends that roll segments over (V1 writing its index). Each
 //! time the log must reopen to the state before the operation, the state
 //! after it, or one in between that loses no entry the operation keeps:
-//! a truncate or reset cut short may leave a shorter log, never a hole.
+//! a truncate cut short may leave a shorter log, never a hole.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -23,7 +23,6 @@ use common::{Settings, append_all, check_range};
 /// The operation the power cut lands in.
 #[derive(Clone, Copy, Debug)]
 enum Op {
-    Reset(u64),
     Truncate(u64),
     Trim(u64),
     Close,
@@ -84,7 +83,6 @@ async fn prepare(
 
 async fn run(log: &Log, op: Op) -> Result<(), Error> {
     match op {
-        Op::Reset(head) => log.reset(head, 0).await,
         Op::Truncate(head) => log.truncate(head).await,
         Op::Trim(before) => log.trim(before).await,
         Op::Close => log.clone().close().await,
@@ -122,7 +120,6 @@ async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool, seen: Seen,
     // the same first offset or a later one.
     let old_part = !done && now_first >= first && now_head <= head && now_first <= now_head;
     let ok = match op {
-        Op::Reset(at) => (now_first == at && now_head == at) || old_part,
         Op::Truncate(at) if at <= first => (now_first == at && now_head == at) || old_part,
         Op::Truncate(_) if seen == Seen::Running && old_part => now_first == first,
         Op::Truncate(at) => {
@@ -246,16 +243,6 @@ thread_local! {
 }
 
 #[compio_sim::test]
-async fn power_cut_during_reset() {
-    for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
-            Op::Reset(draw % (log.head() + 100))
-        })
-        .await;
-    }
-}
-
-#[compio_sim::test]
 async fn power_cut_during_truncate() {
     for format in [Format::V2, Format::V1] {
         sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
@@ -355,13 +342,13 @@ async fn a_power_cut_while_truncate_removes_segments_leaves_no_hole() {
 }
 
 #[compio_sim::test]
-async fn a_power_cut_in_reset_keeps_the_offsets() {
+async fn a_power_cut_emptying_the_log_keeps_the_offsets() {
     let dir = Path::new("/wal");
     let (log, acked) = segments(dir, 2).await;
     let (first, head) = (log.first_offset(), log.head());
-    let reset = head + 10;
-    // Lose power right after reset makes its removals durable, before its
-    // new segment exists.
+    let empty = first;
+    // Lose power right after the truncate makes its new segment durable,
+    // before the old ones are gone.
     let disk = Disk::current();
     disk.crash_at(
         1,
@@ -369,8 +356,8 @@ async fn a_power_cut_in_reset_keeps_the_offsets() {
         OpFilter::any().under(dir).kinds([DiskOp::DirSync]),
     );
     assert!(
-        log.reset(reset, 0).await.is_err(),
-        "the power went during the reset"
+        log.truncate(empty).await.is_err(),
+        "the power went during the truncate"
     );
     drop(log);
     disk.stop_failing();
@@ -382,8 +369,8 @@ async fn a_power_cut_in_reset_keeps_the_offsets() {
         .expect("reopens");
     let now = (log.first_offset(), log.head());
     assert!(
-        now == (reset, reset) || (now.0 >= first && now.1 <= head && now.0 <= now.1),
-        "the log is at the reset {reset} or holds old entries of [{first}, {head}), not [{}, {})",
+        now == (empty, empty) || (now.0 >= first && now.1 <= head && now.0 <= now.1),
+        "the log is empty at {empty} or holds old entries of [{first}, {head}), not [{}, {})",
         now.0,
         now.1
     );
@@ -429,16 +416,6 @@ async fn a_power_cut_in_truncate_keeps_the_entries_below_the_new_head() {
 
 /// Disk errors only, for the operations whose power cuts hit known bugs.
 const ERRORS: [Fault; 2] = [Fault::Fail(libc::EIO), Fault::Fail(libc::ENOSPC)];
-
-#[compio_sim::test]
-async fn disk_error_during_reset() {
-    for format in [Format::V2, Format::V1] {
-        sweep(format, true, ENTRIES, &ERRORS, |log, draw| {
-            Op::Reset(draw % (log.head() + 100))
-        })
-        .await;
-    }
-}
 
 #[compio_sim::test]
 async fn disk_error_during_truncate() {
@@ -489,13 +466,12 @@ async fn a_crash_opening_an_empty_v1_log_as_v2_keeps_its_head() {
         for point in [CrashPoint::Before, CrashPoint::After] {
             let dir = PathBuf::from(format!("/wal-{nth}-{point:?}"));
             let acked = Acked(Rc::default());
+            // Empty, at 50: the segment being written holds no entry.
             let log = builder(&settings, &dir, Format::V1, &acked)
+                .initial_offset(50)
                 .open()
                 .await
                 .expect("opens");
-            append_all(&log, 0..20).await;
-            // Empty, at 50: the segment being written holds no entry.
-            log.reset(50, 0).await.expect("resets");
             log.close().await.expect("closes");
 
             // Opening it as V2 loses power at its n-th disk operation.
@@ -520,6 +496,48 @@ async fn a_crash_opening_an_empty_v1_log_as_v2_keeps_its_head() {
                 "the empty log keeps its head, power cut {point:?} op {nth}"
             );
             log.close().await.expect("closes");
+        }
+    }
+}
+
+/// Opening a new log at an offset loses power at each of its disk
+/// operations: once `open` returned, the log is there at that offset, and
+/// before, there is no log or the new one; never a log at another offset.
+#[compio_sim::test]
+async fn a_crash_creating_a_log_at_an_offset_keeps_the_offset() {
+    let settings = Settings::draw();
+    let disk = Disk::current();
+    for format in [Format::V2, Format::V1] {
+        for nth in 1..20 {
+            for point in [CrashPoint::Before, CrashPoint::After] {
+                let dir = PathBuf::from(format!("/new-{format:?}-{nth}-{point:?}"));
+                let acked = Acked(Rc::default());
+                disk.crash_at(nth, point, OpFilter::any().under(&dir));
+                let opened = builder(&settings, &dir, format, &acked)
+                    .initial_offset(70)
+                    .open()
+                    .await;
+                disk.stop_failing();
+                let created = opened.is_ok() && !disk.is_crashed();
+                drop(opened);
+                if disk.is_crashed() {
+                    disk.restart();
+                } else {
+                    disk.power_loss();
+                }
+                // Another initial offset: an existing log ignores it.
+                let log = builder(&settings, &dir, format, &acked)
+                    .initial_offset(5)
+                    .open()
+                    .await
+                    .expect("reopens");
+                let head = (log.first_offset(), log.head());
+                assert!(
+                    head == (70, 70) || (!created && head == (5, 5)),
+                    "{format:?}, power cut {point:?} op {nth}, opened: {created}: {head:?}"
+                );
+                log.close().await.expect("closes");
+            }
         }
     }
 }

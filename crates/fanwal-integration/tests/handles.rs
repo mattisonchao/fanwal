@@ -1,5 +1,5 @@
 //! The handles beside `append`: `wait_durable` racing appends, truncates,
-//! resets, close and a failed disk; a cloned `Append` awaited by several
+//! close and a failed disk; a cloned `Append` awaited by several
 //! tasks; and a `WeakLog`, held by a `Commit`, that keeps nothing alive.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
@@ -24,7 +24,7 @@ const DIR: &str = "/wal";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Durable,
-    /// A truncate or reset dropped the entry.
+    /// A truncate dropped the entry.
     Dropped,
     /// The log failed or closed first.
     Ended,
@@ -44,7 +44,7 @@ async fn joined<T>(task: JoinHandle<T>) -> T {
 }
 
 #[compio_sim::test]
-async fn wait_durable_agrees_with_append_under_truncates_resets_and_close() {
+async fn wait_durable_agrees_with_append_under_truncates_and_close() {
     let settings = Settings::draw();
     let log = settings
         .builder(Path::new(DIR))
@@ -81,8 +81,9 @@ async fn wait_durable_agrees_with_append_under_truncates_resets_and_close() {
                 let head = compio_sim::rand::range(log.first_offset()..log.head() + 1);
                 log.truncate(head).await.expect("truncates");
             } else {
-                let head = compio_sim::rand::range(0..before + 50);
-                log.reset(head, 0).await.expect("resets");
+                // Below the first offset: empties the log.
+                let head = compio_sim::rand::range(0..log.first_offset() + 1);
+                log.truncate(head).await.expect("empties the log");
             }
             rewinds += 1;
             if let Some(durable) = durable {

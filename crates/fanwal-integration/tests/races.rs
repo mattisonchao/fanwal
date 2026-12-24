@@ -304,7 +304,7 @@ async fn delete_while_cursors_wait_and_appends_are_in_flight() {
     assert!(!exists(dir).await, "the directory is gone");
 }
 
-/// Appends made after a truncate or reset is called, before the writer
+/// Appends made after a truncate is called, before the writer
 /// runs it, would land at or past the new head: they must fail, never
 /// resolve to an entry the truncate then drops.
 #[compio_sim::test]
@@ -320,17 +320,14 @@ async fn appends_after_a_truncate_is_called_never_succeed_and_vanish() {
         let before: Vec<Append> = (0..compio_sim::rand::range(0..20))
             .map(|_| appender.append())
             .collect();
-        let reset = compio_sim::rand::chance(0.3);
-        let to = if reset {
-            log.next_offset() + compio_sim::rand::range(0..50)
+        // Sometimes below the first offset: that empties the log.
+        let to = if compio_sim::rand::chance(0.3) {
+            compio_sim::rand::range(0..log.first_offset() + 1)
         } else {
             compio_sim::rand::range(log.first_offset()..log.next_offset() + 1)
         };
-        let mut rewind: Pin<Box<dyn Future<Output = Result<(), Error>>>> = if reset {
-            Box::pin(log.reset(to, 0))
-        } else {
-            Box::pin(log.truncate(to))
-        };
+        let mut rewind: Pin<Box<dyn Future<Output = Result<(), Error>>>> =
+            Box::pin(log.truncate(to));
         start(&mut rewind).await;
         let late: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
             .map(|_| (log.next_offset(), appender.append()))

@@ -12,7 +12,7 @@ use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::{SegmentReader, v0_index_path, v0_segment_path, v1_index_path};
 
 use crate::error::Error;
-use crate::log::{Format, Options};
+use crate::log::{Format, Options, Recovery};
 use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
 use crate::state::{Checksums, Reply, Signal};
@@ -26,6 +26,12 @@ pub(crate) struct Shared {
     pub(crate) state: RefCell<State>,
     pub(crate) cache: RefCell<LogCache>,
     pub(crate) metrics: LogMetrics,
+    /// What opening the log found and did.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hooks that report it come in a later change")
+    )]
+    pub(crate) recovery: Recovery,
     /// The head moved, or the log's status, segments or generation changed.
     pub(crate) head: Rc<Signal>,
     /// Wakes the writer coroutine.
@@ -69,7 +75,7 @@ pub(crate) struct State {
     /// taken from `spares`, or a new file.
     pub(crate) next_file: bool,
     pub(crate) commands: VecDeque<Command>,
-    /// Bumped by each truncate and reset; appends, cursors and automatic
+    /// Bumped by each truncate; appends, cursors and automatic
     /// trims from an older generation check what changed.
     pub(crate) generation: u64,
     /// For each ended generation, the head when it ended: every offset below
@@ -80,7 +86,7 @@ pub(crate) struct State {
     pub(crate) disk_full_generations: Vec<u64>,
     /// A truncate is in progress; cursors wait for it.
     pub(crate) truncating: bool,
-    /// Truncates and resets called and not finished: appends made meanwhile
+    /// Truncates called and not finished: appends made meanwhile
     /// would be dropped by them, so they fail at once.
     pub(crate) rewinds: usize,
     /// An automatic trim is in flight: its task or its command.
@@ -268,11 +274,9 @@ impl IndexPoint {
 
 /// A request to the writer coroutine.
 pub(crate) enum Command {
-    /// Makes `head` the next offset; with `reset`, empties the log at any
-    /// `head`, the V1 chain starting from that CRC.
+    /// Makes `head` the next offset.
     Truncate {
         head: u64,
-        reset: Option<u32>,
         reply: Rc<Reply<Result<(), Error>>>,
     },
     Trim(u64, Rc<Reply<Result<(), Error>>>),

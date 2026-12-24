@@ -421,8 +421,15 @@ async fn v1_entries_carry_the_crc_they_chain_from() {
     shared(&log).cache.borrow_mut().clear();
     read_chain(&log, 0, count, 0).await;
 
-    // After a reset, the first entry stores the checksum it was given.
-    log.reset(1000, 0x1234_5678).await.expect("resets");
+    // A log made again at an offset: its first entry stores the checksum
+    // it was given.
+    log.delete().await.expect("deletes");
+    let log = v1_builder(dir.path())
+        .initial_offset(1000)
+        .initial_crc(0x1234_5678)
+        .open()
+        .await
+        .expect("opens");
     for offset in 1000..1010 {
         log.append(&payload(offset, 100)).await.expect("appends");
     }

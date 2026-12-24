@@ -26,7 +26,16 @@ pub(crate) struct Options {
     /// Attributes every series of the log carries, after `fanwal.log`.
     #[cfg(feature = "opentelemetry")]
     pub(crate) metric_attributes: Vec<opentelemetry::KeyValue>,
+    /// The format of the segments the log writes: the one asked for, or,
+    /// once open has looked at the disk, the one it resolved.
     pub(crate) format: Format,
+    /// The format the builder was given; `None` keeps what is on disk.
+    pub(crate) requested_format: Option<Format>,
+    /// Where a log open creates starts.
+    pub(crate) initial_offset: u64,
+    /// The V1 chain seed of a log open creates, or of one that holds no
+    /// entry yet; `None` when not given.
+    pub(crate) initial_crc: Option<u32>,
     pub(crate) commit: Option<CommitSource>,
     /// A cache shared with other logs, which replaces `memory_limit`.
     pub(crate) cache: Option<Cache>,
@@ -49,6 +58,9 @@ impl Default for Options {
             #[cfg(feature = "opentelemetry")]
             metric_attributes: Vec::new(),
             format: Format::V2,
+            requested_format: None,
+            initial_offset: 0,
+            initial_crc: None,
             commit: None,
             cache: None,
         }
@@ -116,7 +128,20 @@ impl Options {
                 ),
             );
         }
-        if self.format == Format::V1 {
+        if let Some(format) = self.requested_format {
+            // A format that was asked for is checked before anything is
+            // made on disk; one kept from the disk once it is read.
+            return self.validate_format(format);
+        }
+        Ok(())
+    }
+
+    /// Checks the settings that depend on the format, for `format`.
+    pub(crate) fn validate_format(&self, format: Format) -> Result<(), Error> {
+        fn invalid(name: &'static str, reason: String) -> Result<(), Error> {
+            Err(Error::InvalidOption { name, reason })
+        }
+        if format == Format::V1 {
             if self.segment_size > u64::from(u32::MAX) {
                 return invalid(
                     "segment_size",
@@ -295,20 +320,48 @@ impl LogBuilder {
         self
     }
 
-    /// The format of the segments the log writes. Default [`Format::V2`].
+    /// The format of the segments the log writes. Unset, the log keeps the
+    /// format of what is on disk, and a new log is [`Format::V2`].
     ///
     /// Opening reads segments of either format. A directory moves from V1
-    /// to V2 only: opening a directory that holds only V1 segments with
-    /// `V2` seals the V1 segment being written (writes its index) and writes
-    /// new segments in V2, while the V1 ones are read until trimmed. Opening
-    /// a directory that holds any V2 segment with `V1` fails with
-    /// [`Error::InvalidOption`]. Segments of the Go WAL's format before V1
-    /// (see [`Format::V1`]) are read in either format until trimmed.
+    /// to V2 only, and only when asked: opening a directory that holds only
+    /// V1 segments with `V2` seals the V1 segment being written (writes its
+    /// index) and writes new segments in V2, while the V1 ones are read
+    /// until trimmed. Opening a directory that holds any V2 segment with
+    /// `V1` fails with [`Error::InvalidOption`]. Segments of the Go WAL's
+    /// format before V1 (see [`Format::V1`]) are read in either format until
+    /// trimmed.
     ///
     /// In V1, `segment_size` is below 4 GiB, an entry with its 12-byte
     /// header fits in a segment, and `recycle_segments` doesn't apply.
     pub fn format(mut self, format: Format) -> LogBuilder {
         self.options.format = format;
+        self.options.requested_format = Some(format);
+        self
+    }
+
+    /// The offset of the first entry of a log that [`open`](LogBuilder::open)
+    /// creates: a log continues there after a snapshot, say. Default 0.
+    ///
+    /// A creation parameter: used only when the directory holds no log, and
+    /// ignored when one exists. To start an existing log over at an offset,
+    /// [`delete`](Log::delete) it and open it again with this.
+    pub fn initial_offset(mut self, offset: u64) -> LogBuilder {
+        self.options.initial_offset = offset;
+        self
+    }
+
+    /// The CRC the V1 chain of a new log starts from: the first entry's
+    /// record stores it as its previous CRC (the CRC of the entry before
+    /// [`initial_offset`](LogBuilder::initial_offset), from a snapshot).
+    /// Default 0. V2 ignores it.
+    ///
+    /// A creation parameter, like `initial_offset`, with one exception: a
+    /// V1 log that holds no entry yet has nowhere to keep it, so given
+    /// again when such a log is opened, it seeds the chain again. Pass it
+    /// on every open until the first append is durable.
+    pub fn initial_crc(mut self, crc: u32) -> LogBuilder {
+        self.options.initial_crc = Some(crc);
         self
     }
 

@@ -21,6 +21,9 @@ pub(crate) struct Recovered {
     pub(crate) segment: AnySegment,
     pub(crate) info: SegmentInfo,
     pub(crate) last_offset: Option<u64>,
+    /// The bytes after the last intact entry that recovery discarded and
+    /// zeroed.
+    pub(crate) dropped: u64,
     /// The last chunks read, to warm the cache.
     pub(crate) kept: VecDeque<(u64, Vec<u8>)>,
     pub(crate) resume: Resume,
@@ -215,6 +218,7 @@ pub(crate) async fn recover_v1(
     let mut chain = seed;
     let mut last_offset = None;
     let mut end = 0;
+    let mut dropped = 0;
     let mut kept = VecDeque::new();
     if exists {
         let keep = options.warm_chunks();
@@ -261,6 +265,7 @@ pub(crate) async fn recover_v1(
         if after.iter().take(slot).any(|byte| *byte != 0) {
             let zeros = usize::try_from(size - end).expect("a V1 segment fits in memory");
             segment.truncate(end, zeros, last_offset).await?;
+            dropped = size - end;
         }
         kept = scanner.take_kept();
     }
@@ -270,6 +275,7 @@ pub(crate) async fn recover_v1(
         segment,
         info,
         last_offset,
+        dropped,
         kept,
         resume: Resume {
             format: Format::V1,
@@ -343,6 +349,7 @@ pub(crate) async fn recover_v2(
         segment,
         info,
         last_offset,
+        dropped: 0,
         kept,
         resume: Resume {
             format: Format::V2,

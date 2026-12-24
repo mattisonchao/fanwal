@@ -440,12 +440,18 @@ async fn v1_truncate_zeroes_and_reopens_like_go() {
 }
 
 #[compio_sim::test]
-async fn v1_reset_starts_at_an_offset_with_a_seed() {
+async fn a_new_v1_log_starts_at_an_offset_with_a_seed() {
     let dir = Path::new(DIR);
     let settings = Settings::draw();
     let log = builder(&settings, dir).open().await.expect("opens");
     append_all(&log, 0..50).await;
-    log.reset(1000, 0xdead_beef).await.expect("resets");
+    log.delete().await.expect("deletes");
+    let log = builder(&settings, dir)
+        .initial_offset(1000)
+        .initial_crc(0xdead_beef)
+        .open()
+        .await
+        .expect("opens anew");
     assert_eq!((log.first_offset(), log.head()), (1000, 1000), "at 1000");
     assert_eq!(files(dir).await, (vec![1000], vec![]), "one new segment");
     append_all(&log, 1000..1010).await;
@@ -455,7 +461,7 @@ async fn v1_reset_starts_at_an_offset_with_a_seed() {
     assert_eq!(
         (log.first_offset(), log.head()),
         (1000, 1010),
-        "the reset survives reopening"
+        "the new log survives reopening"
     );
     read_chain(&log, 1000, 1010, 0xdead_beef).await;
 }
