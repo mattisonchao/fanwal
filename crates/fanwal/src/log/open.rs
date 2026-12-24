@@ -6,9 +6,9 @@ use std::rc::Rc;
 use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_segment::{
-    FileName, Segment, cut_path, list_dir, next_path, parse_file_name, remove_file_if_exists,
-    resolve_io_mode, spare_path, sync_dir, v0_index_path, v0_segment_path, v1_index_path,
-    write_index_file,
+    FileName, Segment, cut_path, list_dir, next_path, old_v1_reset_path, parse_file_name,
+    remove_file_if_exists, resolve_io_mode, spare_path, sync_dir, v0_index_path, v0_segment_path,
+    v1_index_path, write_index_file,
 };
 
 use crate::error::Error;
@@ -30,8 +30,9 @@ struct Listing {
     v1: Vec<u64>,
     v2: Vec<u64>,
     spares: Vec<u64>,
-    /// The segment a reset made, waiting to take its name.
-    reset: Option<(u64, Format)>,
+    /// The segment a reset made, waiting to take its name: its base, its
+    /// format and where it is.
+    reset: Option<(u64, Format, PathBuf)>,
 }
 
 /// Opens the log in `dir`: finds its segments, reads the sealed V1
@@ -67,8 +68,15 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             Some(FileName::Spare(base)) => listing.spares.push(base),
             Some(FileName::V1Segment(base)) => listing.v1.push(base),
             Some(FileName::V0Segment(base)) => listing.v0.push(base),
-            Some(FileName::Reset(base)) => listing.reset = Some((base, Format::V2)),
-            Some(FileName::V1Reset(base)) => listing.reset = Some((base, Format::V1)),
+            Some(FileName::Reset(base)) => {
+                listing.reset = Some((base, Format::V2, Format::V2.reset_path(&dir, base)));
+            }
+            Some(FileName::V1Reset(base)) => {
+                listing.reset = Some((base, Format::V1, Format::V1.reset_path(&dir, base)));
+            }
+            Some(FileName::OldV1Reset(base)) => {
+                listing.reset = Some((base, Format::V1, old_v1_reset_path(&dir, base)));
+            }
             Some(FileName::V1Index(_) | FileName::V0Index(_)) | None => {}
         }
     }
@@ -78,8 +86,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     // The same for the file a truncate writes the entries it keeps into:
     // that truncate never happened.
     remove_file_if_exists(&cut_path(&dir)).await?;
-    if let Some((base, format)) = listing.reset.take() {
-        finish_reset(&dir, &mut listing, base, format).await?;
+    if let Some((base, format, path)) = listing.reset.take() {
+        finish_reset(&dir, &mut listing, base, format, &path).await?;
     }
     let holds_v2 = !(listing.v2.is_empty() && listing.spares.is_empty());
     let holds_v1 = !(listing.v1.is_empty() && listing.v0.is_empty());
@@ -399,13 +407,14 @@ async fn migrate(
 }
 
 /// Finishes a reset a crash cut short: the segment it made at `base`, in
-/// `format`, holds no entry and replaces every other segment. They go,
-/// newest first, and it takes its name.
+/// `format`, at `path`, holds no entry and replaces every other segment.
+/// They go, newest first, and it takes its name.
 async fn finish_reset(
     dir: &std::path::Path,
     listing: &mut Listing,
     base: u64,
     format: Format,
+    path: &std::path::Path,
 ) -> Result<(), Error> {
     listing.v2.sort_unstable();
     listing.v1.sort_unstable();
@@ -421,7 +430,7 @@ async fn finish_reset(
         remove_file_if_exists(&v0_index_path(dir, old)).await?;
         compio::fs::remove_file(v0_segment_path(dir, old)).await?;
     }
-    compio::fs::rename(format.reset_path(dir, base), format.segment_path(dir, base)).await?;
+    compio::fs::rename(path, format.segment_path(dir, base)).await?;
     sync_dir(dir).await?;
     match format {
         Format::V1 => listing.v1.push(base),

@@ -332,3 +332,41 @@ impl fanwal::Hooks for SimHooks {
         self.disk_full.set(self.disk_full.get() + 1);
     }
 }
+
+/// Whether the Go WAL, opening a directory that holds a file `name`, takes
+/// it for a segment and can't parse it: it lists `*.txn` and `*.txnx` and
+/// reads the base offset in front of the extension as a decimal number,
+/// failing the whole open when that isn't one.
+pub fn go_wal_fails_on(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".txnx")
+        .or_else(|| name.strip_suffix(".txn"))
+    else {
+        return false;
+    };
+    stem.parse::<i64>().is_err()
+}
+
+/// Checks that no file in `dir`, in what the disk shows now or in what a
+/// power loss now would keep, is one the Go WAL would fail to open the
+/// directory on (see [`go_wal_fails_on`]); `at` says when.
+///
+/// # Panics
+///
+/// When one is.
+pub fn assert_go_wal_lists(dir: &Path, at: &str) {
+    let disk = compio_sim::fs::Disk::current();
+    for image in [disk.image(), disk.snapshot()] {
+        for path in image.list() {
+            if path.parent() != Some(dir) {
+                continue;
+            }
+            let name = path.file_name().and_then(|name| name.to_str());
+            assert!(
+                !name.is_some_and(go_wal_fails_on),
+                "{} is a name the Go WAL lists and can't parse{at}",
+                path.display()
+            );
+        }
+    }
+}

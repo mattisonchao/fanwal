@@ -133,8 +133,21 @@ fn reset_names_parse_back() {
         reset_path(dir, 7),
         Path::new("/log/reset-00000000000000000007.seg")
     );
-    assert_eq!(v1_reset_path(dir, 7), Path::new("/log/reset-7.txnx"));
-    for name in ["reset-7.seg", "reset-.txnx", "reset-x.txnx", "reset-7.idxx"] {
+    assert_eq!(v1_reset_path(dir, 7), Path::new("/log/reset-7.pending"));
+    assert_eq!(old_v1_reset_path(dir, 7), Path::new("/log/reset-7.txnx"));
+    assert_eq!(
+        parse_file_name("reset-7.txnx"),
+        Some(FileName::OldV1Reset(7)),
+        "the name 0.6 and 0.7 gave it"
+    );
+    for name in [
+        "reset-7.seg",
+        "reset-.txnx",
+        "reset-x.txnx",
+        "reset-7.idxx",
+        "reset-.pending",
+        "reset-7.other",
+    ] {
         assert_eq!(parse_file_name(name), None, "{name}");
     }
 }
@@ -144,4 +157,34 @@ fn the_cut_file_is_not_a_segment() {
     let cut = cut_path(Path::new("/log"));
     assert_eq!(cut, Path::new("/log/cut.seg"));
     assert_eq!(parse_file_name("cut.seg"), None, "cut.seg is no segment");
+}
+
+/// Whether the Go WAL takes a file `name` for a segment: it lists `*.txn`
+/// and `*.txnx`.
+fn go_wal_lists(name: &str) -> bool {
+    name.ends_with(".txn") || name.ends_with(".txnx")
+}
+
+#[test]
+fn the_go_wal_lists_no_file_fanwal_names_but_v1_segments() {
+    let dir = Path::new("/log");
+    for base in [0, 7, u64::MAX] {
+        let made = [
+            segment_path(dir, base),
+            spare_path(dir, base),
+            next_path(dir),
+            reset_path(dir, base),
+            v1_reset_path(dir, base),
+            cut_path(dir),
+            v1_index_path(dir, base),
+        ];
+        for path in made {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(!go_wal_lists(name), "{name}");
+        }
+    }
+    assert!(
+        go_wal_lists("reset-7.txnx"),
+        "what 0.6 and 0.7 named a V1 reset"
+    );
 }

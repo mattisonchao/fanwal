@@ -925,7 +925,8 @@ async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
 
 #[compio::test]
 async fn a_reset_cut_short_is_finished_when_opening() {
-    for v1 in [false, true] {
+    // V2, V1, and V1 under the name 0.6 and 0.7 gave its reset file.
+    for (v1, old_name) in [(false, false), (true, false), (true, true)] {
         let dir = temp_dir();
         let make = |dir: &Path| if v1 { v1_builder(dir) } else { builder(dir) };
         let log = make(dir.path()).open().await.expect("opens");
@@ -934,7 +935,12 @@ async fn a_reset_cut_short_is_finished_when_opening() {
         // What a crash leaves when it lands after a reset to 1000 made its
         // segment and before the old ones were all gone.
         let format = if v1 { Format::V1 } else { Format::V2 };
-        std::fs::write(format.reset_path(dir.path(), 1000), vec![0; 4096]).expect("writes");
+        let pending = if old_name {
+            fanwal_segment::old_v1_reset_path(dir.path(), 1000)
+        } else {
+            format.reset_path(dir.path(), 1000)
+        };
+        std::fs::write(pending, vec![0; 4096]).expect("writes");
         let log = make(dir.path()).open().await.expect("reopens");
         assert_eq!(
             (log.first_offset(), log.head()),

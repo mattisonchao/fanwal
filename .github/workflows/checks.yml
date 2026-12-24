@@ -273,3 +273,6 @@ jobs:
       - name: the format before V1
         run: scripts/interop/before-v1.sh go-wal "$SIZE" "$MODE"
         env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: an emptying truncate cut short
+        run: scripts/interop/reset.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }

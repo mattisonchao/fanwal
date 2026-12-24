@@ -190,6 +190,11 @@ async fn sweep(
                 Fault::Fail(errno) => disk.fail_at(nth, errno, filter),
             }
             let done = run(&log, op).await.is_ok() && !disk.is_crashed();
+            if format == Format::V1 {
+                // The node may go back to the Go WAL from here.
+                let at = format!(", {op:?}, {fault:?} at op {nth}");
+                common::assert_go_wal_lists(&dir, &at);
+            }
             // Let the writer and its tasks see the failure.
             common::pause(50).await;
             disk.stop_failing();

@@ -24,8 +24,13 @@ pub enum FileName {
     /// segments to go before it is named (`reset-<base>.seg`). Once it
     /// exists, the reset is decided: opening the log finishes it.
     Reset(u64),
-    /// The same for a V1 segment (`reset-<base>.txnx`).
+    /// The same for a V1 segment (`reset-<base>.pending`): a name the Go
+    /// WAL doesn't list.
     V1Reset(u64),
+    /// A V1 reset's segment under the name fanwal 0.6 and 0.7 gave it
+    /// (`reset-<base>.txnx`), which a crash may have left: opening the log
+    /// finishes the reset as for [`FileName::V1Reset`].
+    OldV1Reset(u64),
 }
 
 /// The path of the V2 segment with `base` offset: the offset zero-padded to
@@ -57,9 +62,19 @@ pub fn reset_path(dir: &Path, base: u64) -> PathBuf {
 }
 
 /// The path of the V1 segment a reset makes at `base` before the old
-/// segments are gone (see [`FileName::V1Reset`]).
+/// segments are gone (see [`FileName::V1Reset`]). It doesn't end in
+/// `.txnx` (or `.txn`): the Go WAL takes every such file for a segment named
+/// after its base offset, and fails to open a directory holding one whose
+/// name isn't a number.
 #[must_use]
 pub fn v1_reset_path(dir: &Path, base: u64) -> PathBuf {
+    dir.join(format!("reset-{base}.pending"))
+}
+
+/// The path fanwal 0.6 and 0.7 gave the segment of a V1 reset (see
+/// [`FileName::OldV1Reset`]).
+#[must_use]
+pub fn old_v1_reset_path(dir: &Path, base: u64) -> PathBuf {
     dir.join(format!("reset-{base}.txnx"))
 }
 
@@ -116,10 +131,13 @@ pub fn parse_file_name(name: &str) -> Option<FileName> {
         return Some(kind(decimal(digits)?));
     }
     let (stem, extension) = name.rsplit_once('.')?;
-    if extension == "txnx"
-        && let Some(digits) = stem.strip_prefix("reset-")
-    {
-        return Some(FileName::V1Reset(decimal(digits)?));
+    if let Some(digits) = stem.strip_prefix("reset-") {
+        let base = decimal(digits)?;
+        return match extension {
+            "pending" => Some(FileName::V1Reset(base)),
+            "txnx" => Some(FileName::OldV1Reset(base)),
+            _ => None,
+        };
     }
     let base = decimal(stem)?;
     match extension {
