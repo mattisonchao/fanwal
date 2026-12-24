@@ -19,9 +19,13 @@ use crate::error::Error;
 use crate::log::{Format, HookEvent, SealedSegment};
 use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
-use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::state::{Checksums, Command, Dropped, IndexPoint, SegmentInfo, Shared, Status};
 use crate::state::{Reply, Signal};
 use crate::write::next::{self, Preparing};
+
+mod repair;
+
+use repair::{Damage, Repair, Retry, Tail, segment_write_error, write_cause};
 
 /// The log's one writer: it owns the segment being written and runs every
 /// change to the files, in order.
@@ -50,12 +54,60 @@ pub(crate) struct Writer {
     dir_sync: Option<JoinHandle<std::io::Result<()>>>,
     /// V1: writes the index of the segment sealed last.
     index_write: Option<JoinHandle<std::io::Result<()>>>,
+    /// What a failed write or sync left to set right before the log takes
+    /// appends again.
+    damage: Option<Damage>,
     /// Where the caller of the command being run waits, answered when the
     /// writer is dropped before it answers.
     in_flight: Option<Rc<Reply<Result<(), Error>>>>,
     /// The log was closed and the writer returned: dropping it is no
     /// failure.
     finished: bool,
+}
+
+/// What a truncate does, read from the log and its files before it
+/// changes anything, so that it can be done again after a failure.
+#[derive(Clone, Debug)]
+pub(crate) struct Plan {
+    pub(crate) new_head: u64,
+    cut: Cut,
+}
+
+/// Where a truncate cuts the log.
+#[derive(Clone, Debug)]
+enum Cut {
+    /// Empties the log at the new head.
+    Clear,
+    /// Cuts the segment with `base`, of the format before V1, at `cut`,
+    /// after the record of the entry before the new head; its data ended at
+    /// `old_end`, and `positions` is its index up to the cut.
+    V0 {
+        base: u64,
+        cut: u64,
+        positions: Vec<u8>,
+        old_end: u64,
+    },
+    /// Cuts the V1 segment with `base` at `cut`, after the record of the
+    /// entry before the new head, whose CRC is `crc`; its data ended at
+    /// `old_end`, and `positions` is its index up to the cut.
+    V1 {
+        base: u64,
+        cut: u64,
+        crc: u32,
+        positions: Vec<u8>,
+        old_end: u64,
+    },
+    /// Removes the V2 segments from `base`, the new head, on, and starts one
+    /// there.
+    Restart { base: u64 },
+    /// Cuts the V2 segment with `base` at the record at `cut`, keeping
+    /// `kept`, its entries before the new head; its data ends at `end`.
+    Segment {
+        base: u64,
+        cut: IndexPoint,
+        kept: Vec<Vec<u8>>,
+        end: u64,
+    },
 }
 
 /// Where the segment being written stands when the writer takes it over.
@@ -86,6 +138,7 @@ impl Writer {
             next: None,
             dir_sync: None,
             index_write: None,
+            damage: None,
             in_flight: None,
             finished: false,
         }
@@ -136,8 +189,18 @@ impl Writer {
         // directory sync, and a V1 index is on disk before its segment is
         // trimmed or cut, or the log closes.
         self.index_written(shared).await;
-        let settled = self.dir_synced().await;
-        let settled = settled.map_err(|error| self.fail(shared, error));
+        let settled = match self.dir_synced().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // The new segment's name may not be durable: the recovery
+                // syncs the directory again.
+                let tail = self.durable_tail();
+                match self.failed_write(shared, error, tail).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(self.fail(shared, error)),
+                }
+            }
+        };
         match command {
             #[cfg(any(test, compio_sim))]
             Command::Panic => panic!("a writer panic, injected by a test"),
@@ -153,8 +216,16 @@ impl Writer {
                 let mut result = if let Err(error) = settled {
                     Err(error)
                 } else if shared.state.borrow().status == Status::Open {
-                    // Writing the open batch may roll over once more.
-                    let flushed = self.flush(shared).await;
+                    // A log still recovering tries once more, however soon;
+                    // writing the open batch may roll over once more.
+                    let flushed = match self.recover(shared, Retry::Now).await {
+                        Ok(_) => self.flush(shared).await,
+                        Err(error) => Err(self.fail(shared, error)),
+                    };
+                    let flushed = match flushed {
+                        Ok(()) if self.damaged() => Err(self.recovering()),
+                        other => other,
+                    };
                     if flushed.is_ok() {
                         self.index_written(shared).await;
                         self.write_index(shared).await;
@@ -219,7 +290,12 @@ impl Writer {
                         let result = self.truncate(shared, head).await;
                         shared.state.borrow_mut().truncating = false;
                         let result = result.map_err(|error| match error {
-                            Error::OutOfRange { .. } | Error::BelowCommit { .. } => error,
+                            // A failed read changed nothing; a failed write
+                            // is finished by the recovery.
+                            Error::OutOfRange { .. }
+                            | Error::BelowCommit { .. }
+                            | Error::WriteFailed(_)
+                            | Error::Io(_) => error,
                             error => self.fail(shared, error),
                         });
                         shared.head.notify();
@@ -240,6 +316,18 @@ impl Writer {
                     Status::Open => None,
                     Status::Failed => Some(Err(shared.state.borrow().failed())),
                     Status::Closed => Some(Err(Error::Closed)),
+                };
+                // A failed truncate is finished first: it may still need
+                // the segments a trim would remove.
+                let result = match result {
+                    None if self.truncate_pending() => {
+                        match self.recover(shared, Retry::AfterBackoff).await {
+                            Ok(true) => None,
+                            Ok(false) => Some(Err(self.recovering())),
+                            Err(error) => Some(Err(self.fail(shared, error))),
+                        }
+                    }
+                    other => other,
                 };
                 let result = match result {
                     Some(result) => result,
@@ -265,6 +353,8 @@ impl Writer {
                     let state = shared.state.borrow();
                     state.status == Status::Open && state.generation == generation
                 };
+                // Not while a failed truncate waits to be finished.
+                let current = current && !self.truncate_pending();
                 // The sealed segments the hook ran for, never past the
                 // applied offset.
                 if current && let Some(limit) = shared.trim_limit() {
@@ -295,7 +385,7 @@ impl Writer {
     /// (a segment found [`Error::Corrupt`]) as it is.
     fn fail(&mut self, shared: &Rc<Shared>, error: Error) -> Error {
         let (cause, returned) = match error {
-            Error::Io(_) | Error::Failed(_) => (error.into_cause(), None),
+            Error::Io(_) | Error::Failed(_) | Error::WriteFailed(_) => (error.into_cause(), None),
             other => (other.duplicate().into_cause(), Some(other)),
         };
         let mut state = shared.state.borrow_mut();
@@ -314,15 +404,24 @@ impl Writer {
     /// durable, fail with [`Error::DiskFull`]. The log goes on at its head,
     /// and the next append tries the roll-over again.
     fn disk_full(&mut self, shared: &Rc<Shared>) {
-        let head = {
-            let mut state = shared.state.borrow_mut();
-            let generation = state.generation;
-            state.disk_full_generations.push(generation);
-            state.head
-        };
-        end_generation(shared, head, head);
-        shared.head.notify();
+        self.drop_appends(shared, Dropped::DiskFull);
         shared.hooks.push(HookEvent::DiskFull);
+    }
+
+    /// A write or sync failed with `error`, after which the segment being
+    /// written ends durably at `tail`: recovers from it, unless the log
+    /// can't (`Err`).
+    async fn failed_write(
+        &mut self,
+        shared: &Rc<Shared>,
+        error: Error,
+        tail: Option<Tail>,
+    ) -> Result<(), Error> {
+        match (write_cause(error), tail) {
+            (Ok(cause), Some(tail)) => self.write_failed(shared, cause, Repair::Tail(tail)).await,
+            (Ok(cause), None) => Err(Error::Failed(cause)),
+            (Err(error), _) => Err(error),
+        }
     }
 
     /// Writes every open batch. Appends that fail for a full disk are
@@ -372,13 +471,17 @@ impl Writer {
 
     /// The result of a write, once the directory sync it ran beside (after
     /// a roll-over) is done too: an entry in a new segment is acknowledged
-    /// only once the segment's name is durable.
+    /// only once the segment's name is durable. A failed write or sync is
+    /// [`Error::WriteFailed`].
     async fn after_write(
         &mut self,
         written: Result<(), fanwal_segment::SegmentError>,
     ) -> Result<(), Error> {
-        let synced = self.dir_synced().await;
-        written.map_err(Error::from).and(synced)
+        let synced = self
+            .dir_synced()
+            .await
+            .map_err(|error| write_cause(error).map_or_else(|error| error, Error::WriteFailed));
+        written.map_err(segment_write_error).and(synced)
     }
 
     fn active(&mut self) -> &mut AnySegment {
@@ -389,6 +492,13 @@ impl Writer {
 
     /// Writes the open batch, or as much of it as fits in the segment.
     async fn write_next(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        // A log recovering from a failed write tries again first; while it
+        // can't, the open appends fail.
+        if !self.recover(shared, Retry::AfterBackoff).await? {
+            let cause = self.recovering_cause();
+            self.drop_appends(shared, Dropped::WriteFailed(cause));
+            return Ok(());
+        }
         if self.format == Format::V1 {
             return self.write_next_v1(shared).await;
         }
@@ -427,7 +537,11 @@ impl Writer {
             let rest = batch.split_off(count);
             shared.state.borrow_mut().open_batch = Some(rest);
         }
-        self.write_batch(shared, &mut batch).await?;
+        let tail = self.durable_tail();
+        if let Err(error) = self.write_batch(shared, &mut batch).await {
+            let tail = tail.map(|tail| tail.reaching(self.framed.len()));
+            return self.failed_write(shared, error, tail).await;
+        }
         self.prepare_next(shared);
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
@@ -456,8 +570,14 @@ impl Writer {
             state.open_batch = Some(rest);
             state.open_checksums.clone_from(&checksums);
         }
-        self.write_batch_v1(shared, &batch, checksums.as_deref())
-            .await?;
+        let tail = self.durable_tail();
+        if let Err(error) = self
+            .write_batch_v1(shared, &batch, checksums.as_deref())
+            .await
+        {
+            let tail = tail.map(|tail| tail.reaching(self.framed.len()));
+            return self.failed_write(shared, error, tail).await;
+        }
         self.prepare_next(shared);
         shared.metrics.appended(batch.len(), batch.entry_bytes());
         Ok(())
@@ -514,7 +634,7 @@ impl Writer {
             crcs.push((previous, crc));
         }
         let started = shared.metrics.disk_write_duration.start();
-        let result = self.active().append(&framed, last).await;
+        let result = self.append_framed(&framed, last).await;
         if result.is_ok() {
             shared.metrics.disk_write_duration.finish(started);
         }
@@ -563,7 +683,7 @@ impl Writer {
         framed.clear();
         self.record.write(batch.finish(), &mut framed);
         let started = shared.metrics.disk_write_duration.start();
-        let result = self.active().append(&framed, last).await;
+        let result = self.append_framed(&framed, last).await;
         if result.is_ok() {
             shared.metrics.disk_write_duration.finish(started);
         }
@@ -584,6 +704,25 @@ impl Writer {
         }
         self.framed = framed;
         result
+    }
+
+    /// Appends `framed`, holding entries up to `last`, to the segment being
+    /// written, durably.
+    async fn append_framed(
+        &mut self,
+        framed: &[u8],
+        last: u64,
+    ) -> Result<(), fanwal_segment::SegmentError> {
+        #[cfg(test)]
+        match repair::meet(&[repair::Fault::Write, repair::Fault::Sync]) {
+            Some(repair::Fault::Write) => return Err(repair::injected().into()),
+            Some(_) => {
+                self.active().append(framed, last).await?;
+                return Err(repair::injected().into());
+            }
+            None => {}
+        }
+        self.active().append(framed, last).await
     }
 
     /// Copies written bytes into the cache, into the chunk being filled.
@@ -727,14 +866,21 @@ impl Writer {
     }
 
     /// Rolls over to a new segment at `base` for the batch being written.
-    /// `false` when the disk had no room for the segment: the
-    /// appends not durable are dropped, and the log goes on in the segment
-    /// it was writing.
+    /// `false` when the disk had no room for the segment, or making it
+    /// failed: the appends not durable are dropped, and the log goes on in
+    /// the segment it was writing.
     async fn roll_over_for(&mut self, shared: &Rc<Shared>, base: u64) -> Result<bool, Error> {
         match self.roll_over(shared, base).await {
             Ok(()) => Ok(true),
             Err(Error::DiskFull) => {
                 self.disk_full(shared);
+                Ok(false)
+            }
+            Err(Error::WriteFailed(cause)) => {
+                self.drop_appends(shared, Dropped::WriteFailed(cause.clone()));
+                if !self.damaged() {
+                    shared.hooks.push(HookEvent::WriteError(cause));
+                }
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -745,7 +891,8 @@ impl Writer {
     /// segment being written and starts the new one, and wakes the trimmer.
     ///
     /// When the disk has no room for the new file, it fails with
-    /// [`Error::DiskFull`] before anything changed: the segment being
+    /// [`Error::DiskFull`] before anything changed, and when making it
+    /// fails otherwise with [`Error::WriteFailed`]: the segment being
     /// written stays as it was, and a later roll-over tries again.
     async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
         // A V1 index is written beside the rest of the roll-over.
@@ -763,19 +910,36 @@ impl Writer {
         };
         let segment = match segment {
             Ok(segment) => segment,
-            Err(error) if error.is_storage_full() => {
-                // Whatever part of the file was made goes; a crash first
-                // leaves an empty last segment, as one right after a
-                // roll-over would. The segment being written goes on, with
-                // no index.
-                let _ = remove_file_if_exists(&path).await;
+            Err(error) => {
+                let full = error.is_storage_full();
+                let cause = match write_cause(error) {
+                    Ok(cause) => cause,
+                    Err(error) => {
+                        shared.files_changed();
+                        return Err(error);
+                    }
+                };
+                // Whatever part of the file was made goes, durably: the
+                // segment being written goes on, with no index, and takes
+                // the entries the new one would have, so no crash may find
+                // the new file beside them. Until it is gone the log takes
+                // no appends.
+                let removed = match remove_file_if_exists(&path).await {
+                    Ok(()) => self.sync_dir(shared).await,
+                    Err(error) => Err(Error::Io(error)),
+                };
                 self.take_back_index(shared).await;
                 shared.files_changed();
-                return Err(Error::DiskFull);
-            }
-            Err(error) => {
-                shared.files_changed();
-                return Err(error);
+                if let Err(error) = removed {
+                    let failure = write_cause(error)
+                        .unwrap_or_else(|error| Arc::new(io::Error::other(error)));
+                    self.damaged_by(shared, failure, Repair::Remove(path));
+                }
+                return Err(if full {
+                    Error::DiskFull
+                } else {
+                    Error::WriteFailed(cause)
+                });
             }
         };
         let sealed = self.active.as_ref().map(Segment::base_offset);
@@ -944,44 +1108,63 @@ impl Writer {
 
     /// Makes `new_head` the next offset.
     ///
-    /// When it fails after removing segments or cutting one, the log ends
-    /// where the disk now does, as reopening it would find.
+    /// It reads what it needs first: a failed read changes nothing
+    /// ([`Error::Io`]). A failed write after that leaves the log where the
+    /// disk now ends, as reopening it would find, and the log recovers by
+    /// making the same changes again; when that fails too, the truncate
+    /// fails with [`Error::WriteFailed`], and the recovery finishes it
+    /// later.
     async fn truncate(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
-        let (bases, ended): (Vec<u64>, u64) = {
-            let state = shared.state.borrow();
-            (state.segments.keys().copied().collect(), state.head)
-        };
-        let result = self.rewind(shared, new_head).await;
-        if result.is_err() {
-            let state = shared.state.borrow();
-            let removed = bases
-                .into_iter()
-                .find(|base| !state.segments.contains_key(base));
-            let head = removed.map_or(state.head, |removed| removed.min(state.head));
-            drop(state);
-            if head < ended {
-                end_generation(shared, ended, head);
-            }
+        if !self.recover(shared, Retry::AfterBackoff).await? {
+            return Err(self.recovering());
         }
-        result
-    }
-
-    async fn rewind(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
         self.flush(shared).await?;
+        if self.damaged() {
+            // The open batch failed, and so did the recovery after it.
+            return Err(self.recovering());
+        }
         // Checked again here: the quorum may have moved since the call.
         if let Some(commit) = shared.quorum().filter(|commit| new_head <= *commit) {
             return Err(Error::BelowCommit { commit });
         }
-        let (head, first) = {
-            let state = shared.state.borrow();
-            (state.head, state.first_offset)
-        };
+        let head = shared.state.borrow().head;
         if new_head > head {
             return Err(Error::OutOfRange { head });
         }
         if new_head == head {
             return Ok(());
         }
+        let plan = self.plan(shared, new_head).await?;
+        let bases: Vec<u64> = shared.state.borrow().segments.keys().copied().collect();
+        let Err(error) = self.apply(shared, &plan).await else {
+            end_generation(shared, head, new_head);
+            return Ok(());
+        };
+        let cause = write_cause(error)?;
+        // The log ends where the disk now does: before the first segment
+        // removed, or at the cut.
+        let now = {
+            let state = shared.state.borrow();
+            let removed = bases
+                .into_iter()
+                .find(|base| !state.segments.contains_key(base));
+            removed.map_or(state.head, |removed| removed.min(state.head))
+        };
+        if now < head {
+            end_generation(shared, head, now);
+        }
+        self.damaged_by(shared, cause, Repair::Truncate(plan));
+        if self.recover(shared, Retry::AfterBackoff).await? {
+            Ok(())
+        } else {
+            Err(self.recovering())
+        }
+    }
+
+    /// What a truncate to `new_head`, below the head, does: read from the
+    /// log and its files, which it doesn't change.
+    async fn plan(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<Plan, Error> {
+        let first = shared.state.borrow().first_offset;
         let before_v1 = new_head > first && {
             let state = shared.state.borrow();
             state
@@ -990,10 +1173,10 @@ impl Writer {
                 .next_back()
                 .is_some_and(|(_, info)| info.v0)
         };
-        if new_head <= first {
-            self.clear(shared, new_head).await?;
+        let cut = if new_head <= first {
+            Cut::Clear
         } else if before_v1 {
-            self.cut_v0(shared, new_head).await?;
+            self.plan_v0(shared, new_head).await?
         } else {
             let (base, format) = {
                 let state = shared.state.borrow();
@@ -1005,16 +1188,61 @@ impl Writer {
                 (*base, info.format)
             };
             if format == Format::V1 {
-                self.cut_v1(shared, new_head).await?;
+                self.plan_v1(shared, new_head).await?
             } else if base == new_head {
-                self.remove_segments(shared, base, true).await?;
-                self.start_segment(shared, new_head).await?;
+                Cut::Restart { base }
             } else {
-                self.cut_segment(shared, base, new_head).await?;
+                self.plan_segment(shared, base, new_head).await?
             }
+        };
+        Ok(Plan { new_head, cut })
+    }
+
+    /// Changes the files and the log as `plan` says. Every step can be done
+    /// again, so after a failure part way, applying the plan again finishes
+    /// the truncate.
+    async fn apply(&mut self, shared: &Rc<Shared>, plan: &Plan) -> Result<(), Error> {
+        #[cfg(test)]
+        if repair::meet(&[repair::Fault::Truncate]).is_some() {
+            return Err(Error::Io(repair::injected()));
         }
-        end_generation(shared, head, new_head);
-        Ok(())
+        let new_head = plan.new_head;
+        match &plan.cut {
+            Cut::Clear => self.clear(shared, new_head).await,
+            Cut::V0 {
+                base,
+                cut,
+                positions,
+                old_end,
+            } => {
+                self.cut_v0(shared, new_head, *base, *cut, positions, *old_end)
+                    .await
+            }
+            Cut::V1 {
+                base,
+                cut,
+                crc,
+                positions,
+                old_end,
+            } => {
+                let point = IndexPoint {
+                    first_offset: new_head,
+                    position: *cut,
+                    crc: *crc,
+                };
+                self.cut_v1(shared, *base, point, positions, *old_end).await
+            }
+            Cut::Restart { base } => {
+                self.remove_segments(shared, *base, true).await?;
+                self.start_segment(shared, new_head).await
+            }
+            Cut::Segment {
+                base,
+                cut,
+                kept,
+                end,
+            } => self.cut_segment(shared, *base, *cut, kept, *end).await,
+        }
     }
 
     /// Removes every segment and starts the log at `head`, a V1 chain from
@@ -1039,12 +1267,10 @@ impl Writer {
         Ok(())
     }
 
-    /// Truncates so that `new_head` is next, where `new_head - 1` is in a V1
-    /// segment: removes the segments after that one, zeroes it after the
-    /// record of `new_head - 1` and continues writing it, chaining from that
-    /// record's CRC. A log that writes V2 seals it again and starts a V2
-    /// segment at `new_head`.
-    async fn cut_v1(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+    /// Plans a truncate so that `new_head` is next, where `new_head - 1` is
+    /// in a V1 segment: finds the record of `new_head - 1`, the entries'
+    /// positions up to it, and where the data ends now.
+    async fn plan_v1(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<Cut, Error> {
         let options = &shared.options;
         let last = new_head - 1;
         let (base, reader) = {
@@ -1066,8 +1292,6 @@ impl Writer {
             position,
         };
         let active = self.active.as_ref().map(Segment::base_offset) == Some(base);
-        // The record of `last`, the entries' positions up to it, and where
-        // the data ends now.
         let (record, positions, old_end) = if active {
             let entry = usize::try_from(last - base).expect("an entry count");
             let at = v1::index_position(&self.positions, entry).ok_or(corrupt(0))?;
@@ -1078,7 +1302,7 @@ impl Writer {
             };
             let (reads, bytes) = scanner.reads();
             shared.metrics.disk_read(reads, bytes);
-            let mut positions = std::mem::take(&mut self.positions);
+            let mut positions = self.positions.clone();
             positions.truncate(4 * (entry + 1));
             (record, positions, self.active().written())
         } else {
@@ -1104,8 +1328,34 @@ impl Writer {
             shared.metrics.disk_read(reads, bytes);
             (record, positions, scanner.position())
         };
-        let cut = record.end();
+        Ok(Cut::V1 {
+            base,
+            cut: record.end(),
+            crc: record.crc,
+            positions,
+            old_end,
+        })
+    }
 
+    /// Truncates so that `cut.first_offset` is next, cutting the V1 segment
+    /// with `base` at `cut.position`, after the record of the entry before:
+    /// removes the segments after it, zeroes it from the cut up to
+    /// `old_end`, where its data ended, and continues writing it, chaining
+    /// from that record's CRC (`cut.crc`), with `positions` as its index. A
+    /// log that writes V2 seals it again and starts a V2 segment at the new
+    /// head.
+    async fn cut_v1(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        cut: IndexPoint,
+        positions: &[u8],
+        old_end: u64,
+    ) -> Result<(), Error> {
+        let options = &shared.options;
+        let new_head = cut.first_offset;
+        let last = new_head - 1;
+        let path = Format::V1.segment_path(&shared.dir, base);
         self.remove_segments(shared, base, false).await?;
         let mut segment = match self.active.take() {
             Some(active) if active.base_offset() == base => active,
@@ -1120,18 +1370,19 @@ impl Writer {
                 .await?
             }
         };
-        let zeros = usize::try_from(old_end.saturating_sub(cut)).expect("inside a segment");
+        let zeros =
+            usize::try_from(old_end.saturating_sub(cut.position)).expect("inside a segment");
         // The segment ends at the cut from here on, whatever fails next.
         {
             let mut state = shared.state.borrow_mut();
             state.head = new_head;
             state.next_offset = new_head;
         }
-        segment.truncate(cut, zeros, Some(last)).await?;
-        self.chain = record.crc;
-        self.positions = positions;
+        segment.truncate(cut.position, zeros, Some(last)).await?;
+        self.chain = cut.crc;
+        positions.clone_into(&mut self.positions);
         self.format = Format::V1;
-        self.reopen_at(shared, &segment, base, cut).await?;
+        self.reopen_at(shared, &segment, base, cut.position).await?;
         self.active = Some(segment);
         if options.format == Format::V2 {
             self.seal_active(shared).await?;
@@ -1140,17 +1391,11 @@ impl Writer {
         Ok(())
     }
 
-    /// Truncates so that `new_head` is next, where `new_head - 1` is in a
-    /// segment of the format before V1. fanwal never writes that format (the
-    /// Go WAL would go on writing the segment): it removes the segments
-    /// after that one, zeroes it after the record of `new_head - 1` and
-    /// rewrites its index, both durably, then starts a segment in the log's
-    /// format at `new_head`, whose V1 chain starts from 0.
-    ///
-    /// A crash part way leaves the log as it was or shorter, never with a
-    /// hole; when it leaves the segment last, opening seals it again from
-    /// its data.
-    async fn cut_v0(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+    /// Plans a truncate so that `new_head` is next, where `new_head - 1` is
+    /// in a segment of the format before V1: finds where the record of
+    /// `new_head - 1` ends, the entries' positions up to it, and where the
+    /// data ends now.
+    async fn plan_v0(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<Cut, Error> {
         let options = &shared.options;
         let last = new_head - 1;
         let (base, reader) = {
@@ -1188,8 +1433,37 @@ impl Writer {
             .filter(|record| record.offset == last)
             .ok_or(corrupt(scanner.position()))?
             .end();
-        let old_end = scanner.position();
+        Ok(Cut::V0 {
+            base,
+            cut,
+            positions,
+            old_end: scanner.position(),
+        })
+    }
 
+    /// Truncates so that `new_head` is next, where `new_head - 1` is in the
+    /// segment with `base`, of the format before V1, its record ending at
+    /// `cut`. fanwal never writes that format (the Go WAL would go on
+    /// writing the segment): it removes the segments after that one, zeroes
+    /// it from the cut up to `old_end`, where its data ended, and rewrites
+    /// its index (`positions`), both durably, then starts a segment in the
+    /// log's format at `new_head`, whose V1 chain starts from 0.
+    ///
+    /// A crash part way leaves the log as it was or shorter, never with a
+    /// hole; when it leaves the segment last, opening seals it again from
+    /// its data.
+    async fn cut_v0(
+        &mut self,
+        shared: &Rc<Shared>,
+        new_head: u64,
+        base: u64,
+        cut: u64,
+        positions: &[u8],
+        old_end: u64,
+    ) -> Result<(), Error> {
+        let options = &shared.options;
+        let last = new_head - 1;
+        let path = v0_segment_path(&shared.dir, base);
         self.remove_segments(shared, base, false).await?;
         {
             let mut state = shared.state.borrow_mut();
@@ -1210,7 +1484,7 @@ impl Writer {
         }
         write_index_file_durable(
             &v0_index_path(&shared.dir, base),
-            v0::encode_index(&positions),
+            v0::encode_index(positions),
         )
         .await?;
         self.chain = 0;
@@ -1264,15 +1538,15 @@ impl Writer {
         Ok(())
     }
 
-    /// Truncates inside the segment with `base`: finds the record holding
-    /// `new_head`, cuts the segment there, and writes back the entries of
-    /// that record before `new_head`.
-    async fn cut_segment(
+    /// Plans a truncate inside the V2 segment with `base`: finds the record
+    /// holding `new_head`, the entries of that record before `new_head`,
+    /// and where the segment's data ends.
+    async fn plan_segment(
         &mut self,
         shared: &Rc<Shared>,
         base: u64,
         new_head: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Cut, Error> {
         let options = &shared.options;
         let (reader, from, end) = {
             let state = shared.state.borrow();
@@ -1319,10 +1593,29 @@ impl Writer {
         };
         let (reads, bytes) = scanner.reads();
         shared.metrics.disk_read(reads, bytes);
+        Ok(Cut::Segment {
+            base,
+            cut,
+            kept,
+            end,
+        })
+    }
 
+    /// Truncates inside the V2 segment with `base` at the record at `cut`,
+    /// keeping `kept`, the record's entries before the new head; the
+    /// segment's data ends at `end`.
+    async fn cut_segment(
+        &mut self,
+        shared: &Rc<Shared>,
+        base: u64,
+        cut: IndexPoint,
+        kept: &[Vec<u8>],
+        end: u64,
+    ) -> Result<(), Error> {
+        let options = &shared.options;
         self.remove_segments(shared, base, false).await?;
         if !kept.is_empty() {
-            return self.cut_keeping(shared, base, cut, &kept, end).await;
+            return self.cut_keeping(shared, base, cut, kept, end).await;
         }
         let mut segment = match self.active.take() {
             Some(active) if active.base_offset() == base => active,

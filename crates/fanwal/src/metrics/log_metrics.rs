@@ -4,7 +4,7 @@ use crate::metrics::defs::{
     CACHE_LIMIT, CACHE_LOOKUPS, CACHE_PREFETCHES, CACHE_RESULT, CURSOR_LAG, CURSOR_READ_BYTES,
     CURSOR_READ_ENTRIES, CURSORS_OPEN, DIRECTION, DISK_IO, DISK_OPERATIONS, DISK_SIZE,
     DISK_SYNC_DURATION, DISK_WRITE_DURATION, ERROR_TYPE, INDEX_ERRORS, RECOVERY_DURATION, SEGMENTS,
-    TRIM_ERRORS, TRIM_TRIGGER, TRIMS, TRUNCATES,
+    TRIM_ERRORS, TRIM_TRIGGER, TRIMS, TRUNCATES, WRITE_RECOVERIES,
 };
 use crate::metrics::errors::Errors;
 use crate::metrics::{Amount, Counter, Histogram, Latency, Meter};
@@ -38,6 +38,7 @@ pub(crate) struct LogMetrics {
     before_trim_errors: Counter,
     truncates: Counter,
     index_errors: Counter,
+    write_recoveries: Counter,
     pub(crate) recovery_duration: Latency,
 }
 
@@ -72,6 +73,7 @@ impl LogMetrics {
             before_trim_errors: meter.counter(&TRIM_ERRORS, &[(ERROR_TYPE, "before_trim")]),
             truncates: meter.counter(&TRUNCATES, &[]),
             index_errors: meter.counter(&INDEX_ERRORS, &[]),
+            write_recoveries: meter.counter(&WRITE_RECOVERIES, &[]),
             recovery_duration: meter.latency(&RECOVERY_DURATION),
         }
     }
@@ -162,6 +164,11 @@ impl LogMetrics {
     /// Writing a V1 index file failed; the log goes on without it.
     pub(crate) fn index_write_failed(&self) {
         self.index_errors.add(1);
+    }
+
+    /// The log recovered from a failed write: it takes appends again.
+    pub(crate) fn write_recovered(&self) {
+        self.write_recoveries.add(1);
     }
 
     /// The log closed: it takes its share of what it held back out. Open

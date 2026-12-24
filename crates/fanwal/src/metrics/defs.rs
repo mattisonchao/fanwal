@@ -149,6 +149,11 @@ pub(crate) const TRUNCATES: Def = Def {
     unit: "{truncate}",
     description: "Truncates that succeeded",
 };
+pub(crate) const WRITE_RECOVERIES: Def = Def {
+    name: "fanwal.write.recoveries",
+    unit: "{recovery}",
+    description: "Times the log recovered from a failed write or sync: it cut its segment back to the last durable entry and took appends again",
+};
 pub(crate) const INDEX_ERRORS: Def = Def {
     name: "fanwal.index.errors",
     unit: "{error}",

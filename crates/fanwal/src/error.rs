@@ -41,18 +41,41 @@ pub enum Error {
     /// stays open: the next append tries to start the segment again.
     #[error("the disk has no room for the next segment")]
     DiskFull,
-    /// The log stopped: a write or sync of its files failed, or its writer
-    /// task panicked. Every call after that fails with this error and the
-    /// same cause; entries already durable can still be read. Reopen the
-    /// log to go on.
+    /// A write or sync of the log's files failed, and the log recovers: the
+    /// source is the failure. Retry the call.
     ///
-    /// What stops the log: a failed write or sync while writing a batch of
-    /// appends (with a segment roll-over and its directory sync), a failed
-    /// [`truncate`](crate::Log::truncate), a failed last write in
-    /// [`close`](crate::Log::close), or a panic in the writer task. A
-    /// failed [`trim`](crate::Log::trim), a failed V1 index write, or a
-    /// disk with no room for the next segment ([`Error::DiskFull`]),
-    /// doesn't stop the log.
+    /// When a batch of appends fails to be written or synced, its appends
+    /// fail with this error, and so does every append made before the
+    /// failure and not yet durable; none of their entries is ever read, and
+    /// the offsets after the last durable entry are given again. The log
+    /// then cuts its segment back to the last durable entry, writing over
+    /// what the failed batch may have left, and takes appends again. While
+    /// the disk still fails, appends keep failing with this error, and the
+    /// log tries again, waiting longer each time (from 10 ms up to a
+    /// second), on the next append, [`truncate`](crate::Log::truncate),
+    /// [`trim`](crate::Log::trim) or [`close`](crate::Log::close).
+    ///
+    /// A [`truncate`](crate::Log::truncate) that fails this way is
+    /// finished by that recovery: until then the log may end anywhere
+    /// between the new head and the old one.
+    ///
+    /// Failures that cause it: a write or sync of the segment being
+    /// written, of a new segment at a roll-over (other than
+    /// [`Error::DiskFull`]), of the directory, or of a truncate.
+    #[error("a write to the disk failed; the log recovers, retry")]
+    WriteFailed(#[source] Arc<io::Error>),
+    /// The log stopped for good: every call after that fails with this
+    /// error and the same cause; entries already durable can still be read.
+    /// Reopen the log to go on.
+    ///
+    /// Only what the log can't recover from stops it: a panic in its writer
+    /// task, a segment found [`Error::Corrupt`] while writing (by a
+    /// truncate), or a write the log's own state forbids (a write to a
+    /// sealed segment), a broken invariant. A failed write or sync of the
+    /// disk is [`Error::WriteFailed`] instead, and the log recovers; so are
+    /// a failed [`trim`](crate::Log::trim) ([`Error::Io`]), a failed V1
+    /// index write (only counted), and a disk with no room for the next
+    /// segment ([`Error::DiskFull`]).
     #[error("the log stopped after a failure; reopen it")]
     Failed(#[source] Arc<io::Error>),
     /// The log is closed.
@@ -87,10 +110,11 @@ pub enum Error {
         /// The first such file.
         file: PathBuf,
     },
-    /// The file system failed, and the log goes on: opening it, reading,
-    /// or a [`trim`](crate::Log::trim); or an argument is invalid: an
-    /// empty entry is [`InvalidInput`](io::ErrorKind::InvalidInput). A
-    /// failure that stops the log is [`Error::Failed`] instead. A failed
+    /// The file system failed, and the log goes on: opening it, reading
+    /// (a truncate's reads too), or a [`trim`](crate::Log::trim); or an
+    /// argument is invalid: an empty entry is
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). A failed write or
+    /// sync is [`Error::WriteFailed`] instead. A failed
     /// write of a V1 index file stops nothing: it is counted in
     /// `fanwal.index.errors`, and an open rebuilds the index.
     #[error(transparent)]
@@ -111,6 +135,7 @@ impl Error {
                 max: *max,
             },
             Error::DiskFull => Error::DiskFull,
+            Error::WriteFailed(cause) => Error::WriteFailed(cause.clone()),
             Error::Failed(cause) => Error::Failed(cause.clone()),
             Error::Closed => Error::Closed,
             Error::NoRuntime => Error::NoRuntime,
@@ -134,6 +159,7 @@ impl Error {
         match self {
             Error::Io(error) => Arc::new(error),
             Error::Failed(cause) => cause,
+            Error::WriteFailed(cause) => cause,
             other => Arc::new(io::Error::other(other)),
         }
     }

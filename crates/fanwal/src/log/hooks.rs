@@ -97,7 +97,19 @@ pub trait Hooks {
     /// log goes on. Free some space (trim, say).
     async fn on_disk_full(&self) {}
 
-    /// The log stopped: every later call fails with
+    /// A write or sync of the log's files failed, with `error` as the
+    /// cause, and the log recovers: the appends it dropped failed with
+    /// [`Error::WriteFailed`](crate::Error::WriteFailed). Called for each
+    /// failed write, and for each failed try to recover; the log takes
+    /// appends again once one succeeds, counted in
+    /// `fanwal.write.recoveries`. A failure the log can't recover from
+    /// calls [`on_failed`](Hooks::on_failed) instead.
+    async fn on_write_error(&self, error: Arc<io::Error>) {
+        let _ = error;
+    }
+
+    /// The log stopped for good (a writer panic, a broken invariant, or
+    /// corruption found while writing): every later call fails with
     /// [`Error::Failed`](crate::Error::Failed) and this cause. Called once.
     async fn on_failed(&self, error: Arc<io::Error>) {
         let _ = error;
@@ -126,6 +138,7 @@ trait DynHooks {
     fn on_seal(&self, segment: SealedSegment) -> Boxed<'_, ()>;
     fn on_recover(&self, recovery: Recovery) -> Boxed<'_, ()>;
     fn on_disk_full(&self) -> Boxed<'_, ()>;
+    fn on_write_error(&self, error: Arc<io::Error>) -> Boxed<'_, ()>;
     fn on_failed(&self, error: Arc<io::Error>) -> Boxed<'_, ()>;
 }
 
@@ -148,6 +161,10 @@ impl<H: Hooks> DynHooks for H {
 
     fn on_disk_full(&self) -> Boxed<'_, ()> {
         Box::pin(Hooks::on_disk_full(self))
+    }
+
+    fn on_write_error(&self, error: Arc<io::Error>) -> Boxed<'_, ()> {
+        Box::pin(Hooks::on_write_error(self, error))
     }
 
     fn on_failed(&self, error: Arc<io::Error>) -> Boxed<'_, ()> {
@@ -178,6 +195,7 @@ pub(crate) enum HookEvent {
     Seal(SealedSegment),
     Recover(Recovery),
     DiskFull,
+    WriteError(Arc<io::Error>),
     Failed(Arc<io::Error>),
 }
 
@@ -259,6 +277,7 @@ impl HookQueue {
                 HookEvent::Seal(segment) => hooks.on_seal(segment).await,
                 HookEvent::Recover(recovery) => hooks.on_recover(recovery).await,
                 HookEvent::DiskFull => hooks.on_disk_full().await,
+                HookEvent::WriteError(error) => hooks.on_write_error(error).await,
                 HookEvent::Failed(error) => hooks.on_failed(error).await,
             }
         }

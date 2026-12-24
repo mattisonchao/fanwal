@@ -1033,7 +1033,7 @@ fn writable(dir: &Path) {
 
 #[cfg(unix)]
 #[compio::test]
-async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
+async fn a_roll_over_that_cant_make_its_segment_fails_its_batch_and_goes_on() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..20).await;
@@ -1049,29 +1049,32 @@ async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
         }
         assert!(offset < 10_000, "a roll-over came");
     };
-    let Error::Failed(cause) = failed else {
-        panic!("the append fails with the log: {failed:?}");
+    let Error::WriteFailed(cause) = failed else {
+        panic!("the append fails, and the log goes on: {failed:?}");
     };
     assert_eq!(
         cause.kind(),
         io::ErrorKind::PermissionDenied,
         "the cause is the failed write: {cause:?}"
     );
-    let same = |error: Error| matches!(error, Error::Failed(later) if Arc::ptr_eq(&later, &cause));
     let head = log.head();
-    assert!(head >= offset, "what was acknowledged is in the log");
+    assert_eq!(head, offset, "what was acknowledged, and no more");
     assert!(
-        log.append(b"late").await.is_err_and(same),
-        "a failed log takes no appends"
+        matches!(log.append(&entry(offset)).await, Err(Error::WriteFailed(_))),
+        "the roll-over fails again"
     );
-    assert!(log.truncate(1).await.is_err_and(same), "nor truncates");
-    assert!(log.trim(1).await.is_err_and(same), "nor trims");
     read_all(&log, 0, head).await;
-    log.close().await.expect("a failed log closes");
     writable(dir.path());
+    append_all(&log, head..head + 5).await;
+    read_all(&log, 0, head + 5).await;
+    log.close().await.expect("closes");
     let log = builder(dir.path()).open().await.expect("reopens");
-    assert!(log.head() >= head, "every acknowledged entry is there");
-    read_all(&log, 0, head).await;
+    assert_eq!(
+        log.head(),
+        head + 5,
+        "every acknowledged entry, and no other"
+    );
+    read_all(&log, 0, head + 5).await;
 }
 
 #[cfg(unix)]
@@ -1235,6 +1238,7 @@ async fn a_writer_panic_fails_the_command_it_was_running() {
         next: None,
         dir_sync: None,
         index_write: None,
+        damage: None,
         in_flight: Some(reply.clone()),
         finished: false,
     };
@@ -1257,6 +1261,7 @@ async fn a_writer_panic_fails_the_command_it_was_running() {
         next: None,
         dir_sync: None,
         index_write: None,
+        damage: None,
         in_flight: None,
         finished: true,
     };
@@ -1311,6 +1316,7 @@ fn idle_writer(shared: &Rc<Shared>) -> Writer {
         next: None,
         dir_sync: None,
         index_write: None,
+        damage: None,
         in_flight: None,
         finished: false,
     }
@@ -1369,7 +1375,13 @@ async fn a_full_disk_ends_the_generation_of_the_appends_not_written() {
     writer.disk_full(&shared);
     {
         let state = shared.state.borrow();
-        assert_eq!(state.disk_full_generations, [0], "generation 0 ran out");
+        assert!(
+            matches!(
+                state.dropped_generations.as_slice(),
+                [(0, Dropped::DiskFull)]
+            ),
+            "generation 0 ran out"
+        );
         assert_eq!(state.generation, 1, "a new one goes on");
         assert!(
             matches!(state.dropped(0), Error::DiskFull),

@@ -312,7 +312,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             commands: VecDeque::new(),
             generation: 0,
             ended_heads: Vec::new(),
-            disk_full_generations: Vec::new(),
+            dropped_generations: Vec::new(),
             truncating: false,
             rewinds: 0,
             deleting: false,

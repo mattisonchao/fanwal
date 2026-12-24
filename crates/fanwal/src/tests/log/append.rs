@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::Dropped;
 use crate::testing::{
     WakeCount, builder, entry, fail, is_test_failure, shared, temp_dir, v1_builder,
 };
@@ -196,7 +197,7 @@ async fn an_append_dropped_for_a_full_disk_fails_with_disk_full() {
         // Generation 0 ended at head 3 when the next segment didn't fit.
         let mut state = shared.state.borrow_mut();
         state.ended_heads.push(3);
-        state.disk_full_generations.push(0);
+        state.dropped_generations.push((0, Dropped::DiskFull));
         state.generation = 1;
         state.head = 3;
     }

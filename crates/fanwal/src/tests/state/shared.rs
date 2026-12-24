@@ -28,7 +28,7 @@ fn state_with(bases: &[u64]) -> State {
         commands: VecDeque::new(),
         generation: 0,
         ended_heads: Vec::new(),
-        disk_full_generations: Vec::new(),
+        dropped_generations: Vec::new(),
         truncating: false,
         rewinds: 0,
         deleting: false,
@@ -185,7 +185,7 @@ fn failing_keeps_the_first_cause_and_drops_the_open_batch() {
 fn an_ended_generation_tells_why_its_entries_were_dropped() {
     let mut state = state_with(&[0]);
     state.head = 5;
-    state.disk_full_generations.push(1);
+    state.dropped_generations.push((1, Dropped::DiskFull));
     assert!(
         matches!(state.dropped(0), Error::OutOfRange { head: 5 }),
         "a truncate dropped them"

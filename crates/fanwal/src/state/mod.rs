@@ -9,6 +9,6 @@ mod signal;
 pub(crate) use checksums::Checksums;
 pub(crate) use clock::now;
 pub(crate) use shared::{
-    Command, IndexPoint, Joined, Pending, SegmentInfo, Shared, State, Status, Storage,
+    Command, Dropped, IndexPoint, Joined, Pending, SegmentInfo, Shared, State, Status, Storage,
 };
 pub(crate) use signal::{Reply, Signal};

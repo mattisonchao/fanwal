@@ -127,3 +127,24 @@ fn only_running_out_of_space_is_storage_full() {
     assert!(!other.is_storage_full(), "any other I/O error is not");
     assert!(!Error::DiskFull.is_storage_full(), "only an I/O error is");
 }
+
+#[test]
+fn a_failed_write_shares_its_cause() {
+    use std::error::Error as _;
+
+    let cause = Arc::new(io::Error::other("eio"));
+    let error = Error::WriteFailed(cause.clone());
+    let Error::WriteFailed(copy) = error.duplicate() else {
+        panic!("a failed write stays one");
+    };
+    assert!(Arc::ptr_eq(&cause, &copy), "a copy shares the cause");
+    assert_eq!(
+        error.source().expect("a source").to_string(),
+        "eio",
+        "the cause is the source"
+    );
+    assert!(
+        Arc::ptr_eq(&cause, &error.into_cause()),
+        "its cause, if it ever stops the log"
+    );
+}

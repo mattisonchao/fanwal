@@ -36,6 +36,10 @@ fn every_kind() -> Vec<(Error, &'static str)> {
         ),
         (Error::BelowCommit { commit: 1 }, "below_commit"),
         (Error::DiskFull, "disk_full"),
+        (
+            Error::WriteFailed(Arc::new(io::Error::other("disk"))),
+            "write_failed",
+        ),
     ]
 }
 

@@ -90,9 +90,10 @@ pub(crate) struct State {
     /// For each ended generation, the head when it ended: every offset below
     /// it was durable.
     pub(crate) ended_heads: Vec<u64>,
-    /// The generations that ended because the disk had no room for the next
-    /// segment: their appends not durable fail with [`Error::DiskFull`].
-    pub(crate) disk_full_generations: Vec<u64>,
+    /// The generations that ended because a write failed, or the disk had
+    /// no room for the next segment, with why: their appends not durable
+    /// fail with [`Error::WriteFailed`] or [`Error::DiskFull`].
+    pub(crate) dropped_generations: Vec<(u64, Dropped)>,
     /// A truncate is in progress; cursors wait for it.
     pub(crate) truncating: bool,
     /// Truncates called and not finished: appends made meanwhile
@@ -134,12 +135,17 @@ impl State {
     }
 
     /// Why an entry of `generation`, which ended before the entry was
-    /// durable, never will be: the disk was full, or a truncate dropped it.
+    /// durable, never will be: a write failed, the disk was full, or a
+    /// truncate dropped it.
     pub(crate) fn dropped(&self, generation: u64) -> Error {
-        if self.disk_full_generations.contains(&generation) {
-            Error::DiskFull
-        } else {
-            Error::OutOfRange { head: self.head }
+        match self
+            .dropped_generations
+            .iter()
+            .find(|(ended, _)| *ended == generation)
+        {
+            Some((_, Dropped::DiskFull)) => Error::DiskFull,
+            Some((_, Dropped::WriteFailed(cause))) => Error::WriteFailed(cause.clone()),
+            None => Error::OutOfRange { head: self.head },
         }
     }
 
@@ -150,6 +156,16 @@ impl State {
             .next()
             .map(|(base, _)| *base)
     }
+}
+
+/// Why the appends of a generation that ended were dropped, when it wasn't
+/// a truncate.
+#[derive(Clone, Debug)]
+pub(crate) enum Dropped {
+    /// The disk had no room for the next segment.
+    DiskFull,
+    /// A write or sync failed, with this cause.
+    WriteFailed(Arc<io::Error>),
 }
 
 pub(crate) struct SegmentInfo {
