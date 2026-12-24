@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # nanometer, behind fanwal's default `opentelemetry` feature, needs 1.99.
 # fanwal without it (`--no-default-features`) still builds on 1.95.
@@ -26,10 +26,10 @@ categories = ["database-implementations", "asynchronous"]
 # uses it; members inherit it with `{ workspace = true }` and add only their
 # own features.
 
-fanwal-cache = { version = "0.6.0", path = "crates/fanwal-cache" }
-fanwal-codec = { version = "0.6.0", path = "crates/fanwal-codec" }
-fanwal-segment = { version = "0.6.0", path = "crates/fanwal-segment" }
-fanwal = { version = "0.6.0", path = "crates/fanwal" }
+fanwal-cache = { version = "0.7.0", path = "crates/fanwal-cache" }
+fanwal-codec = { version = "0.7.0", path = "crates/fanwal-codec" }
+fanwal-segment = { version = "0.7.0", path = "crates/fanwal-segment" }
+fanwal = { version = "0.7.0", path = "crates/fanwal" }
 
 compio = { version = "0.19.2", default-features = false, features = ["runtime", "io-uring", "polling", "fs", "io", "time"] }
 # Simulated builds (`--cfg compio_sim`, Linux) only: compio 0.19.2 with the
