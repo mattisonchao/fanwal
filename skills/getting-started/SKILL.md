@@ -132,7 +132,7 @@ sequenceDiagram
 - Cursors below the new first offset get `Err(Trimmed)` on their next read.
 - Without a `Commit` nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one.
 
-In V1 the commit offset also decides what opening does with a damaged record at the end of the last segment: past the commit offset it is discarded, otherwise the open fails (see [formats](../formats/SKILL.md)).
+With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards a damaged tail of the last segment that starts past the quorum offset (a write a crash cut short) and zeroes it; damage at or below it, or any damage without a quorum watch, fails the open with `Corrupt`. This is the same in V1 and V2. `truncate` refuses a head at or below the quorum offset with `BelowCommit`, and with an applied watch (`LogBuilder::commit_watch`) `trim` goes no further than the applied offset.
 
 ## Rewind and delete
 

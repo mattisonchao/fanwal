@@ -12,7 +12,7 @@ use fanwal_codec::{BLOCK_SIZE, BatchBuilder, chain_seed, log_number};
 use fanwal_segment::{SegmentReader, v0_index_path, v0_segment_path, v1_index_path};
 
 use crate::error::Error;
-use crate::log::{Format, Options, Recovery};
+use crate::log::{Format, Options, Recovery, Watches};
 use crate::metrics::{LogCache, LogMetrics};
 use crate::read::LoadSlot;
 use crate::state::{Checksums, Reply, Signal};
@@ -32,6 +32,8 @@ pub(crate) struct Shared {
         expect(dead_code, reason = "the hooks that report it come in a later change")
     )]
     pub(crate) recovery: Recovery,
+    /// The commit watches the log holds, until it closes.
+    pub(crate) watches: RefCell<Option<Watches>>,
     /// The head moved, or the log's status, segments or generation changed.
     pub(crate) head: Rc<Signal>,
     /// Wakes the writer coroutine.
@@ -352,6 +354,17 @@ impl Storage {
 }
 
 impl Shared {
+    /// The quorum commit offset, `None` without one or once closed.
+    pub(crate) fn quorum(&self) -> Option<u64> {
+        self.watches.borrow().as_ref().and_then(Watches::quorum)
+    }
+
+    /// How far a trim may go (see [`Watches::trim_limit`]); `None` without
+    /// an applied watch.
+    pub(crate) fn trim_limit(&self) -> Option<u64> {
+        self.watches.borrow().as_ref().and_then(Watches::trim_limit)
+    }
+
     /// Restates the segment files the log holds in its metrics.
     pub(crate) fn files_changed(&self) {
         let state = self.state.borrow();

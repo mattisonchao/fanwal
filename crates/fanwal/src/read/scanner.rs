@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use fanwal_codec::{RecordAssembler, Step, log_number, next_fragment};
+use fanwal_codec::{End, RecordAssembler, Step, log_number, next_fragment};
 use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
@@ -26,6 +26,9 @@ pub(crate) struct Scanner {
     keep: usize,
     /// Reads made from disk, and their bytes.
     reads: (u64, u64),
+    /// The data ended in damage: a fragment that breaks the chain, or a
+    /// record cut short.
+    damaged: bool,
 }
 
 /// A record the scanner read.
@@ -62,12 +65,20 @@ impl Scanner {
             kept: VecDeque::new(),
             keep,
             reads: (0, 0),
+            damaged: false,
         }
     }
 
     /// Where the last complete record ends, and the chain value there.
     pub(crate) fn end(&self) -> (u64, u32) {
         self.end
+    }
+
+    /// Whether the data ended in damage rather than where nothing was
+    /// written: a torn write, or corruption. Known once
+    /// [`next_record`](Scanner::next_record) returned `None`.
+    pub(crate) fn damaged(&self) -> bool {
+        self.damaged
     }
 
     /// How many reads the scanner made from disk, and their bytes.
@@ -85,6 +96,7 @@ impl Scanner {
         let log = log_number(self.base);
         loop {
             if self.position >= self.segment_size {
+                self.damaged = self.assembler.is_partial();
                 return Ok(None);
             }
             let buffer_end = self.buffer_start + self.buffer.len() as u64;
@@ -94,7 +106,11 @@ impl Scanner {
             let at = usize::try_from(self.position - self.buffer_start).expect("inside a chunk");
             match next_fragment(&self.buffer[at..], self.position, self.crc, log) {
                 Step::Padding(skip) => self.position += skip as u64,
-                Step::End(_) => return Ok(None),
+                Step::End(end) => {
+                    self.damaged = matches!(end, End::Corrupt | End::Incomplete)
+                        || self.assembler.is_partial();
+                    return Ok(None);
+                }
                 Step::Fragment(fragment) => {
                     if !self.assembler.is_partial() {
                         self.record_start = IndexPoint {
@@ -116,7 +132,10 @@ impl Scanner {
                         Ok(false) => {}
                         // Out of order fragments end the data, as a break in
                         // the chain does.
-                        Err(_) => return Ok(None),
+                        Err(_) => {
+                            self.damaged = true;
+                            return Ok(None);
+                        }
                     }
                 }
             }

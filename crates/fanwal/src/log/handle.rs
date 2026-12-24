@@ -143,12 +143,20 @@ impl Log {
     /// [`Error::OutOfRange`]. Appends made after the call fail with
     /// [`Error::OutOfRange`] until the truncate is done: it would drop them.
     ///
+    /// With a [quorum commit watch](LogBuilder::quorum_commit_watch), a
+    /// truncate never drops a committed entry: `head` must be past the
+    /// quorum commit offset.
+    ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] when `head` is past the head; [`Error::Failed`]
-    /// when the log stopped, or when the file system fails, which stops it;
-    /// [`Error::Closed`].
+    /// [`Error::BelowCommit`] when `head` is at or below the quorum commit
+    /// offset; nothing changes. [`Error::OutOfRange`] when `head` is past
+    /// the head; [`Error::Failed`] when the log stopped, or when the file
+    /// system fails, which stops it; [`Error::Closed`].
     pub async fn truncate(&self, head: u64) -> Result<(), Error> {
+        if let Some(commit) = self.shared.quorum().filter(|commit| head <= *commit) {
+            return Err(Error::BelowCommit { commit });
+        }
         self.command(|reply| Command::Truncate { head, reply })
             .await
     }
@@ -161,6 +169,10 @@ impl Log {
     /// [`Commit`](crate::Commit) ([`LogBuilder::commit`]): then it also
     /// trims itself up to the commit offset each time a segment is sealed.
     /// Calling `trim` works either way.
+    ///
+    /// With an [applied watch](LogBuilder::commit_watch), a trim goes no
+    /// further than the applied offset: it deletes only segments whose
+    /// entries are all at or below it, and none while nothing is applied.
     ///
     /// # Errors
     ///

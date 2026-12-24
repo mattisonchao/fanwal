@@ -6,7 +6,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{Cache, Commit, CommitSource, Format};
+use crate::log::{Cache, Commit, CommitSource, CommitWatch, Format};
 
 /// The settings of a log.
 #[derive(Clone, Debug)]
@@ -36,6 +36,10 @@ pub(crate) struct Options {
     /// The V1 chain seed of a log open creates, or of one that holds no
     /// entry yet; `None` when not given.
     pub(crate) initial_crc: Option<u32>,
+    /// The applied offset: the trim limit.
+    pub(crate) commit_watch: Option<CommitWatch>,
+    /// The quorum commit offset: the barrier.
+    pub(crate) quorum_commit_watch: Option<CommitWatch>,
     pub(crate) commit: Option<CommitSource>,
     /// A cache shared with other logs, which replaces `memory_limit`.
     pub(crate) cache: Option<Cache>,
@@ -61,6 +65,8 @@ impl Default for Options {
             requested_format: None,
             initial_offset: 0,
             initial_crc: None,
+            commit_watch: None,
+            quorum_commit_watch: None,
             commit: None,
             cache: None,
         }
@@ -365,6 +371,42 @@ impl LogBuilder {
         self
     }
 
+    /// The applied offset: how far the application's state machine has
+    /// applied the log, which the application sets as it goes. Default
+    /// none.
+    ///
+    /// It is the trim limit: [`Log::trim`](crate::Log::trim) never removes
+    /// an entry past it. Set it to what is applied, never to the quorum
+    /// offset, so the log never lets go of an entry the application does
+    /// not hold yet; it is always at or below the
+    /// [`quorum_commit_watch`](LogBuilder::quorum_commit_watch).
+    ///
+    /// Opening fails with [`Error::InvalidOption`] when another open log,
+    /// or this one's quorum watch, holds `watch`.
+    pub fn commit_watch(mut self, watch: &CommitWatch) -> LogBuilder {
+        self.options.commit_watch = Some(watch.clone());
+        self
+    }
+
+    /// The quorum commit offset: how far a quorum has committed the log,
+    /// which the application sets as it learns it. Default none.
+    ///
+    /// It is the barrier: entries at or below it are committed and never
+    /// lost. [`open`](LogBuilder::open) reads it once, without waiting,
+    /// when it recovers the last segment: a damaged tail that starts past
+    /// it is a write a crash cut short, which open discards (and zeroes);
+    /// damage at or below it fails the open with [`Error::Corrupt`]. Without
+    /// a quorum watch any damaged tail fails the open. A
+    /// [`truncate`](crate::Log::truncate) to a head at or below it fails
+    /// with [`Error::BelowCommit`].
+    ///
+    /// Opening fails with [`Error::InvalidOption`] when another open log,
+    /// or this one's applied watch, holds `watch`.
+    pub fn quorum_commit_watch(mut self, watch: &CommitWatch) -> LogBuilder {
+        self.options.quorum_commit_watch = Some(watch.clone());
+        self
+    }
+
     /// The application's [`Commit`]: how far it has committed the log, and
     /// what it does before committed entries are trimmed. Default none.
     ///
@@ -372,12 +414,6 @@ impl LogBuilder {
     /// deletes the sealed segments whose entries are all at or below the
     /// commit offset, after [`Commit::before_trim`] succeeds (see
     /// [`Commit`]). Without one, only [`Log::trim`] trims.
-    ///
-    /// The commit offset is also asked once when the V1 segment being
-    /// written is recovered: a damaged record there whose offset is past the
-    /// commit offset is discarded with everything after it; without a
-    /// `Commit`, or at or below the commit offset, it fails the open with
-    /// [`Error::Corrupt`]. V2 discards a damaged tail in any case.
     pub fn commit<C: Commit + 'static>(mut self, commit: C) -> LogBuilder {
         self.options.commit = Some(CommitSource::new(commit));
         self
@@ -389,9 +425,11 @@ impl LogBuilder {
     /// # Errors
     ///
     /// - [`Error::NoRuntime`] outside a compio runtime.
-    /// - [`Error::InvalidOption`] for settings that can't work.
-    /// - [`Error::Corrupt`] when the data is damaged other than at its tail
-    ///   (in V1, see [`commit`](LogBuilder::commit)).
+    /// - [`Error::InvalidOption`] for settings that can't work, or a watch
+    ///   another log holds.
+    /// - [`Error::Corrupt`] when the data is damaged other than in a tail
+    ///   past the quorum commit offset (see
+    ///   [`quorum_commit_watch`](LogBuilder::quorum_commit_watch)).
     /// - [`Error::UnsupportedFormat`] for a segment of the format before V1
     ///   after a newer one.
     /// - [`Error::Io`] when the file system fails.

@@ -16,7 +16,7 @@ use crate::log::Log;
 use crate::log::recover::{
     Recovered, SealedError, load_sealed_v0, load_sealed_v1, recover_v1, recover_v2,
 };
-use crate::log::{Format, Options, Recovery, remove_leftovers};
+use crate::log::{Format, Options, Recovery, Watches, remove_leftovers};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
 use crate::state::{SegmentInfo, Shared, State, Status};
@@ -44,6 +44,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     }
     options.validate()?;
     let mut options = options;
+    // Held from here on, and let go of if opening fails.
+    let watches = Watches::hold(&mut options)?;
+    let barrier = watches.barrier();
     let meter = Meter::new(&dir, &options);
     let metrics = LogMetrics::new(&meter, options.cache_limit());
     let started = metrics.recovery_duration.start();
@@ -133,7 +136,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
 
     let mut segments = BTreeMap::new();
     let mut tail = if let Some(last) = listing.v2.last() {
-        recover_v2(&dir, *last, true, &options, direct, &metrics).await?
+        recover_v2(&dir, *last, Some(barrier), &options, direct, &metrics).await?
     } else if created {
         let seed = options.initial_crc.unwrap_or(0);
         create_tail(
@@ -183,7 +186,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             }
         }
         match listing.v1.pop() {
-            Some(last) => recover_v1(&dir, last, seed, true, &options, direct, &metrics).await?,
+            Some(last) => {
+                recover_v1(&dir, last, seed, Some(barrier), &options, direct, &metrics).await?
+            }
             None => {
                 let last = listing.v0.pop().expect("a segment before V1");
                 seal_v0_tail(&dir, last, &mut segments, &options, direct, &metrics).await?
@@ -315,6 +320,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         cache: RefCell::new(cache),
         metrics,
         recovery,
+        watches: RefCell::new(Some(watches)),
         head: Rc::new(Signal::new()),
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
@@ -358,13 +364,13 @@ async fn migrate(
         info.active = false;
         segments.insert(base, info);
         drop(segment);
-        return recover_v2(dir, head, false, options, direct, metrics).await;
+        return recover_v2(dir, head, None, options, direct, metrics).await;
     }
     // The V2 segment is made, its name durable, before the empty V1 one
     // goes: a crash in between leaves both at the same base, and the next
     // open removes the V1 one. The other way round, a crash could leave no
     // segment at all, and the log would forget its head.
-    let v2 = recover_v2(dir, head, false, options, direct, metrics).await?;
+    let v2 = recover_v2(dir, head, None, options, direct, metrics).await?;
     // Its reader shares the file; dropping both closes it.
     drop(info);
     drop(segment);
@@ -432,8 +438,8 @@ async fn create_tail(
     metrics: &LogMetrics,
 ) -> Result<Recovered, Error> {
     match options.format {
-        Format::V1 => recover_v1(dir, base, seed, false, options, direct, metrics).await,
-        Format::V2 => recover_v2(dir, base, false, options, direct, metrics).await,
+        Format::V1 => recover_v1(dir, base, seed, None, options, direct, metrics).await,
+        Format::V2 => recover_v2(dir, base, None, options, direct, metrics).await,
     }
 }
 

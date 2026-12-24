@@ -37,6 +37,26 @@ impl Recovered {
     }
 }
 
+/// What recovery may discard of the last segment: with a quorum watch, a
+/// damaged tail that starts past the quorum commit offset, read once when
+/// the log opens. Without one, nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Barrier(Option<Option<u64>>);
+
+impl Barrier {
+    /// The barrier of a quorum commit offset, `None` when nothing is
+    /// committed.
+    pub(crate) fn at(quorum: Option<u64>) -> Barrier {
+        Barrier(Some(quorum))
+    }
+
+    /// Whether a damaged tail starting at the entry with `offset` may go.
+    pub(crate) fn may_discard(self, offset: u64) -> bool {
+        self.0
+            .is_some_and(|quorum| quorum.is_none_or(|quorum| offset > quorum))
+    }
+}
+
 /// A sealed V1 segment, its index read or rebuilt.
 pub(crate) struct SealedV1 {
     pub(crate) info: SegmentInfo,
@@ -190,14 +210,15 @@ fn position_bytes(base: u64, position: u64) -> Result<[u8; 4], Error> {
         })
 }
 
-/// Opens (or, without `exists`, creates) the V1 segment with `base` to
-/// write it: removes its stale index, scans it to where its data ends, the
-/// chain starting from `seed`, and zeroes a discarded damaged tail.
+/// Opens the V1 segment with `base` to write it, recovering it past
+/// `barrier` (or, with `existing` `None`, creates it): removes its stale
+/// index, scans it to where its data ends, the chain starting from `seed`,
+/// and zeroes a discarded damaged tail.
 pub(crate) async fn recover_v1(
     dir: &Path,
     base: u64,
     seed: u32,
-    exists: bool,
+    existing: Option<Barrier>,
     options: &Options,
     direct: bool,
     metrics: &LogMetrics,
@@ -205,7 +226,7 @@ pub(crate) async fn recover_v1(
     let path = Format::V1.segment_path(dir, base);
     let size = options.segment_size;
     let len = Format::V1.file_len(size);
-    let mut segment = if exists {
+    let mut segment = if existing.is_some() {
         remove_file_if_exists(&v1_index_path(dir, base)).await?;
         AnySegment::open(&path, base, len, direct, options.sync).await?
     } else {
@@ -220,7 +241,7 @@ pub(crate) async fn recover_v1(
     let mut end = 0;
     let mut dropped = 0;
     let mut kept = VecDeque::new();
-    if exists {
+    if let Some(barrier) = existing {
         let keep = options.warm_chunks();
         let mut scanner = V1Scanner::new(segment.reader(), options.chunk_size, size, 0, base, keep);
         loop {
@@ -237,15 +258,7 @@ pub(crate) async fn recover_v1(
                 }
                 V1Scan::End => break,
                 V1Scan::Bad => {
-                    let offset = scanner.offset();
-                    let discard = match &options.commit {
-                        Some(commit) => commit
-                            .offset()
-                            .await
-                            .is_none_or(|committed| offset > committed),
-                        None => false,
-                    };
-                    if !discard {
+                    if !barrier.may_discard(scanner.offset()) {
                         return Err(Error::Corrupt {
                             segment: base,
                             position: scanner.position(),
@@ -286,19 +299,20 @@ pub(crate) async fn recover_v1(
     })
 }
 
-/// Opens (or, without `exists`, creates) the V2 segment with `base` to
-/// write it, and scans it to where its data ends.
+/// Opens the V2 segment with `base` to write it, recovering it past
+/// `barrier` (or, with `existing` `None`, creates it): scans it to where
+/// its data ends, and zeroes a discarded damaged tail.
 pub(crate) async fn recover_v2(
     dir: &Path,
     base: u64,
-    exists: bool,
+    existing: Option<Barrier>,
     options: &Options,
     direct: bool,
     metrics: &LogMetrics,
 ) -> Result<Recovered, Error> {
     let path = Format::V2.segment_path(dir, base);
     let size = options.segment_size;
-    let mut segment = if exists {
+    let mut segment = if existing.is_some() {
         AnySegment::open(&path, base, size, direct, options.sync).await?
     } else {
         AnySegment::create(dir, &path, base, size, direct, options.sync, None).await?
@@ -309,7 +323,8 @@ pub(crate) async fn recover_v2(
     let mut last_offset = None;
     let mut kept = VecDeque::new();
     let mut end = (0, IndexPoint::start(base).crc);
-    if exists {
+    let mut dropped = 0;
+    if let Some(barrier) = existing {
         let keep = options.warm_chunks();
         let mut scanner = Scanner::new(
             segment.reader(),
@@ -342,6 +357,19 @@ pub(crate) async fn recover_v2(
         kept = scanner.take_kept();
         let (reads, bytes) = scanner.reads();
         metrics.disk_read(reads, bytes);
+        if scanner.damaged() {
+            if !barrier.may_discard(expected) {
+                return Err(Error::Corrupt {
+                    segment: base,
+                    position: end.0,
+                });
+            }
+            // The damaged write could read as entries again once the same
+            // bytes are written there: zero it.
+            let zeros = usize::try_from(size - end.0).expect("a segment fits in memory");
+            segment.truncate(end.0, zeros, last_offset).await?;
+            dropped = size - end.0;
+        }
     }
     segment.restore(end.0, last_offset).await?;
     info.written = end.0;
@@ -349,7 +377,7 @@ pub(crate) async fn recover_v2(
         segment,
         info,
         last_offset,
-        dropped: 0,
+        dropped,
         kept,
         resume: Resume {
             format: Format::V2,

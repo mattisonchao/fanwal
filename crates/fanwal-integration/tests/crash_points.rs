@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use compio_sim::fs::{CrashPoint, Disk, DiskOp, OpFilter};
-use fanwal::{Commit, Error, Format, Log, LogBuilder};
+use fanwal::{CommitWatch, Error, Format, Log, LogBuilder};
 
 use common::{Settings, append_all, check_range};
 
@@ -30,21 +30,10 @@ enum Op {
     Append(u64),
 }
 
-/// A commit offset that only matters when a V1 log is opened (a damaged
-/// record past it is a write the crash cut short); its `before_trim`
-/// refuses, so the log never trims itself here.
+/// The quorum commit offset a log is opened with: what must be there
+/// after a fault. A damaged tail past it is a write the fault cut short.
 #[derive(Clone)]
 struct Acked(Rc<Cell<Option<u64>>>);
-
-impl Commit for Acked {
-    async fn commit_offset(&self) -> Option<u64> {
-        self.0.get()
-    }
-
-    async fn before_trim(&self, _offset: u64) -> io::Result<()> {
-        Err(io::Error::other("no automatic trims in this test"))
-    }
-}
 
 fn builder(settings: &Settings, dir: &Path, format: Format, acked: &Acked) -> LogBuilder {
     let builder = settings.builder(dir);
@@ -53,7 +42,10 @@ fn builder(settings: &Settings, dir: &Path, format: Format, acked: &Acked) -> Lo
     } else {
         builder.recycle_segments(0)
     };
-    builder.format(format).sync(true).commit(acked.clone())
+    builder
+        .format(format)
+        .sync(true)
+        .quorum_commit_watch(&CommitWatch::new(acked.0.get()))
 }
 
 /// A log in `dir` holding `[0, entries)`, durable.
@@ -219,6 +211,11 @@ async fn sweep(
             if let Op::Append(_) = op {
                 // The appends the run saw acknowledged: at least none.
                 acked.0.set(head.checked_sub(1));
+            }
+            if let Op::Truncate(at) = op {
+                // A truncate never cuts committed entries: the quorum is
+                // below its new head.
+                acked.0.set(acked.0.get().min(at.checked_sub(1)));
             }
             let log = builder(&settings, &dir, format, &acked)
                 .open()
@@ -387,7 +384,8 @@ async fn a_power_cut_in_truncate_keeps_the_entries_below_the_new_head() {
         .expect("opens");
     // One batch of ten entries; the truncate keeps its first five.
     append_all(&log, 0..10).await;
-    acked.0.set(Some(9));
+    // Committed: the entries the truncate keeps.
+    acked.0.set(Some(4));
     let disk = Disk::current();
     disk.crash_at(
         1,

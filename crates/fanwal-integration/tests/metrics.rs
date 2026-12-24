@@ -43,7 +43,7 @@ const DIR: &str = "/wal";
 const MEMORY: usize = 16 * CHUNK;
 
 /// The values of `error.type`.
-const ERROR_TYPES: [&str; 10] = [
+const ERROR_TYPES: [&str; 12] = [
     "trimmed",
     "out_of_range",
     "entry_too_large",
@@ -54,6 +54,8 @@ const ERROR_TYPES: [&str; 10] = [
     "corrupt",
     "io",
     "unsupported_format",
+    "below_commit",
+    "disk_full",
 ];
 
 /// The `ManualReader` the provider collects through, which the tests keep a

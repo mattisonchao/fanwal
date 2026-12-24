@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::path::Path;
@@ -16,7 +16,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
 
-use fanwal::{Cursor, Entry, Error, Format, Log};
+use fanwal::{CommitWatch, Cursor, Entry, Error, Format, Log, LogBuilder};
 
 use common::{Settings, SimCommit, pause};
 
@@ -261,6 +261,91 @@ async fn check_all(log: &Log, model: &Model) {
     }
 }
 
+/// The commit offsets a test moves: the applied one, which the automatic
+/// trims go up to, and the quorum one, at or above it; and the watches the
+/// log reads them from, when the test gives it some.
+struct Commits {
+    /// The log gets a quorum watch.
+    quorum_watch: bool,
+    /// The log gets an applied watch too.
+    applied_watch: bool,
+    applied: Rc<Cell<Option<u64>>>,
+    quorum: Cell<Option<u64>>,
+    /// The watches of the log made last: applied, then quorum.
+    watches: RefCell<(CommitWatch, CommitWatch)>,
+}
+
+impl Commits {
+    /// No watch, a quorum watch, or both, and the offsets they start at.
+    fn draw(applied: Option<u64>, quorum: Option<u64>) -> Commits {
+        let quorum_watch = compio_sim::rand::chance(0.7);
+        Commits {
+            quorum_watch,
+            applied_watch: quorum_watch && compio_sim::rand::chance(0.7),
+            applied: Rc::new(Cell::new(applied)),
+            quorum: Cell::new(quorum),
+            watches: RefCell::new((CommitWatch::new(applied), CommitWatch::new(quorum))),
+        }
+    }
+
+    /// Gives `builder` the watches the test uses.
+    fn give(&self, mut builder: LogBuilder) -> LogBuilder {
+        let watches = self.watches.borrow();
+        if self.applied_watch {
+            builder = builder.commit_watch(&watches.0);
+        }
+        if self.quorum_watch {
+            builder = builder.quorum_commit_watch(&watches.1);
+        }
+        builder
+    }
+
+    /// The quorum offset the log holds to, if it has a quorum watch.
+    fn barrier(&self) -> Option<u64> {
+        self.quorum.get().filter(|_| self.quorum_watch)
+    }
+
+    /// The applied offset, which the commit offset is too.
+    fn applied(&self) -> Option<u64> {
+        self.applied.get()
+    }
+
+    /// Moves both offsets forward inside `[first, head)`, the applied one
+    /// at or below the quorum one.
+    fn advance(&self, first: u64, head: u64) {
+        if first >= head {
+            return;
+        }
+        let quorum = compio_sim::rand::range(first..head).max(self.quorum.get().unwrap_or(0));
+        let applied =
+            compio_sim::rand::range(first..quorum + 1).max(self.applied.get().unwrap_or(0));
+        self.quorum.set(Some(quorum));
+        self.applied.set(Some(applied));
+        let watches = self.watches.borrow();
+        watches.1.set(quorum);
+        watches.0.set(applied);
+    }
+
+    /// After a truncate to `head`: without a quorum watch, the offsets may
+    /// have been cut, and go back below it.
+    fn truncated(&self, head: u64) {
+        if !self.quorum_watch {
+            self.applied
+                .set(self.applied.get().filter(|&applied| applied < head));
+            self.quorum
+                .set(self.quorum.get().filter(|&quorum| quorum < head));
+        }
+    }
+
+    /// New watches at `applied` and `quorum`, for a log made again, or
+    /// opened after a crash.
+    fn renew(&self, applied: Option<u64>, quorum: Option<u64>) {
+        self.applied.set(applied);
+        self.quorum.set(quorum);
+        *self.watches.borrow_mut() = (CommitWatch::new(applied), CommitWatch::new(quorum));
+    }
+}
+
 /// The formats the log is opened with.
 #[derive(Clone, Copy, Debug)]
 enum Formats {
@@ -294,11 +379,13 @@ async fn random_operations_match_a_model() {
     let settings = Settings::draw();
     let formats = Formats::draw();
     let auto_trim = compio_sim::rand::chance(0.5);
-    // The commit offset the automatic trims go up to, moved by the test.
-    let committed: Rc<Cell<Option<u64>>> = Rc::default();
+    let commits = Commits::draw(None, None);
+    // The commit offset the automatic trims go up to: the applied one.
+    let committed = commits.applied.clone();
     // `initial` makes a new log at an offset, with a V1 seed.
     let open = |opening: u32, initial: Option<(u64, u32)>| {
-        let mut builder = settings.builder(Path::new(DIR)).format(formats.at(opening));
+        let mut builder =
+            commits.give(settings.builder(Path::new(DIR)).format(formats.at(opening)));
         if let Some((offset, crc)) = initial {
             builder = builder.initial_offset(offset).initial_crc(crc);
         }
@@ -336,8 +423,7 @@ async fn random_operations_match_a_model() {
                     assert_eq!(got.offset, offset, "appends get offsets in call order");
                 }
                 if compio_sim::rand::chance(0.3) {
-                    let commit = compio_sim::rand::range(model.first..model.head);
-                    committed.set(Some(commit.max(committed.get().unwrap_or(0))));
+                    commits.advance(model.first, model.head);
                 }
             }
             // A new cursor reads a stretch.
@@ -371,7 +457,13 @@ async fn random_operations_match_a_model() {
                     .await
                     .unwrap_or_else(|error| panic!("trim({before}): {error:?}"));
                 let first = log.first_offset();
-                let limit = before.max(committed.get().map_or(0, |committed| committed + 1));
+                let applied = commits.applied().map_or(model.first, |applied| applied + 1);
+                // An applied watch caps a trim; an automatic one may go as far.
+                let limit = if commits.applied_watch {
+                    applied
+                } else {
+                    before.max(applied)
+                };
                 assert!(
                     first <= limit.max(model.first),
                     "trim({before}) moved the first offset {} to {first}",
@@ -383,8 +475,13 @@ async fn random_operations_match_a_model() {
             // A truncate, sometimes past the head.
             76..84 => {
                 let head = compio_sim::rand::range(model.first.saturating_sub(3)..model.head + 2);
+                let barrier = commits.barrier().filter(|&quorum| head <= quorum);
                 match log.truncate(head).await {
+                    Err(Error::BelowCommit { commit }) => {
+                        assert_eq!(Some(commit), barrier, "truncate({head}) refused");
+                    }
                     Ok(()) => {
+                        assert_eq!(barrier, None, "truncate({head}) cut committed entries");
                         assert!(
                             head <= model.head,
                             "truncate({head}) past the head {}",
@@ -398,7 +495,7 @@ async fn random_operations_match_a_model() {
                     }
                     Err(other) => panic!("truncate({head}): {other:?}"),
                 }
-                committed.set(committed.get().filter(|&committed| committed < model.head));
+                commits.truncated(model.head);
                 assert_eq!(
                     log.first_offset(),
                     model.first,
@@ -412,6 +509,8 @@ async fn random_operations_match_a_model() {
                 let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
                 let checksum = u32::try_from(compio_sim::rand::below(1 << 32)).expect("32 bits");
                 log.delete().await.expect("deletes");
+                // The new log gets new watches.
+                commits.renew(None, None);
                 for cursor in &mut held.cursors {
                     match cursor.next().await {
                         Ok(None) | Err(Error::Closed) => {}
@@ -427,7 +526,6 @@ async fn random_operations_match_a_model() {
                     .await
                     .expect("opens anew");
                 model.reset(head);
-                committed.set(None);
                 assert_eq!(
                     (log.first_offset(), log.head()),
                     (head, head),
@@ -601,7 +699,7 @@ fn reconcile(
 /// killed, recording each before it starts.
 async fn crash_life(
     world: Rc<std::cell::RefCell<World>>,
-    committed: Rc<Cell<Option<u64>>>,
+    commits: Rc<Commits>,
     settings: Settings,
     formats: Formats,
     sync: bool,
@@ -612,11 +710,14 @@ async fn crash_life(
         world.booted
     };
     let disk = compio_sim::fs::Disk::current();
+    let committed = commits.applied.clone();
+    // This process's watches, at what the last one set.
+    commits.renew(commits.applied(), commits.quorum.get());
     // A log made at `initial` when the directory holds none.
     let open = |initial: u64| {
         let commit = committed.clone();
-        settings
-            .builder(Path::new(DIR))
+        commits
+            .give(settings.builder(Path::new(DIR)))
             .format(formats.at(boot - 1))
             .sync(sync)
             .initial_offset(initial)
@@ -653,11 +754,15 @@ async fn crash_life(
     if !read_checked(&log, &model, &disk).await {
         return std::future::pending().await;
     }
-    committed.set(
-        committed
-            .get()
-            .filter(|&committed| committed < model.head && committed >= model.first),
-    );
+    if let Some(quorum) = commits.barrier() {
+        assert!(
+            quorum < model.head,
+            "boot {boot}: the log keeps what the quorum {quorum} committed, head {}",
+            model.head
+        );
+    } else {
+        commits.truncated(model.head);
+    }
     {
         let mut world = world.borrow_mut();
         world.pending = Pending::None;
@@ -719,8 +824,7 @@ async fn crash_life(
                     model.push(bytes);
                 }
                 if compio_sim::rand::chance(0.5) {
-                    let commit = compio_sim::rand::range(model.first..model.head);
-                    committed.set(Some(commit.max(committed.get().unwrap_or(0))));
+                    commits.advance(model.first, model.head);
                 }
             }
             60..70 => {
@@ -731,19 +835,25 @@ async fn crash_life(
                 model.trim_to(first);
             }
             70..78 => {
-                let head = compio_sim::rand::range(model.first.saturating_sub(3)..model.head + 1);
+                // Never at or below the quorum offset, which it refuses.
+                let low = commits
+                    .barrier()
+                    .map_or(model.first.saturating_sub(3), |quorum| quorum + 1);
+                let head = compio_sim::rand::range(low..model.head + 1);
                 set(&model, Pending::Truncate(head));
                 settle!(log.truncate(head).await);
                 model.truncate(head);
-                committed.set(committed.get().filter(|&committed| committed < model.head));
+                commits.truncated(model.head);
             }
             78..82 => {
                 let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
+                // The new log gets new watches, from before the delete: once
+                // it starts, a crash may leave the new log.
+                commits.renew(None, None);
                 set(&model, Pending::Recreate(head));
                 settle!(log.clone().delete().await);
                 log = settle!(open(head).await);
                 model.reset(head);
-                committed.set(None);
             }
             82..90 => {
                 let from = compio_sim::rand::range(model.first..model.head + 1);
@@ -805,12 +915,12 @@ async fn crash_against_model(fault: Fault) {
     let formats = Formats::draw();
     let sync = !matches!(fault, Fault::Kill) || compio_sim::rand::chance(0.5);
     let world = Rc::new(std::cell::RefCell::new(World::default()));
-    let committed: Rc<Cell<Option<u64>>> = Rc::default();
+    let commits = Rc::new(Commits::draw(None, None));
     let host = compio_sim::machine::add("log", compio_sim::machine::add_datacenter());
     let process = {
-        let (world, committed) = (world.clone(), committed.clone());
+        let (world, commits) = (world.clone(), commits.clone());
         compio_sim::process::spawn_on(host, "log", move || {
-            crash_life(world.clone(), committed.clone(), settings, formats, sync)
+            crash_life(world.clone(), commits.clone(), settings, formats, sync)
         })
     };
     let disk = compio_sim::fs::Disk::from_machine(host);

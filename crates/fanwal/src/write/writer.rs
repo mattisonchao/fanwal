@@ -190,6 +190,9 @@ impl Writer {
                 shared.cache.borrow_mut().clear();
                 shared.metrics.closed();
                 shared.head.notify();
+                // The application's watches are free for another log.
+                let watches = shared.watches.borrow_mut().take();
+                drop(watches);
                 if delete {
                     // Whatever the last write did, the log is not wanted.
                     shared.state.borrow_mut().deleting = true;
@@ -235,6 +238,10 @@ impl Writer {
                 let result = match result {
                     Some(result) => result,
                     None => {
+                        // No further than the applied offset.
+                        let before = shared
+                            .trim_limit()
+                            .map_or(before, |limit| before.min(limit));
                         let result = self.trim(shared, before).await;
                         shared.files_changed();
                         if result.is_ok() {
@@ -928,6 +935,10 @@ impl Writer {
 
     async fn rewind(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
         self.flush(shared).await?;
+        // Checked again here: the quorum may have moved since the call.
+        if let Some(commit) = shared.quorum().filter(|commit| new_head <= *commit) {
+            return Err(Error::BelowCommit { commit });
+        }
         let (head, first) = {
             let state = shared.state.borrow();
             (state.head, state.first_offset)

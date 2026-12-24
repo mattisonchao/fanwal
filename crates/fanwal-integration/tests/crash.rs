@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use compio_sim::process;
-use fanwal::Format;
+use fanwal::{CommitWatch, Format};
 
 use common::{Appender, Settings, SimCommit, check_range, pause};
 
@@ -46,13 +46,16 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
         Formats::V1ToV2(_) => Format::V2,
     };
     // A damaged record past the last acknowledged entry is a write the
-    // crash cut short: V1 discards it only past the commit offset. The log
-    // also trims itself up to it, with a hook that is slow and sometimes
+    // crash cut short: the log discards it only past the quorum commit
+    // offset, the last acknowledged one here. The log also trims itself up
+    // to it, with a hook that is slow and sometimes
     // fails, so crashes land in the middle of automatic trims.
     let committed = seen.clone();
+    let quorum = CommitWatch::new(seen.acked.get());
     let log = settings
         .builder(Path::new("/wal"))
         .format(format)
+        .quorum_commit_watch(&quorum)
         .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
         .open()
         .await
@@ -72,12 +75,14 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
     for _ in 0..tasks {
         let appender = appender.clone();
         let seen = seen.clone();
+        let quorum = quorum.clone();
         compio::runtime::spawn(async move {
             loop {
                 let offset = appender.append().await.expect("appends succeed").offset;
                 if seen.acked.get().is_none_or(|acked| offset > acked) {
                     seen.acked.set(Some(offset));
                 }
+                quorum.set(offset);
                 pause(5).await;
             }
         })

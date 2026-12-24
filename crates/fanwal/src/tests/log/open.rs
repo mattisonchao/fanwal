@@ -7,9 +7,10 @@ use fanwal_codec::v0;
 use fanwal_codec::v1::Step as V1Step;
 
 use super::*;
+use crate::log::CommitWatch;
 use crate::testing::{
-    CHUNK, SEGMENT, TestCommit, append_all, builder, entry, file_names, read_all, shared, temp_dir,
-    v1_builder, v1_path, v2_path,
+    CHUNK, SEGMENT, append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
+    v1_path, v2_path,
 };
 
 /// The bases of the log's segments, with whether each is V1 and active.
@@ -620,30 +621,27 @@ async fn an_empty_v1_segment_left_beside_the_v2_one_is_removed() {
 }
 
 #[compio::test]
-async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
+async fn a_damaged_v1_tail_past_the_quorum_is_discarded() {
     let dir = temp_dir();
     let log = v1_builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
     drop(log);
-    let commit = TestCommit::new(dir.path());
-    commit.commit(3);
+    let quorum = CommitWatch::new(Some(3));
     let log = v1_builder(dir.path())
-        .commit(commit.clone())
+        .quorum_commit_watch(&quorum)
         .open()
         .await
         .expect("reopens");
-    assert_eq!(commit.asked(), 0, "a clean tail needs no answer");
     assert_eq!(shared(&log).recovery.dropped_bytes, 0, "nothing dropped");
     drop(log);
 
     let dir = temp_dir();
     damaged_v1_tail(dir.path()).await;
     let log = v1_builder(dir.path())
-        .commit(commit.clone())
+        .quorum_commit_watch(&quorum)
         .open()
         .await
-        .expect("a damaged record past the commit offset is discarded");
-    assert_eq!(commit.asked(), 1, "asked once, at the damaged record");
+        .expect("a damaged record past the quorum offset is discarded");
     assert_eq!(log.head(), 9, "the damaged record and after are gone");
     let recovery = shared(&log).recovery;
     assert!(
@@ -657,47 +655,119 @@ async fn the_commit_offset_is_asked_once_for_a_v1_tail() {
     );
 }
 
-#[compio::test]
-async fn a_damaged_v1_tail_at_or_below_the_commit_offset_fails_the_open() {
-    let dir = temp_dir();
-    damaged_v1_tail(dir.path()).await;
-    let opened = v1_builder(dir.path()).open().await;
-    assert!(
-        matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
-        "without a commit offset nothing may be discarded: {opened:?}"
-    );
-    let commit = TestCommit::new(dir.path());
-    for committed in [9, 10] {
-        commit.commit(committed);
-        let opened = v1_builder(dir.path()).commit(commit.clone()).open().await;
-        assert!(
-            matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
-            "record 9 is committed at {committed}: {opened:?}"
-        );
-    }
-    commit.commit(None);
-    let log = v1_builder(dir.path())
-        .commit(commit)
-        .open()
-        .await
-        .expect("with nothing committed the tail goes");
-    assert_eq!(log.head(), 9, "up to the damaged record");
+/// Writes 0..10 to a new V2 log in `dir`, 9 alone in the last record,
+/// drops it, and damages that record.
+async fn damaged_v2_tail(dir: &Path) {
+    let log = builder(dir).open().await.expect("opens");
+    append_all(&log, 0..9).await;
+    append_all(&log, 9..10).await;
+    let written = shared(&log).state.borrow().segments[&0].written;
+    drop(log);
+    let path = v2_path(dir, 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let at = usize::try_from(written - 2).expect("small");
+    bytes[at] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("writes");
 }
 
 #[compio::test]
-async fn a_v2_tail_is_recovered_without_asking() {
-    let dir = temp_dir();
-    let log = builder(dir.path()).open().await.expect("opens");
-    append_all(&log, 0..10).await;
-    drop(log);
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
+async fn a_damaged_tail_at_or_below_the_quorum_fails_the_open_in_both_formats() {
+    for format in [Format::V1, Format::V2] {
+        let dir = temp_dir();
+        let make = || match format {
+            Format::V1 => v1_builder(dir.path()),
+            Format::V2 => builder(dir.path()),
+        };
+        match format {
+            Format::V1 => damaged_v1_tail(dir.path()).await,
+            Format::V2 => damaged_v2_tail(dir.path()).await,
+        }
+        let opened = make().open().await;
+        assert!(
+            matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
+            "{format:?}: without a quorum watch nothing may be discarded: {opened:?}"
+        );
+        for committed in [9, 10] {
+            let quorum = CommitWatch::new(Some(committed));
+            let opened = make().quorum_commit_watch(&quorum).open().await;
+            assert!(
+                matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
+                "{format:?}: record 9 is committed at {committed}: {opened:?}"
+            );
+        }
+        let quorum = CommitWatch::new(None);
+        let log = make()
+            .quorum_commit_watch(&quorum)
+            .open()
+            .await
+            .expect("with nothing committed the tail goes");
+        assert_eq!(log.head(), 9, "{format:?}: up to the damaged record");
+        log.close().await.expect("closes");
+        let log = make().open().await.expect("zeroed: a clean tail now");
+        assert_eq!(log.head(), 9, "{format:?}: it stays gone");
+        append_all(&log, 9..12).await;
+        read_all(&log, 0, 12).await;
+    }
+}
+
+#[compio::test]
+async fn a_watch_belongs_to_one_log_at_a_time() {
+    let watch = CommitWatch::default();
+    let first = temp_dir();
+    let log = builder(first.path())
+        .commit_watch(&watch)
         .open()
         .await
-        .expect("reopens");
-    assert_eq!(log.head(), 10, "every entry");
-    assert_eq!(commit.asked(), 0, "V2 never asks for the commit offset");
+        .expect("opens");
+    let second = temp_dir();
+    for (case, builder) in [
+        ("as applied", builder(second.path()).commit_watch(&watch)),
+        (
+            "as quorum",
+            builder(second.path()).quorum_commit_watch(&watch),
+        ),
+    ] {
+        let opened = builder.open().await;
+        assert!(
+            matches!(opened, Err(Error::InvalidOption { .. })),
+            "{case}: held by the first log: {:?}",
+            opened.map(|_| ())
+        );
+    }
+    log.close().await.expect("closes");
+    let log = builder(second.path())
+        .quorum_commit_watch(&watch)
+        .open()
+        .await
+        .expect("free once the first log closed");
+    log.delete().await.expect("deletes");
+    let log = builder(first.path())
+        .commit_watch(&watch)
+        .open()
+        .await
+        .expect("free once the second log was deleted");
+    drop(log);
+    let opened = builder(second.path())
+        .commit_watch(&watch)
+        .quorum_commit_watch(&watch)
+        .open()
+        .await;
+    assert!(
+        matches!(
+            opened,
+            Err(Error::InvalidOption {
+                name: "quorum_commit_watch",
+                ..
+            })
+        ),
+        "free once the last handle dropped, but not both watches of a log: {:?}",
+        opened.map(|_| ())
+    );
+    builder(second.path())
+        .commit_watch(&watch)
+        .open()
+        .await
+        .expect("a failed open lets go of it");
 }
 
 #[compio::test]
@@ -824,11 +894,10 @@ async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
     bytes[at + v1::HEADER_SIZE] ^= 0xff;
     std::fs::write(&path, &bytes).expect("writes");
 
-    let commit = TestCommit::new(dir.path());
-    commit.commit(None);
+    let quorum = CommitWatch::new(None);
     let log = v1_builder(dir.path())
         .memory_limit(2 * CHUNK)
-        .commit(commit)
+        .quorum_commit_watch(&quorum)
         .open()
         .await
         .expect("the damaged tail is discarded");

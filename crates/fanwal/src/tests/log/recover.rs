@@ -198,7 +198,7 @@ async fn a_new_v2_segment_starts_empty_at_its_base() {
     let dir = temp_dir();
     let options = options(Format::V2);
     let direct = direct(dir.path()).await;
-    let recovered = recover_v2(dir.path(), 77, false, &options, direct, &metrics())
+    let recovered = recover_v2(dir.path(), 77, None, &options, direct, &metrics())
         .await
         .expect("creates the segment");
     assert_eq!(recovered.head(), 77, "the next entry is the base");
@@ -227,9 +227,16 @@ async fn an_existing_v2_segment_is_scanned_to_its_end() {
         ..options(Format::V2)
     };
     let direct = direct(dir.path()).await;
-    let recovered = recover_v2(dir.path(), 0, true, &options, direct, &metrics())
-        .await
-        .expect("recovers");
+    let recovered = recover_v2(
+        dir.path(),
+        0,
+        Some(Barrier::default()),
+        &options,
+        direct,
+        &metrics(),
+    )
+    .await
+    .expect("recovers");
     assert_eq!(recovered.head(), 250, "every entry");
     assert_eq!(
         recovered.info.written, written,
@@ -264,9 +271,17 @@ async fn data_after_the_end_of_a_v1_tail_is_zeroed() {
 
     let options = options(Format::V1);
     let direct = direct(dir.path()).await;
-    let recovered = recover_v1(dir.path(), 0, 0, true, &options, direct, &metrics())
-        .await
-        .expect("recovers");
+    let recovered = recover_v1(
+        dir.path(),
+        0,
+        0,
+        Some(Barrier::default()),
+        &options,
+        direct,
+        &metrics(),
+    )
+    .await
+    .expect("recovers");
     assert_eq!(recovered.head(), 20, "every entry");
     assert_eq!(recovered.info.written, end as u64, "the data ends there");
     drop(recovered);
@@ -287,9 +302,17 @@ async fn a_v1_tail_resumes_its_chain_and_index() {
     let records = records(&bytes);
     let options = options(Format::V1);
     let direct = direct(dir.path()).await;
-    let recovered = recover_v1(dir.path(), 0, 0, true, &options, direct, &metrics())
-        .await
-        .expect("recovers");
+    let recovered = recover_v1(
+        dir.path(),
+        0,
+        0,
+        Some(Barrier::default()),
+        &options,
+        direct,
+        &metrics(),
+    )
+    .await
+    .expect("recovers");
     assert_eq!(
         recovered.resume.chain,
         records.last().expect("a record").1,
@@ -364,7 +387,15 @@ async fn a_v2_batch_out_of_place_or_empty_is_corrupt() {
         write_v2_segment(dir.path(), 10, &batches);
         let direct = direct(dir.path()).await;
         let options = options(Format::V2);
-        let result = recover_v2(dir.path(), 10, true, &options, direct, &metrics()).await;
+        let result = recover_v2(
+            dir.path(),
+            10,
+            Some(Barrier::default()),
+            &options,
+            direct,
+            &metrics(),
+        )
+        .await;
         assert!(
             matches!(result, Err(Error::Corrupt { segment: 10, position }) if position > 0),
             "{case}: the second record is corrupt"
@@ -376,7 +407,7 @@ async fn a_v2_batch_out_of_place_or_empty_is_corrupt() {
     let result = recover_v2(
         dir.path(),
         10,
-        true,
+        Some(Barrier::default()),
         &options(Format::V2),
         direct,
         &metrics(),
@@ -392,4 +423,125 @@ async fn a_v2_batch_out_of_place_or_empty_is_corrupt() {
         ),
         "the first batch starts at the base"
     );
+}
+
+#[test]
+fn a_barrier_lets_go_only_of_what_is_past_the_quorum() {
+    let none = Barrier::default();
+    assert!(!none.may_discard(0), "without a quorum watch, nothing");
+    assert!(!none.may_discard(u64::MAX), "at all");
+    let empty = Barrier::at(None);
+    assert!(empty.may_discard(0), "nothing committed: anything");
+    let at = Barrier::at(Some(10));
+    assert!(!at.may_discard(9), "below the quorum offset");
+    assert!(!at.may_discard(10), "at it");
+    assert!(at.may_discard(11), "past it");
+}
+
+/// Writes `[0, 20)` to a new log in `format` in `dir`, one record each,
+/// drops it, and damages the record of 19, the last. Returns where the
+/// record of 18 ends.
+async fn damaged_tail(dir: &Path, format: Format) -> u64 {
+    let log = match format {
+        Format::V1 => v1_builder(dir),
+        Format::V2 => builder(dir),
+    }
+    .open()
+    .await
+    .expect("opens");
+    append_all(&log, 0..19).await;
+    let end = log.shared().state.borrow().segments[&0].written;
+    append_all(&log, 19..20).await;
+    let written = log.shared().state.borrow().segments[&0].written;
+    drop(log);
+    let path = format.segment_path(dir, 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    // A byte of the last record's entry, past its header.
+    let at = usize::try_from(written - 3).expect("small");
+    bytes[at] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("writes");
+    end
+}
+
+async fn recover(dir: &Path, format: Format, barrier: Barrier) -> Result<Recovered, Error> {
+    let options = options(format);
+    let direct = direct(dir).await;
+    match format {
+        Format::V1 => recover_v1(dir, 0, 0, Some(barrier), &options, direct, &metrics()).await,
+        Format::V2 => recover_v2(dir, 0, Some(barrier), &options, direct, &metrics()).await,
+    }
+}
+
+#[compio::test]
+async fn a_damaged_tail_past_the_quorum_goes_and_one_at_or_below_it_is_corrupt() {
+    for format in [Format::V1, Format::V2] {
+        let dir = temp_dir();
+        let end = damaged_tail(dir.path(), format).await;
+        for (barrier, case) in [
+            (Barrier::default(), "without a quorum watch"),
+            (Barrier::at(Some(19)), "at the quorum offset"),
+            (Barrier::at(Some(30)), "below it"),
+        ] {
+            let result = recover(dir.path(), format, barrier).await;
+            assert!(
+                matches!(result, Err(Error::Corrupt { segment: 0, .. })),
+                "{format:?}, damage {case}: {:?}",
+                result.map(|recovered| recovered.head())
+            );
+        }
+        for barrier in [Barrier::at(Some(18)), Barrier::at(None)] {
+            let dir = temp_dir();
+            let end = damaged_tail(dir.path(), format).await;
+            let recovered = recover(dir.path(), format, barrier)
+                .await
+                .unwrap_or_else(|error| panic!("{format:?}, {barrier:?}: {error:?}"));
+            assert_eq!(recovered.head(), 19, "{format:?}: up to the damage");
+            assert_eq!(recovered.info.written, end, "{format:?}: the data ends");
+            drop(recovered);
+            let bytes = std::fs::read(format.segment_path(dir.path(), 0)).expect("reads");
+            let end = usize::try_from(end).expect("small");
+            assert!(
+                bytes[end..].iter().all(|byte| *byte == 0),
+                "{format:?}: the damaged write is zeroed"
+            );
+        }
+        let recovered = recover(dir.path(), format, Barrier::at(Some(18)))
+            .await
+            .expect("recovers");
+        assert_eq!(
+            recovered.dropped,
+            SEGMENT - end,
+            "{format:?}: what was zeroed is counted"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_v2_record_cut_short_is_damage() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..5).await;
+    let end = log.shared().state.borrow().segments[&0].written;
+    // Records across blocks, of which only the first block reaches the
+    // disk.
+    let big = vec![7; 15 << 10];
+    for _ in 0..3 {
+        log.append(&big).await.expect("appends");
+    }
+    drop(log);
+    let path = Format::V2.segment_path(dir.path(), 0);
+    let mut bytes = std::fs::read(&path).expect("reads");
+    let block = fanwal_codec::BLOCK_SIZE;
+    let cut = (usize::try_from(end).expect("small") / block + 1) * block;
+    bytes[cut..].fill(0);
+    std::fs::write(&path, &bytes).expect("writes");
+    let result = recover(dir.path(), Format::V2, Barrier::default()).await;
+    assert!(
+        matches!(result, Err(Error::Corrupt { segment: 0, .. })),
+        "a record whose last fragments are missing is damage"
+    );
+    let recovered = recover(dir.path(), Format::V2, Barrier::at(Some(4)))
+        .await
+        .expect("past the quorum: it goes");
+    assert!(recovered.head() >= 5, "what was whole stays");
 }

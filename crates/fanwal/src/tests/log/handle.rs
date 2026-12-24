@@ -387,3 +387,45 @@ async fn downgrade_gives_a_weak_handle_to_the_same_log() {
         "the same state"
     );
 }
+
+#[compio::test]
+async fn a_truncate_never_drops_a_committed_entry() {
+    let dir = temp_dir();
+    let quorum = crate::CommitWatch::new(None);
+    let log = builder(dir.path())
+        .quorum_commit_watch(&quorum)
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..10).await;
+    log.truncate(8).await.expect("nothing committed: any head");
+    quorum.set(5);
+    for head in [0, 3, 5] {
+        let truncated = log.truncate(head).await;
+        assert!(
+            matches!(truncated, Err(Error::BelowCommit { commit: 5 })),
+            "{head} is at or below the quorum offset: {truncated:?}"
+        );
+    }
+    assert_eq!(log.head(), 8, "nothing changed");
+    log.truncate(6).await.expect("past the quorum offset");
+    assert_eq!(log.head(), 6, "cut");
+
+    // The quorum moves while the truncate waits for the writer.
+    let mut truncate = pin!(log.truncate(6));
+    let (waker, _) = WakeCount::waker();
+    assert!(
+        truncate
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "queued"
+    );
+    quorum.set(6);
+    assert!(
+        matches!(truncate.await, Err(Error::BelowCommit { commit: 6 })),
+        "the writer checks again"
+    );
+    let next = log.append(b"next").await.expect("the log goes on");
+    assert_eq!(next.offset, 6, "at the head it kept");
+}

@@ -1272,3 +1272,31 @@ async fn a_writer_panic_fails_the_command_it_was_running() {
         "a writer that returned changes nothing when dropped"
     );
 }
+
+#[compio::test]
+async fn a_trim_goes_no_further_than_the_applied_offset() {
+    let dir = temp_dir();
+    let applied = crate::CommitWatch::new(None);
+    let log = builder(dir.path())
+        .commit_watch(&applied)
+        .open()
+        .await
+        .expect("opens");
+    let next = roll_over(&log, 0).await;
+    roll_over(&log, next).await;
+    let all = bases(&log);
+    assert_eq!(all.len(), 3, "two sealed segments: {all:?}");
+    log.trim(u64::MAX).await.expect("trims");
+    assert_eq!(bases(&log), all, "nothing applied: nothing goes");
+    applied.set(all[1] - 2);
+    log.trim(u64::MAX).await.expect("trims");
+    assert_eq!(bases(&log), all, "the first segment is not all applied");
+    applied.set(all[1] - 1);
+    log.trim(u64::MAX).await.expect("trims");
+    assert_eq!(bases(&log), all[1..], "now it is");
+    applied.set(all[2] + 5);
+    log.trim(all[2] - 1).await.expect("trims");
+    assert_eq!(bases(&log), all[1..], "nor further than asked");
+    log.trim(all[2]).await.expect("trims");
+    assert_eq!(bases(&log), all[2..], "the segment being written stays");
+}

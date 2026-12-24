@@ -9,10 +9,10 @@ mod common;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use fanwal::{Error, Format, Log, LogBuilder};
+use fanwal::{CommitWatch, Error, Format, Log, LogBuilder};
 use fanwal_codec::v1;
 
-use common::{CHUNK, Fixed, Settings, exists, file_names, read_file, remove_file, write_file};
+use common::{CHUNK, Settings, exists, file_names, read_file, remove_file, write_file};
 
 const DIR: &str = "/wal";
 
@@ -317,7 +317,7 @@ async fn damaged_tail(settings: &Settings, dir: &Path) -> usize {
 }
 
 #[compio_sim::test]
-async fn v1_bad_tail_without_commit_offset_is_an_error() {
+async fn v1_bad_tail_without_a_quorum_watch_is_an_error() {
     let dir = Path::new(DIR);
     let settings = Settings::draw();
     damaged_tail(&settings, dir).await;
@@ -326,8 +326,12 @@ async fn v1_bad_tail_without_commit_offset_is_an_error() {
         matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
         "a damaged tail with nothing to say it wasn't committed"
     );
-    // At or below the commit offset it is an error too.
-    let opened = builder(&settings, dir).commit(Fixed(Some(9))).open().await;
+    // At or below the quorum commit offset it is an error too.
+    let quorum = CommitWatch::new(Some(9));
+    let opened = builder(&settings, dir)
+        .quorum_commit_watch(&quorum)
+        .open()
+        .await;
     assert!(
         matches!(opened, Err(Error::Corrupt { segment: 0, .. })),
         "a damaged committed record"
@@ -335,12 +339,13 @@ async fn v1_bad_tail_without_commit_offset_is_an_error() {
 }
 
 #[compio_sim::test]
-async fn v1_bad_tail_past_commit_offset_is_discarded_and_zeroed() {
+async fn v1_bad_tail_past_the_quorum_is_discarded_and_zeroed() {
     let dir = Path::new(DIR);
     let settings = Settings::draw();
     let end = damaged_tail(&settings, dir).await;
+    let quorum = CommitWatch::new(Some(8));
     let log = builder(&settings, dir)
-        .commit(Fixed(Some(8)))
+        .quorum_commit_watch(&quorum)
         .open()
         .await
         .expect("opens, discarding the tail");
