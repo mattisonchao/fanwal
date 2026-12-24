@@ -15,11 +15,11 @@ use compio::BufResult;
 use compio::fs::{File, OpenOptions};
 use compio::io::AsyncWriteAtExt;
 use compio_sim::{machine, process};
-use fanwal::{Error, Format};
+use fanwal::{CommitWatch, Error, Format};
 use fanwal_codec::{v0, v1};
 
 use common::{
-    Appender, Settings, SimCommit, append_all, check_range, entry, exists, file_names, pause,
+    Appender, Settings, append_all, check_live, check_range, entry, exists, file_names, pause,
     remove_file, write_file,
 };
 
@@ -261,12 +261,21 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format, truncate: bool
         seen.seeded.set(true);
         seen.acked.set(Some(OLD[2].end - 1));
     }
-    let committed = seen.clone();
+    // Applied and committed by a quorum: what was acknowledged, but
+    // nothing yet in the boot that truncates into it.
+    let committed = if truncate && boot == 1 {
+        None
+    } else {
+        seen.acked.get()
+    };
+    let quorum = CommitWatch::new(committed);
+    let applied = CommitWatch::new(committed);
     let log = settings
         .builder(dir)
         .sync(true)
         .format(format)
-        .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
+        .quorum_commit_watch(&quorum)
+        .commit_watch(&applied)
         .open()
         .await
         .expect("the log opens after a power loss");
@@ -277,7 +286,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format, truncate: bool
             log.head()
         );
     }
-    check_range(&log, log.first_offset(), log.head()).await;
+    check_live(&log).await;
     seen.checked.set(boot);
 
     if truncate && boot == 1 {
@@ -293,9 +302,12 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format, truncate: bool
     for _ in 0..compio_sim::rand::range(1..4) {
         let appender = appender.clone();
         let seen = seen.clone();
+        let (quorum, applied) = (quorum.clone(), applied.clone());
         compio::runtime::spawn(async move {
             loop {
                 let offset = appender.append().await.expect("appends succeed").offset;
+                quorum.set(offset);
+                applied.set(offset);
                 if seen.acked.get().is_none_or(|acked| offset > acked) {
                     seen.acked.set(Some(offset));
                 }

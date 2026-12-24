@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::testing::{
-    TestCommit, append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
+    append_all, builder, entry, file_names, read_all, shared, temp_dir, v1_builder,
 };
 use crate::{Error, Log};
 
@@ -19,8 +19,8 @@ fn bases(log: &Log) -> Vec<u64> {
 
 /// Appends entries until the log starts a new segment.
 async fn roll(log: &Log) {
-    let count = bases(log).len();
-    while bases(log).len() == count {
+    let active = bases(log).last().copied();
+    while bases(log).last().copied() == active {
         let offset = log.head();
         let got = log
             .append(&entry(offset))
@@ -31,35 +31,61 @@ async fn roll(log: &Log) {
     }
 }
 
-/// Waits until no automatic trim is in flight.
-async fn settle(log: &Log) {
-    let shared = shared(log);
-    for _ in 0..10_000 {
-        if !shared.state.borrow().auto_trim {
-            return;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("the automatic trim never finished");
+/// Lets the trimmer and the writer run for a while.
+async fn settle() {
+    compio::time::sleep(Duration::from_millis(20)).await;
 }
 
-/// Waits until `before_trim` has been called `calls` times.
-async fn hooked(commit: &TestCommit, calls: usize) {
-    for _ in 0..10_000 {
-        if commit.hook_offsets().len() >= calls {
+/// Waits until `done` holds.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..5_000 {
+        if done() {
             return;
         }
         compio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("before_trim was never called");
+    panic!("never: {what}");
+}
+
+/// A log in `dir` with an applied watch, and the watch.
+async fn watched(dir: &std::path::Path) -> (Log, CommitWatch) {
+    let applied = CommitWatch::new(None);
+    let log = builder(dir)
+        .commit_watch(&applied)
+        .open()
+        .await
+        .expect("opens");
+    (log, applied)
+}
+
+#[test]
+fn the_oldest_sealed_segment_is_the_one_to_wait_for() {
+    use crate::log::Format;
+    use crate::state::SegmentInfo;
+    let dir = temp_dir();
+    let log = compio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(builder(dir.path()).open())
+        .expect("opens");
+    let shared = shared(&log);
+    let mut state = shared.state.borrow_mut();
+    assert_eq!(oldest_sealed_last(&state), None, "only the active segment");
+    state.segments.clear();
+    state.segments.insert(0, SegmentInfo::sealed(Format::V2));
+    state.segments.insert(100, SegmentInfo::sealed(Format::V2));
+    let mut active = SegmentInfo::sealed(Format::V2);
+    active.active = true;
+    state.segments.insert(200, active);
+    assert_eq!(oldest_sealed_last(&state), Some(99), "the first one's last");
 }
 
 #[compio::test]
-async fn without_a_commit_nothing_is_trimmed() {
+async fn without_an_applied_watch_nothing_is_trimmed() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
+    assert!(shared(&log).trimmer.borrow().is_none(), "no trimmer");
     append_all(&log, 0..2500).await;
-    settle(&log).await;
+    settle().await;
     assert!(
         bases(&log).len() >= 5,
         "several segments: {:?}",
@@ -73,152 +99,67 @@ async fn without_a_commit_nothing_is_trimmed() {
 }
 
 #[compio::test]
-async fn a_commit_below_the_sealed_segments_trims_nothing() {
+async fn the_applied_offset_trims_the_sealed_segments_it_passes() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .open()
-        .await
-        .expect("opens");
-    append_all(&log, 0..2500).await;
-    settle(&log).await;
-    assert!(commit.asked() > 0, "asked at each sealed segment");
-    assert!(
-        commit.hooks().is_empty(),
-        "nothing committed, nothing trimmed"
-    );
-    commit.commit(5);
+    let (log, applied) = watched(dir.path()).await;
     roll(&log).await;
-    settle(&log).await;
-    assert_eq!(
-        log.first_offset(),
-        0,
-        "segment 0 still holds uncommitted entries"
-    );
-    assert!(commit.hooks().is_empty(), "no hook without a trim");
+    roll(&log).await;
+    roll(&log).await;
+    let all = bases(&log);
+    settle().await;
+    assert_eq!(bases(&log), all, "nothing applied: nothing goes");
+    applied.set(all[1] - 2);
+    settle().await;
+    assert_eq!(bases(&log), all, "the first segment is not all applied");
+    // No seal needed: the watch wakes the trimmer.
+    applied.set(all[2]);
+    until("the first two segments go", || bases(&log) == all[2..]).await;
+    assert_eq!(log.first_offset(), all[2], "the first offset moves");
+    applied.set(u64::MAX - 1);
+    until("every sealed segment goes", || bases(&log).len() == 1).await;
+    read_all(&log, log.first_offset(), log.head()).await;
+
+    // With nothing sealed, it waits for a seal.
+    let first = log.first_offset();
+    settle().await;
+    assert_eq!(log.first_offset(), first, "the segment being written stays");
+    roll(&log).await;
+    until("the sealed segment goes at once", || bases(&log).len() == 1).await;
 }
 
 #[compio::test]
-async fn a_commit_that_advances_trims_at_the_next_sealed_segment() {
+async fn sealed_segments_already_applied_go_once_the_log_opens() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
+    let log = builder(dir.path()).open().await.expect("opens");
+    roll(&log).await;
+    roll(&log).await;
+    let head = log.head();
+    log.close().await.expect("closes");
+    let applied = CommitWatch::new(Some(head - 1));
     let log = builder(dir.path())
-        .commit(commit.clone())
-        .recycle_segments(1)
+        .commit_watch(&applied)
         .open()
         .await
-        .expect("opens");
-    append_all(&log, 0..2500).await;
-    settle(&log).await;
-    let before = bases(&log);
-    assert!(before.len() >= 5, "several segments: {before:?}");
-
-    // Committed up to the end of the second segment: nothing happens until
-    // a segment is sealed.
-    commit.commit(before[2] - 1);
-    assert_eq!(log.first_offset(), 0, "no segment sealed yet");
-
-    roll(&log).await;
-    settle(&log).await;
-    assert_eq!(
-        log.first_offset(),
-        before[2],
-        "the two committed segments go"
-    );
-    assert_eq!(bases(&log)[0], before[2], "from the third segment on");
-    assert_eq!(
-        commit.hook_offsets(),
-        [before[2] - 1],
-        "before_trim gets the last offset leaving"
-    );
-    let spares = file_names(dir.path())
-        .iter()
-        .filter(|name| name.starts_with("free-"))
-        .count();
-    assert_eq!(spares, 1, "one trimmed V2 file kept as a spare");
-    read_all(&log, before[2], log.head()).await;
-
-    // A commit inside a segment keeps it.
-    let now = bases(&log);
-    commit.commit(now[2]);
-    roll(&log).await;
-    settle(&log).await;
-    assert_eq!(
-        log.first_offset(),
-        now[2],
-        "the segment holding the commit stays"
-    );
-}
-
-#[compio::test]
-async fn before_trim_runs_before_the_files_go_and_its_error_skips_the_trim() {
-    let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .recycle_segments(0)
-        .open()
-        .await
-        .expect("opens");
-    append_all(&log, 0..1000).await;
-    settle(&log).await;
-    let first = bases(&log)[1];
-    let first_file = format!("{first:020}.seg");
-    let zero_file = format!("{:020}.seg", 0);
-
-    commit.commit(u64::MAX - 1);
-    commit.fail(true);
-    roll(&log).await;
-    settle(&log).await;
-    let hooks = commit.hooks();
-    assert_eq!(hooks.len(), 1, "the hook ran once");
-    assert!(
-        hooks[0].1.contains(&zero_file) && hooks[0].1.contains(&first_file),
-        "the segments are still there when it runs: {:?}",
-        hooks[0].1
-    );
-    assert_eq!(log.first_offset(), 0, "its error skips the trim");
-    assert!(
-        file_names(dir.path()).contains(&zero_file),
-        "nothing removed"
-    );
-
-    commit.fail(false);
-    roll(&log).await;
-    settle(&log).await;
-    let last = *bases(&log).last().expect("a segment");
-    assert_eq!(
-        bases(&log),
-        [last],
-        "the next sealed segment trims them all"
-    );
-    assert_eq!(
-        commit.hook_offsets()[1],
-        last - 1,
-        "up to the segment being written"
-    );
-    assert!(
-        !file_names(dir.path()).contains(&zero_file),
-        "removed, no spare kept"
-    );
+        .expect("reopens");
+    until("trimmed after open", || bases(&log).len() == 1).await;
 }
 
 #[compio::test]
 async fn v1_trims_remove_files_and_indexes_and_keep_no_spare() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    commit.commit(u64::MAX - 1);
+    let applied = CommitWatch::new(Some(u64::MAX - 1));
     let log = v1_builder(dir.path())
-        .commit(commit.clone())
+        .commit_watch(&applied)
         .recycle_segments(3)
         .open()
         .await
         .expect("opens");
     append_all(&log, 0..1500).await;
-    settle(&log).await;
+    until("one segment file left", || {
+        file_names(dir.path()).len() == 1
+    })
+    .await;
     let left = bases(&log);
-    assert_eq!(left.len(), 1, "only the segment being written: {left:?}");
     let names = file_names(dir.path());
     assert_eq!(
         names,
@@ -231,22 +172,15 @@ async fn v1_trims_remove_files_and_indexes_and_keep_no_spare() {
 #[compio::test]
 async fn cursors_below_the_trim_get_trimmed() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .open()
-        .await
-        .expect("opens");
+    let (log, applied) = watched(dir.path()).await;
     append_all(&log, 0..1000).await;
     let mut cursor = log.cursor(0).expect("a cursor at 0");
     let read = cursor.next().await.expect("reads").expect("open");
     assert_eq!(read.offset(), 0, "the first entry");
     drop(read);
 
-    commit.commit(log.head());
-    roll(&log).await;
-    settle(&log).await;
-    assert!(log.first_offset() > 1, "trimmed past the cursor");
+    applied.set(log.head() - 1);
+    until("trimmed past the cursor", || log.first_offset() > 1).await;
     let next = cursor.next().await;
     assert!(
         matches!(next, Err(Error::Trimmed { first }) if first == log.first_offset()),
@@ -259,208 +193,76 @@ async fn cursors_below_the_trim_get_trimmed() {
 }
 
 #[compio::test]
-async fn one_trim_is_in_flight_at_a_time() {
+async fn a_truncate_wakes_the_trimmer_to_look_again() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .open()
-        .await
-        .expect("opens");
-    commit.commit(u64::MAX - 1);
-    commit.hold(true);
-    roll(&log).await;
-    hooked(&commit, 1).await;
-    let asked = commit.asked();
-    let held = bases(&log);
+    let (log, applied) = watched(dir.path()).await;
     roll(&log).await;
     roll(&log).await;
-    assert_eq!(commit.asked(), asked, "not asked while a trim is in flight");
-    assert_eq!(commit.hook_offsets().len(), 1, "one hook");
-    assert_eq!(log.first_offset(), 0, "appends went on, nothing trimmed");
-
-    commit.hold(false);
-    settle(&log).await;
-    assert_eq!(
-        log.first_offset(),
-        held[held.len() - 1],
-        "only what that trim was asked for goes"
-    );
+    let all = bases(&log);
+    // Waits for the last entry of the first segment.
+    applied.set(all[1] - 2);
+    settle().await;
+    // Cut into the first segment: nothing is sealed any more.
+    log.truncate(all[1] - 5).await.expect("truncates");
+    assert_eq!(bases(&log), [0], "one segment, being written");
+    applied.set(u64::MAX - 1);
+    settle().await;
+    assert_eq!(bases(&log), [0], "nothing sealed, nothing trimmed");
     roll(&log).await;
-    settle(&log).await;
-    assert_eq!(
-        bases(&log).len(),
-        1,
-        "the next sealed segment catches up: {:?}",
-        bases(&log)
-    );
+    until("the next seal is trimmed", || bases(&log).len() == 1).await;
 }
 
-#[compio::test]
-async fn a_truncate_while_in_flight_skips_the_trim() {
-    for empty in [false, true] {
-        let dir = temp_dir();
-        let commit = TestCommit::new(dir.path());
-        let log = builder(dir.path())
-            .commit(commit.clone())
-            .open()
-            .await
-            .expect("opens");
-        append_all(&log, 0..1000).await;
-        commit.commit(u64::MAX - 1);
-        commit.hold(true);
-        roll(&log).await;
-        hooked(&commit, 1).await;
-        let head = log.head();
-        if empty {
-            log.truncate(0).await.expect("empties the log");
-        } else {
-            log.truncate(head - 1).await.expect("truncates");
-        }
-        let after = bases(&log);
-        commit.hold(false);
-        settle(&log).await;
-        assert_eq!(bases(&log), after, "empty {empty}: the old trim is skipped");
-    }
-}
-
-/// Holds a trim in its hook, ends the log (`close`, or `delete` when
-/// `delete`) and checks that ending waits for the hook, trims nothing, and
-/// lets go of the `Commit`.
-async fn end_during_a_hook(delete: bool) {
+/// Ends the log (`close`, or `delete` when `delete`) and checks that the
+/// trimmer stopped and the watch is free.
+async fn end(delete: bool) {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .open()
-        .await
-        .expect("opens");
-    append_all(&log, 0..1000).await;
-    commit.commit(u64::MAX - 1);
-    commit.hold(true);
+    let (log, applied) = watched(dir.path()).await;
     roll(&log).await;
-    hooked(&commit, 1).await;
-    let names = file_names(dir.path());
+    let shared = shared(&log);
+    assert!(shared.trimmer.borrow().is_some(), "a trimmer runs");
     let other = log.clone();
-    let ended = Rc::new(std::cell::Cell::new(false));
-    let task = compio::runtime::spawn({
-        let ended = ended.clone();
-        async move {
-            let result = if delete {
-                log.delete().await
-            } else {
-                log.close().await
-            };
-            ended.set(true);
-            result
-        }
-    });
-    compio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!ended.get(), "ending waits for the hook in flight");
-    assert_eq!(
-        file_names(dir.path()),
-        names,
-        "and touches no file meanwhile"
-    );
-    commit.hold(false);
-    task.await
-        .expect("the task finishes")
-        .expect("the log ends");
-    assert_eq!(
-        commit.holders(),
-        1,
-        "once ended, the log holds the Commit no more, though a handle lives"
-    );
     if delete {
-        assert!(!dir.path().exists(), "the directory is gone");
+        log.delete().await.expect("deletes");
     } else {
-        assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
+        log.close().await.expect("closes");
     }
-    compio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(commit.hook_offsets().len(), 1, "no hook ran after");
-    drop(other);
+    assert!(shared.trimmer.borrow().is_none(), "stopped and joined");
+    assert!(shared.watches.borrow().is_none(), "the watches let go");
+    let held = applied.hold();
+    assert!(held.is_some(), "the watch is free for another log");
+    drop(held);
+    applied.set(u64::MAX - 1);
+    settle().await;
+    assert!(
+        matches!(other.trim(0).await, Err(Error::Closed)),
+        "closed for every handle"
+    );
 }
 
 #[compio::test]
-async fn close_waits_for_a_trim_in_flight() {
-    end_during_a_hook(false).await;
+async fn close_stops_the_trimmer() {
+    end(false).await;
 }
 
 #[compio::test]
-async fn delete_waits_for_a_trim_in_flight() {
-    end_during_a_hook(true).await;
+async fn delete_stops_the_trimmer() {
+    end(true).await;
 }
 
 #[compio::test]
-async fn a_roll_over_during_close_starts_no_trim() {
+async fn the_trimmer_of_a_dropped_log_stops() {
     let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    commit.commit(u64::MAX - 1);
-    let log = builder(dir.path())
-        .commit(commit.clone())
-        .open()
-        .await
-        .expect("opens");
-    // An open batch larger than a segment: close writes it, rolling over.
-    let appends: Vec<_> = (0..300).map(|_| log.append(&[7; 1000])).collect();
-    let other = log.clone();
-    log.close().await.expect("closes");
-    for append in appends {
-        append.await.expect("written by close");
-    }
-    assert!(bases(&other).len() > 1, "close rolled over");
-    compio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(commit.asked(), 0, "no trim started once close began");
-    assert_eq!(commit.holders(), 1, "the closed log let go of the Commit");
-}
-
-/// Waits until nothing but `weak` points at the log: its writer is gone.
-async fn gone(weak: &Weak<Shared>) {
-    for _ in 0..10_000 {
-        if weak.strong_count() == 0 {
-            return;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("the log was never dropped");
-}
-
-#[compio::test]
-async fn a_trim_for_a_log_that_is_gone_does_nothing() {
-    let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    commit.commit(u64::MAX - 1);
-    let log = builder(dir.path()).open().await.expect("opens");
-    let weak = Rc::downgrade(&shared(&log));
-    log.close().await.expect("closes");
-    gone(&weak).await;
-    run(weak, CommitSource::new(commit.clone()), 0).await;
-    assert_eq!(commit.asked(), 1, "the commit offset was asked");
-    assert!(commit.hooks().is_empty(), "but no hook ran");
-}
-
-#[compio::test]
-async fn a_trim_whose_log_goes_during_the_hook_stops() {
-    let dir = temp_dir();
-    let commit = TestCommit::new(dir.path());
-    commit.commit(u64::MAX - 1);
-    // No commit of its own: only the trim the test runs.
-    let log = builder(dir.path()).open().await.expect("opens");
-    append_all(&log, 0..1000).await;
+    let (log, applied) = watched(dir.path()).await;
     roll(&log).await;
-    let weak = Rc::downgrade(&shared(&log));
-    let generation = shared(&log).state.borrow().generation;
-    commit.hold(true);
-    let task = compio::runtime::spawn(run(
-        weak.clone(),
-        CommitSource::new(commit.clone()),
-        generation,
-    ));
-    hooked(&commit, 1).await;
-    let names = file_names(dir.path());
-    log.close().await.expect("closes");
-    gone(&weak).await;
-    commit.hold(false);
-    task.await.expect("the trim ends");
-    assert_eq!(file_names(dir.path()), names, "nothing was trimmed");
+    let weak = std::rc::Rc::downgrade(&shared(&log));
+    drop(log);
+    until("the log's state is gone", || weak.upgrade().is_none()).await;
+    assert!(applied.hold().is_some(), "and the watch is free");
+}
+
+#[compio::test]
+async fn first_of_tells_which_came_first() {
+    assert!(first_of(async {}, std::future::pending()).await, "wanted");
+    assert!(!first_of(std::future::pending(), async {}).await, "other");
+    assert!(first_of(async {}, async {}).await, "wanted when both are");
 }

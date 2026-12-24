@@ -7,7 +7,7 @@ use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{Buffer, Commit, CommitSource, CommitWatch, Format, Permits};
+use crate::log::{Buffer, CommitWatch, Format, Permits};
 
 /// The memory of a log opened without a [`Buffer`]: permits of its own.
 pub(crate) const DEFAULT_MEMORY: usize = 64 << 20;
@@ -48,7 +48,6 @@ pub(crate) struct Options {
     pub(crate) commit_watch: Option<CommitWatch>,
     /// The quorum commit offset: the barrier.
     pub(crate) quorum_commit_watch: Option<CommitWatch>,
-    pub(crate) commit: Option<CommitSource>,
     /// The thread's buffer; without one, `open` makes one of the log's own.
     pub(crate) buffer: Option<Buffer>,
 }
@@ -74,7 +73,6 @@ impl Default for Options {
             initial_crc: None,
             commit_watch: None,
             quorum_commit_watch: None,
-            commit: None,
             buffer: None,
         }
     }
@@ -397,10 +395,18 @@ impl LogBuilder {
     /// applied the log, which the application sets as it goes. Default
     /// none.
     ///
-    /// It is the trim limit: [`Log::trim`](crate::Log::trim) never removes
-    /// an entry past it. Set it to what is applied, never to the quorum
-    /// offset, so the log never lets go of an entry the application does
-    /// not hold yet; it is always at or below the
+    /// It is the trim limit, and with it the log trims itself: one task
+    /// waits until the applied offset reaches the last entry of the oldest
+    /// sealed segment, then the writer removes the sealed segments whose
+    /// entries are all at or below it. There is no timer: a segment waits
+    /// to be sealed and applied, so the log may hold about one segment more
+    /// than the applied offset needs. [`Log::trim`](crate::Log::trim) never
+    /// removes an entry past it either. Without an applied watch the log
+    /// trims only when `trim` is called.
+    ///
+    /// Set it to what is applied, never to the quorum offset, so the log
+    /// never lets go of an entry the application does not hold yet; it is
+    /// always at or below the
     /// [`quorum_commit_watch`](LogBuilder::quorum_commit_watch).
     ///
     /// Opening fails with [`Error::InvalidOption`] when another open log,
@@ -426,18 +432,6 @@ impl LogBuilder {
     /// or this one's applied watch, holds `watch`.
     pub fn quorum_commit_watch(mut self, watch: &CommitWatch) -> LogBuilder {
         self.options.quorum_commit_watch = Some(watch.clone());
-        self
-    }
-
-    /// The application's [`Commit`]: how far it has committed the log, and
-    /// what it does before committed entries are trimmed. Default none.
-    ///
-    /// With one, the log trims itself each time a segment is sealed: it
-    /// deletes the sealed segments whose entries are all at or below the
-    /// commit offset, after [`Commit::before_trim`] succeeds (see
-    /// [`Commit`]). Without one, only [`Log::trim`] trims.
-    pub fn commit<C: Commit + 'static>(mut self, commit: C) -> LogBuilder {
-        self.options.commit = Some(CommitSource::new(commit));
         self
     }
 

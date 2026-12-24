@@ -1,79 +1,105 @@
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::{Rc, Weak};
+use std::task::Poll;
 
-use crate::log::CommitSource;
-use crate::state::{Command, Shared, Status};
+use crate::log::CommitWatch;
+use crate::state::{Command, Shared, Signal, State, Status};
 
-/// Starts an automatic trim once a segment is sealed, when the log has a
-/// `Commit` and no automatic trim is in flight. It runs in a task of its own
-/// (see [`run`]), so the writer goes on writing.
-pub(crate) fn segment_sealed(shared: &Rc<Shared>) {
-    // A closing log has let go of its `Commit`: it starts no trim.
-    let Some(commit) = shared
-        .options
-        .commit
-        .clone()
-        .filter(|commit| !commit.is_released())
-    else {
-        return;
-    };
-    let generation = {
-        let mut state = shared.state.borrow_mut();
-        if state.auto_trim {
-            return;
-        }
-        state.auto_trim = true;
-        state.generation
-    };
-    let task = compio::runtime::spawn(run(Rc::downgrade(shared), commit, generation));
-    // `auto_trim` was clear: the task before this one has finished.
+/// Starts the log's trimmer: one task for the log's life, which trims the
+/// sealed segments the application has applied (see [`run`]).
+pub(crate) fn start(shared: &Rc<Shared>, applied: CommitWatch) {
+    let task = compio::runtime::spawn(run(
+        Rc::downgrade(shared),
+        applied,
+        shared.trimmer_wake.clone(),
+    ));
     *shared.trimmer.borrow_mut() = Some(task);
 }
 
-/// An automatic trim: asks the commit offset, finds the sealed segments
-/// wholly at or below it, runs the application's hook, then has the writer
-/// trim them, unless the log was truncated or closed meanwhile. It
-/// holds the log only between awaits.
-async fn run(log: Weak<Shared>, commit: CommitSource, generation: u64) {
-    let committed = commit.offset().await;
-    let Some(shared) = log.upgrade() else {
-        return;
-    };
-    let before = {
-        let mut state = shared.state.borrow_mut();
-        let point = committed.and_then(|committed| state.trim_point(committed.saturating_add(1)));
-        match point {
-            Some(point)
-                if state.status == Status::Open
-                    && state.generation == generation
-                    && !commit.is_released() =>
-            {
-                point
-            }
-            _ => {
-                state.auto_trim = false;
+/// The last offset of the oldest sealed segment, the one a trim removes
+/// first; `None` while no segment is sealed.
+fn oldest_sealed_last(state: &State) -> Option<u64> {
+    let (base, info) = state.segments.iter().next()?;
+    if info.active {
+        return None;
+    }
+    state.next_segment(*base).map(|next| next - 1)
+}
+
+/// The trimmer: waits until the applied offset reaches the last offset of
+/// the oldest sealed segment (with none sealed, for a seal), then has the
+/// writer remove the sealed segments wholly at or below the applied offset,
+/// and waits for it to be done. A seal, a truncate, a trim or the log
+/// closing wakes it to look again. It holds the log only between awaits,
+/// and stops when the log closes or is gone.
+async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
+    loop {
+        let seen = wake.generation();
+        let target = {
+            let Some(shared) = log.upgrade() else {
+                return;
+            };
+            let state = shared.state.borrow();
+            if shared.trimmer_stop.get() || state.status != Status::Open {
                 return;
             }
+            oldest_sealed_last(&state)
+        };
+        let Some(last) = target else {
+            wake.changed(seen).await;
+            continue;
+        };
+        if !first_of(applied.reached(last), wake.changed(seen)).await {
+            continue;
         }
-    };
-    drop(shared);
-    let hook = commit.before_trim(before - 1).await;
-    let Some(shared) = log.upgrade() else {
-        return;
-    };
-    let mut state = shared.state.borrow_mut();
-    if hook.is_err() || state.status != Status::Open || commit.is_released() {
-        state.auto_trim = false;
-        drop(state);
-        if hook.is_err() {
-            shared.metrics.before_trim_failed();
+        let seen = {
+            let Some(shared) = log.upgrade() else {
+                return;
+            };
+            let mut state = shared.state.borrow_mut();
+            if shared.trimmer_stop.get() || state.status != Status::Open {
+                return;
+            }
+            let generation = state.generation;
+            state.commands.push_back(Command::AutoTrim { generation });
+            drop(state);
+            shared.work.notify();
+            wake.generation()
+        };
+        // The writer wakes it once the trim is done.
+        wake.changed(seen).await;
+        let seen = wake.generation();
+        let stuck = {
+            let Some(shared) = log.upgrade() else {
+                return;
+            };
+            let state = shared.state.borrow();
+            oldest_sealed_last(&state) == Some(last)
+        };
+        if stuck {
+            // The trim removed nothing (a file that can't be removed): it
+            // tries again once something changes, never in a loop.
+            let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
+            first_of(applied.reached(past), wake.changed(seen)).await;
         }
-        return;
     }
-    state
-        .commands
-        .push_back(Command::AutoTrim { before, generation });
-    drop(state);
-    shared.work.notify();
+}
+
+/// Waits for `wanted` or `other`, whichever is first: `true` for `wanted`.
+async fn first_of(wanted: impl Future<Output = ()>, other: impl Future<Output = ()>) -> bool {
+    let mut wanted = pin!(wanted);
+    let mut other = pin!(other);
+    poll_fn(|cx| {
+        if wanted.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(true);
+        }
+        if other.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(false);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]

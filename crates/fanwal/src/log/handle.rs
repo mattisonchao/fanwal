@@ -9,7 +9,7 @@ use fanwal_codec::BatchBuilder;
 
 use crate::error::Error;
 use crate::log::Append;
-use crate::log::{Format, LogBuilder, LogStatus, WeakLog};
+use crate::log::{Format, LogBuilder, LogStatus};
 use crate::read::Cursor;
 use crate::state::Reply;
 use crate::state::{Checksums, Command, Shared, Status};
@@ -165,10 +165,9 @@ impl Log {
     /// never deleted. Cursors below the new first offset get
     /// [`Error::Trimmed`] on their next read.
     ///
-    /// The log trims only when asked, unless it was given a
-    /// [`Commit`](crate::Commit) ([`LogBuilder::commit`]): then it also
-    /// trims itself up to the commit offset each time a segment is sealed.
-    /// Calling `trim` works either way.
+    /// The log trims only when asked, unless it was given an
+    /// [applied watch](LogBuilder::commit_watch): then it also trims itself
+    /// up to the applied offset. Calling `trim` works either way.
     ///
     /// With an [applied watch](LogBuilder::commit_watch), a trim goes no
     /// further than the applied offset: it deletes only segments whose
@@ -260,23 +259,13 @@ impl Log {
         })
     }
 
-    /// A handle that doesn't keep the log alive, for a
-    /// [`Commit`](crate::Commit) or anything else the log holds: see
-    /// [`WeakLog`].
-    #[must_use]
-    pub fn downgrade(&self) -> WeakLog {
-        WeakLog::new(Rc::downgrade(&self.shared))
-    }
-
     /// Writes the open batch, waits for it, and closes the log for every
     /// handle. Waiting cursors get `None`.
     ///
-    /// With a [`Commit`](crate::Commit), an automatic trim in flight ends
-    /// first: `close` waits for its `commit_offset` or `before_trim` call
-    /// to return and skips the trim. No automatic trim starts once `close`
-    /// is called, even if writing the open batch fills a segment, and the
-    /// log drops its `Commit` before `close` returns, even while other
-    /// handles live.
+    /// The log's trimmer stops first: `close` waits for it, and no
+    /// automatic trim starts once `close` is called, even if writing the
+    /// open batch fills a segment. The log lets go of its watches before
+    /// `close` returns, even while other handles live.
     ///
     /// # Errors
     ///
@@ -290,8 +279,8 @@ impl Log {
         .await
     }
 
-    /// Closes the log, as [`close`](Log::close) does (waiting for an
-    /// automatic trim in flight and dropping the `Commit`), then removes its
+    /// Closes the log, as [`close`](Log::close) does (stopping the trimmer
+    /// and letting go of the watches), then removes its
     /// directory: once it returns, no automatic trim runs or touches it.
     ///
     /// The directory is first renamed to `<dir>.deleting-<n>` and the
@@ -361,10 +350,11 @@ impl Log {
             }
             state.commands.push_back(command);
             drop(state);
-            if closing && let Some(commit) = &self.shared.options.commit {
-                // Closing starts no automatic trim from here on, and one in
-                // flight calls no further hook; the writer waits for it.
-                commit.release();
+            if closing {
+                // Closing starts no automatic trim from here on; the writer
+                // waits for the trimmer to stop.
+                self.shared.trimmer_stop.set(true);
+                self.shared.trimmer_wake.notify();
             }
         }
         self.shared.work.notify();

@@ -22,7 +22,6 @@ use crate::read::{Scanner, V1Scan, V1Scanner};
 use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
 use crate::state::{Reply, Signal};
 use crate::write::next::{self, Preparing};
-use crate::write::trimmer;
 
 /// The log's one writer: it owns the segment being written and runs every
 /// change to the files, in order.
@@ -143,14 +142,13 @@ impl Writer {
             #[cfg(any(test, compio_sim))]
             Command::Panic => panic!("a writer panic, injected by a test"),
             Command::Close { delete, reply } => {
-                // `close` let go of the `Commit` (`Log::send`), so no
-                // automatic trim starts now, not even at a roll-over while
-                // closing. One in flight ends first, once the call it is in
-                // returns; it trims nothing.
-                let trim = shared.trimmer.borrow_mut().take();
-                if let Some(trim) = trim {
-                    // A panic in the application's hook ended only its task.
-                    let _ = trim.await;
+                // The trimmer stops first: no automatic trim starts now, not
+                // even at a roll-over while closing.
+                shared.trimmer_stop.set(true);
+                shared.trimmer_wake.notify();
+                let trimmer = shared.trimmer.borrow_mut().take();
+                if let Some(trimmer) = trimmer {
+                    let _ = trimmer.await;
                 }
                 let mut result = if let Err(error) = settled {
                     Err(error)
@@ -218,6 +216,7 @@ impl Writer {
                             error => self.fail(shared, error),
                         });
                         shared.head.notify();
+                        shared.trimmer_wake.notify();
                         shared.files_changed();
                         if result.is_ok() {
                             shared.metrics.truncated();
@@ -243,6 +242,7 @@ impl Writer {
                             .trim_limit()
                             .map_or(before, |limit| before.min(limit));
                         let result = self.trim(shared, before).await;
+                        shared.trimmer_wake.notify();
                         shared.files_changed();
                         if result.is_ok() {
                             shared.metrics.trimmed(Trigger::Manual);
@@ -253,12 +253,13 @@ impl Writer {
                 reply.send(result);
                 false
             }
-            Command::AutoTrim { before, generation } => {
+            Command::AutoTrim { generation } => {
                 let current = {
                     let state = shared.state.borrow();
                     state.status == Status::Open && state.generation == generation
                 };
-                if current {
+                // The sealed segments wholly at or below the applied offset.
+                if current && let Some(before) = shared.trim_limit() {
                     let result = self.trim(shared, before).await;
                     shared.files_changed();
                     match result {
@@ -266,7 +267,7 @@ impl Writer {
                         Err(error) => shared.metrics.auto_trim_failed(&error),
                     }
                 }
-                shared.state.borrow_mut().auto_trim = false;
+                shared.trimmer_wake.notify();
                 false
             }
         }
@@ -723,8 +724,7 @@ impl Writer {
     }
 
     /// Makes the file of a new segment at `base` ready, then seals the
-    /// segment being written and starts the new one; the sealed segment may
-    /// start an automatic trim.
+    /// segment being written and starts the new one, and wakes the trimmer.
     ///
     /// When the disk has no room for the new file, it fails with
     /// [`Error::DiskFull`] before anything changed: the segment being
@@ -763,7 +763,8 @@ impl Writer {
         self.mark_sealed(shared);
         self.adopt(shared, base, segment);
         shared.files_changed();
-        trimmer::segment_sealed(shared);
+        // The trimmer looks at the segment sealed.
+        shared.trimmer_wake.notify();
         Ok(())
     }
 

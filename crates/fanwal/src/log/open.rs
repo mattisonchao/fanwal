@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -312,7 +312,6 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             disk_full_generations: Vec::new(),
             truncating: false,
             rewinds: 0,
-            auto_trim: false,
             deleting: false,
             loading: HashMap::new(),
             joined: HashMap::new(),
@@ -325,11 +324,21 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         work: Rc::new(Signal::new()),
         task: RefCell::new(None),
         trimmer: RefCell::new(None),
+        trimmer_wake: Rc::new(Signal::new()),
+        trimmer_stop: Cell::new(false),
     });
     shared.files_changed();
     let writer = Writer::new(&shared, segment, resume, tail_chunk);
     let task = compio::runtime::spawn(supervise(writer));
     *shared.task.borrow_mut() = Some(task);
+    let applied = shared
+        .watches
+        .borrow()
+        .as_ref()
+        .and_then(|watches| watches.applied.as_ref().map(|held| held.watch().clone()));
+    if let Some(applied) = applied {
+        crate::write::start_trimmer(&shared, applied);
+    }
     shared.metrics.recovery_duration.finish(started);
     Ok(Log::new(shared))
 }

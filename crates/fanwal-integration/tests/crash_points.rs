@@ -11,7 +11,6 @@
 mod common;
 
 use std::cell::Cell;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 

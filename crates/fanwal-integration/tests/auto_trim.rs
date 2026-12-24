@@ -1,18 +1,16 @@
-//! A log given a `Commit` trims itself each time a segment is sealed: up to
-//! the commit offset, after the application's hook, while appends, cursors,
-//! truncates go on, and while the disk fails.
+//! A log given an applied watch trims itself: once the applied offset
+//! passes a sealed segment, while appends, cursors and truncates go on, and
+//! while the disk fails. Closing stops the trimmer.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
 
-use std::cell::Cell;
 use std::path::Path;
-use std::rc::Rc;
 
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
-use fanwal::{Error, Format, Log};
+use fanwal::{CommitWatch, Error, Format, Log};
 
-use common::{Appender, Settings, SimCommit, check_range, pause};
+use common::{Appender, Settings, check_live, check_range, pause};
 
 const DIR: &str = "/wal";
 
@@ -56,45 +54,18 @@ async fn follow(log: Log, from: u64) {
     }
 }
 
-/// Reads the log from its first offset to its head, checking each entry,
-/// while automatic trims may run: a cursor they leave behind starts again
-/// from the new first offset.
-async fn check_live(log: &Log) {
-    let head = log.head();
-    let mut expected = log.first_offset();
-    let mut cursor = log.cursor(expected).expect("a cursor at the first offset");
-    while expected < head {
-        match cursor.next().await {
-            Ok(Some(entry)) => {
-                assert_eq!(entry.offset(), expected, "in order");
-                assert!(*entry == *common::entry(expected), "entry {expected}");
-                expected += 1;
-            }
-            Err(Error::Trimmed { first }) => {
-                assert!(first > expected, "trimmed past the cursor");
-                expected = first;
-                cursor = log.cursor(first).expect("a cursor at the new first offset");
-            }
-            other => panic!("reading {expected}: {other:?}"),
-        }
-    }
-}
-
-/// Appends with the commit offset lagging behind the acknowledged ones,
-/// while cursors read; the log keeps only what isn't committed, plus the
-/// sealed segment the commit offset is still in and the one being written.
-async fn trims_follow_the_commit_offset(format: Format) {
+/// Appends with the applied offset lagging behind the acknowledged ones,
+/// while cursors read; the log keeps only what isn't applied, plus the
+/// sealed segment the applied offset is still in and the one being
+/// written. Once everything is applied, every sealed segment goes, with no
+/// seal needed.
+async fn trims_follow_the_applied_offset(format: Format) {
     let settings = Settings::draw();
-    let committed = Rc::new(Cell::new(None::<u64>));
-    let commit = {
-        let committed = committed.clone();
-        SimCommit::new(move || committed.get(), 20, 0.1)
-    };
-    let (hooks, failures) = commit.counts();
+    let applied = CommitWatch::new(None);
     let log = settings
         .builder(Path::new(DIR))
         .format(format)
-        .commit(commit)
+        .commit_watch(&applied)
         .open()
         .await
         .expect("opens");
@@ -110,31 +81,41 @@ async fn trims_follow_the_commit_offset(format: Format) {
         for append in pending {
             acked = Some(append.await.expect("appends succeed").offset);
         }
-        // The application commits some of what was acknowledged.
+        // The application applies some of what was acknowledged.
         if let Some(acked) = acked
             && compio_sim::rand::chance(0.5)
         {
             let lag = compio_sim::rand::range(0..200);
-            let offset = acked.saturating_sub(lag);
-            if committed.get().is_none_or(|old| offset > old) {
-                committed.set(Some(offset));
-            }
+            applied.set(acked.saturating_sub(lag));
         }
         assert!(
-            committed
+            applied
                 .get()
-                .is_none_or(|committed| log.first_offset() <= committed + 1),
-            "nothing past the commit offset is trimmed"
+                .is_none_or(|applied| log.first_offset() <= applied + 1),
+            "nothing past the applied offset is trimmed"
         );
         pause(5).await;
     }
     check_live(&log).await;
-    // One trim is in flight at a time: a hook that succeeded and was not
-    // the last one had its trim run before the next hook started.
-    if hooks.get() >= failures.get() + 2 {
-        assert!(log.first_offset() > 0, "a hook succeeded, so a trim ran");
+    applied.set(log.head() - 1);
+    let mut files = 0;
+    for _ in 0..100 {
+        let (segments, _) = common::segment_files(Path::new(DIR)).await;
+        let v1 = common::file_names(Path::new(DIR))
+            .await
+            .iter()
+            .filter(|name| name.ends_with(".txnx"))
+            .count();
+        files = segments + v1;
+        if files == 1 {
+            break;
+        }
+        compio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    // A trim queued before the close runs before it: read the log after.
+    assert_eq!(
+        files, 1,
+        "everything applied: only the segment being written stays"
+    );
     log.clone().close().await.expect("closes");
     let (first, head) = (log.first_offset(), log.head());
     for reader in readers {
@@ -155,28 +136,27 @@ async fn trims_follow_the_commit_offset(format: Format) {
 }
 
 #[compio_sim::test]
-async fn trims_follow_the_commit_offset_in_v2() {
-    trims_follow_the_commit_offset(Format::V2).await;
+async fn trims_follow_the_applied_offset_in_v2() {
+    trims_follow_the_applied_offset(Format::V2).await;
 }
 
 #[compio_sim::test]
-async fn trims_follow_the_commit_offset_in_v1() {
-    trims_follow_the_commit_offset(Format::V1).await;
+async fn trims_follow_the_applied_offset_in_v1() {
+    trims_follow_the_applied_offset(Format::V1).await;
 }
 
-/// Truncates race automatic trims whose hooks are slow: a trim
-/// computed before one of them is skipped, and what is left reads back.
+/// Truncates race automatic trims: the trimmer looks again after each, and
+/// what is left reads back. The quorum is the applied offset, so a
+/// truncate never cuts what was applied.
 #[compio_sim::test]
 async fn truncates_race_automatic_trims() {
     let settings = Settings::draw();
-    let committed = Rc::new(Cell::new(None::<u64>));
-    let commit = {
-        let committed = committed.clone();
-        SimCommit::new(move || committed.get(), 40, 0.0)
-    };
+    let applied = CommitWatch::new(None);
+    let quorum = CommitWatch::new(None);
     let log = settings
         .builder(Path::new(DIR))
-        .commit(commit)
+        .commit_watch(&applied)
+        .quorum_commit_watch(&quorum)
         .open()
         .await
         .expect("opens");
@@ -188,26 +168,20 @@ async fn truncates_race_automatic_trims() {
         for append in pending {
             append.await.expect("appends succeed");
         }
-        // Only ever forward, as an application's commit offset goes.
-        let head = log.head();
-        if committed.get().is_none_or(|old| head > old + 1) {
-            committed.set(Some(head - 1));
+        if compio_sim::rand::chance(0.5) {
+            let low = quorum.get().map_or(0, |quorum| quorum + 1);
+            let offset = compio_sim::rand::range(low.min(log.head() - 1)..log.head());
+            quorum.set(offset);
+            applied.set(offset);
         }
         pause(compio_sim::rand::range(1..40)).await;
-        match compio_sim::rand::range(0..4) {
-            0 => {
-                let to = compio_sim::rand::range(log.first_offset()..log.head() + 1);
-                log.truncate(to).await.expect("truncates");
-            }
-            1 => {
-                let to = compio_sim::rand::range(0..log.first_offset() + 1);
-                log.truncate(to).await.expect("empties the log");
-            }
-            _ => {}
+        if compio_sim::rand::chance(0.3) {
+            let low = quorum.get().map_or(log.first_offset(), |quorum| quorum + 1);
+            let to = compio_sim::rand::range(low..log.head() + 1);
+            log.truncate(to).await.expect("truncates");
         }
         check_live(&log).await;
     }
-    // A trim queued before the close runs before it: read the log after.
     log.clone().close().await.expect("closes");
     let (first, head) = (log.first_offset(), log.head());
     drop(log);
@@ -230,16 +204,12 @@ async fn truncates_race_automatic_trims() {
 async fn disk_errors_during_automatic_trims_keep_the_log_running() {
     let dir = Path::new(DIR);
     let settings = Settings::draw();
-    let acked = Rc::new(Cell::new(None::<u64>));
-    let commit = {
-        let acked = acked.clone();
-        SimCommit::new(move || acked.get(), 10, 0.0)
-    };
+    let applied = CommitWatch::new(None);
     // No spares: a trim removes its files, and nothing else does.
     let log = settings
         .builder(dir)
         .recycle_segments(0)
-        .commit(commit)
+        .commit_watch(&applied)
         .open()
         .await
         .expect("opens");
@@ -258,13 +228,12 @@ async fn disk_errors_during_automatic_trims_keep_the_log_running() {
                 .await
                 .expect("a failed trim doesn't fail appends")
                 .offset;
-            acked.set(Some(offset));
+            applied.set(offset);
         }
         pause(5).await;
     }
     let head = log.head();
-    // Closing waits for a trim the writer is running; a dropped log could
-    // still be removing files while the next one opens.
+    // Closing stops the trimmer and waits for a trim the writer is running.
     log.close().await.expect("closes");
     Disk::current().stop_failing();
 
@@ -274,79 +243,43 @@ async fn disk_errors_during_automatic_trims_keep_the_log_running() {
     log.close().await.expect("closes");
 }
 
-/// What a [`Watched`] commit saw: calls in progress, and whether the log
-/// was closed (or deleted) already.
-#[derive(Default)]
-struct Watch {
-    in_call: Cell<u32>,
-    calls: Cell<u32>,
-    ended: Cell<bool>,
-    hook_ms: Cell<u64>,
-}
-
-/// A `Commit` that commits everything, slowly, and checks that the log
-/// never calls it once `close` or `delete` has returned.
-struct Watched(Rc<Watch>);
-
-impl Watched {
-    async fn call(&self, max_ms: u64) {
-        assert!(!self.0.ended.get(), "no call once the log has ended");
-        self.0.calls.set(self.0.calls.get() + 1);
-        self.0.in_call.set(self.0.in_call.get() + 1);
-        pause(max_ms).await;
-        self.0.in_call.set(self.0.in_call.get() - 1);
-    }
-}
-
-impl fanwal::Commit for Watched {
-    async fn commit_offset(&self) -> Option<u64> {
-        self.call(self.0.hook_ms.get()).await;
-        Some(u64::MAX - 1)
-    }
-
-    async fn before_trim(&self, _offset: u64) -> std::io::Result<()> {
-        self.call(self.0.hook_ms.get()).await;
-        Ok(())
-    }
-}
-
 /// Every operation on the log's directory so far.
 fn disk_ops() -> u64 {
     Disk::current().ops(&OpFilter::any().under(DIR))
 }
 
 #[compio_sim::test]
-async fn close_and_delete_wait_for_a_slow_trim_and_drop_the_commit() {
+async fn close_and_delete_stop_the_trimmer_and_let_go_of_the_watch() {
     let settings = Settings::draw();
-    let watch = Rc::new(Watch::default());
-    watch.hook_ms.set(compio_sim::rand::range(1..80));
+    let applied = CommitWatch::new(None);
     let log = settings
         .builder(Path::new(DIR))
-        .commit(Watched(watch.clone()))
+        .commit_watch(&applied)
         .open()
         .await
         .expect("opens");
     // Appends go on, from a task of their own, until the log ends: the
-    // last of them may roll a segment over while it closes.
+    // last of them may roll a segment over while it closes. Everything
+    // acknowledged is applied.
     let appending = compio::runtime::spawn({
         let appender = Appender::new(&log);
+        let applied = applied.clone();
         async move {
             loop {
                 let pending: Vec<_> = (0..compio_sim::rand::range(1..30))
                     .map(|_| appender.append())
                     .collect();
                 for append in pending {
-                    if append.await.is_err() {
-                        return;
+                    match append.await {
+                        Ok(meta) => applied.set(meta.offset),
+                        Err(_) => return,
                     }
                 }
                 pause(3).await;
             }
         }
     });
-    // Let segments fill and trims start, then end the log while one may
-    // be in a slow call.
-    while watch.calls.get() == 0 {
+    while log.first_offset() == 0 {
         pause(5).await;
     }
     pause(compio_sim::rand::range(1..100)).await;
@@ -357,34 +290,31 @@ async fn close_and_delete_wait_for_a_slow_trim_and_drop_the_commit() {
     } else {
         log.close().await.expect("closes");
     }
-    watch.ended.set(true);
-    assert_eq!(
-        watch.in_call.get(),
-        0,
-        "no call is in flight once it returns"
-    );
-    assert_eq!(
-        Rc::strong_count(&watch),
-        1,
-        "the log dropped its Commit, though a handle lives"
-    );
     let ops = disk_ops();
     appending.await.expect("the appends end");
+    applied.set(u64::MAX - 1);
     pause(200).await;
     assert_eq!(disk_ops(), ops, "nothing touches the directory after");
     if delete {
         assert!(!common::exists(Path::new(DIR)).await, "deleted");
     }
+    let next = settings
+        .builder(Path::new("/other"))
+        .commit_watch(&applied)
+        .open()
+        .await
+        .expect("the watch is free, though a handle lives");
+    next.close().await.expect("closes");
     drop(other);
 }
 
 #[compio_sim::test]
 async fn a_roll_over_while_closing_starts_no_trim() {
     let settings = Settings::draw();
-    let watch = Rc::new(Watch::default());
+    let applied = CommitWatch::new(Some(u64::MAX - 1));
     let log = settings
         .builder(Path::new(DIR))
-        .commit(Watched(watch.clone()))
+        .commit_watch(&applied)
         .open()
         .await
         .expect("opens");
@@ -400,14 +330,11 @@ async fn a_roll_over_while_closing_starts_no_trim() {
     let count = appends.len() as u64;
     let first = log.first_offset();
     log.clone().close().await.expect("closes");
-    watch.ended.set(true);
     for append in appends {
         append.await.expect("close wrote it");
     }
     pause(100).await;
-    assert_eq!(watch.calls.get(), 0, "no trim started while closing");
     assert_eq!(log.first_offset(), first, "nothing was trimmed");
-    assert_eq!(Rc::strong_count(&watch), 1, "the Commit was dropped");
     let log = settings
         .builder(Path::new(DIR))
         .open()

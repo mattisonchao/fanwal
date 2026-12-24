@@ -1,9 +1,6 @@
-use std::path::Path;
-
 use fanwal_cache::CHUNK_SIZE;
 
 use super::*;
-use crate::testing::TestCommit;
 
 const CHUNK: usize = 32 << 10;
 const SEGMENT: u64 = 4 * CHUNK as u64;
@@ -53,10 +50,10 @@ fn the_defaults_are_valid() {
     );
 }
 
-#[compio::test]
-async fn the_builder_sets_each_option() {
-    let commit = TestCommit::new(Path::new("/somewhere"));
-    commit.commit(8);
+#[test]
+fn the_builder_sets_each_option() {
+    let applied = CommitWatch::new(Some(8));
+    let quorum = CommitWatch::new(Some(11));
     let built = Log::builder("/somewhere")
         .buffer(&crate::testing::own_buffer(1))
         .max_entry_size(2)
@@ -70,7 +67,8 @@ async fn the_builder_sets_each_option() {
         .format(Format::V1)
         .initial_offset(9)
         .initial_crc(10)
-        .commit(commit.clone());
+        .commit_watch(&applied)
+        .quorum_commit_watch(&quorum);
     let options = &built.options;
     assert_eq!(built.dir, PathBuf::from("/somewhere"), "the directory");
     assert_eq!(
@@ -95,13 +93,15 @@ async fn the_builder_sets_each_option() {
         (9, Some(10)),
         "the creation parameters"
     );
-    let source = options.commit.as_ref().expect("a commit");
+    let watched = |watch: Option<&CommitWatch>| watch.and_then(CommitWatch::get);
     assert_eq!(
-        source.offset().await,
-        Some(8),
-        "the application's commit offset"
+        (
+            watched(options.commit_watch.as_ref()),
+            watched(options.quorum_commit_watch.as_ref())
+        ),
+        (Some(8), Some(11)),
+        "the watches"
     );
-    assert_eq!(commit.asked(), 1, "asked through the log's copy");
 }
 
 #[test]

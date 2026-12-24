@@ -377,18 +377,6 @@ async fn wait_durable_across_a_real_truncate() {
 }
 
 #[compio::test]
-async fn downgrade_gives_a_weak_handle_to_the_same_log() {
-    let dir = temp_dir();
-    let log = builder(dir.path()).open().await.expect("opens");
-    let weak = log.downgrade();
-    let upgraded = weak.upgrade().expect("alive");
-    assert!(
-        Rc::ptr_eq(&shared(&upgraded), &shared(&log)),
-        "the same state"
-    );
-}
-
-#[compio::test]
 async fn a_truncate_never_drops_a_committed_entry() {
     let dir = temp_dir();
     let quorum = crate::CommitWatch::new(None);

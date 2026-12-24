@@ -35,6 +35,10 @@ pub(crate) struct LogMetrics {
     manual_trims: Counter,
     auto_trims: Counter,
     auto_trim_errors: Errors,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hooks count it in a later change")
+    )]
     before_trim_errors: Counter,
     truncates: Counter,
     index_errors: Counter,
@@ -151,6 +155,10 @@ impl LogMetrics {
     }
 
     /// The application's `before_trim` failed: an automatic trim skipped.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hooks call it in a later change")
+    )]
     pub(crate) fn before_trim_failed(&self) {
         self.before_trim_errors.add(1);
     }
@@ -178,7 +186,7 @@ impl LogMetrics {
 pub(crate) enum Trigger {
     /// `Log::trim`.
     Manual,
-    /// A sealed segment, with a `Commit`.
+    /// The trimmer, with an applied watch.
     Auto,
 }
 

@@ -1,18 +1,15 @@
 //! The handles beside `append`: `wait_durable` racing appends, truncates,
-//! close and a failed disk; a cloned `Append` awaited by several
-//! tasks; and a `WeakLog`, held by a `Commit`, that keeps nothing alive.
+//! close and a failed disk; and a cloned `Append` awaited by several
+//! tasks.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
 
-use std::cell::RefCell;
-use std::io;
 use std::path::Path;
-use std::rc::Rc;
 
 use compio::runtime::JoinHandle;
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
-use fanwal::{Commit, Error, LogStatus, WeakLog};
+use fanwal::{Error, LogStatus};
 
 use common::{Appender, Settings, check_range, entry, pause};
 
@@ -239,83 +236,4 @@ async fn clones_of_an_append_awaited_by_several_tasks_agree() {
             "every clone resolves the same: {results:?}"
         );
     }
-}
-
-/// Commits everything durable, through a `WeakLog` set once the log is
-/// open.
-struct HeadCommit(Rc<RefCell<WeakLog>>);
-
-impl Commit for HeadCommit {
-    async fn commit_offset(&self) -> Option<u64> {
-        let log = self.0.borrow().upgrade()?;
-        log.head().checked_sub(1)
-    }
-
-    async fn before_trim(&self, _offset: u64) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[compio_sim::test]
-async fn a_weak_log_in_a_commit_trims_and_keeps_nothing_alive() {
-    let settings = Settings::draw();
-    let weak = Rc::new(RefCell::new(WeakLog::default()));
-    let log = settings
-        .builder(Path::new(DIR))
-        .commit(HeadCommit(weak.clone()))
-        .open()
-        .await
-        .expect("opens");
-    *weak.borrow_mut() = log.downgrade();
-    let appender = Appender::new(&log);
-    for _ in 0..200 {
-        let pending: Vec<_> = (0..20).map(|_| appender.append()).collect();
-        for append in pending {
-            append.await.expect("appends");
-        }
-        pause(3).await;
-        if log.first_offset() > 0 {
-            break;
-        }
-    }
-    assert!(
-        log.first_offset() > 0,
-        "the commit read the head and trimmed"
-    );
-
-    let handle = log.clone();
-    log.close().await.expect("closes");
-    let upgraded = weak.borrow().upgrade().expect("a handle still lives");
-    assert_eq!(upgraded.status(), LogStatus::Closed, "the closed log");
-    drop(upgraded);
-    drop(handle);
-    drop(appender);
-    pause(5).await;
-    assert!(
-        weak.borrow().upgrade().is_none(),
-        "the Commit's WeakLog kept nothing alive"
-    );
-}
-
-#[compio_sim::test]
-async fn a_weak_log_upgrades_to_nothing_once_the_log_is_dropped() {
-    let settings = Settings::draw();
-    let log = settings
-        .builder(Path::new(DIR))
-        .open()
-        .await
-        .expect("opens");
-    let weak = log.downgrade();
-    let upgraded = weak.upgrade().expect("alive");
-    upgraded.append(b"x").await.expect("appends through it");
-    drop(upgraded);
-    drop(log);
-    assert!(weak.upgrade().is_none(), "dropped with the last handle");
-    let log = settings
-        .builder(Path::new(DIR))
-        .open()
-        .await
-        .expect("reopens");
-    assert_eq!(log.head(), 1, "the entry appended through the upgrade");
-    log.close().await.expect("closes");
 }

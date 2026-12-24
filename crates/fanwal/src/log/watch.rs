@@ -100,10 +100,6 @@ impl CommitWatch {
 
     /// Waits until the watch is at `target` or past it. One waiter at a
     /// time: a later call replaces an earlier one's waker.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the trimmer waits on it in a later change")
-    )]
     pub(crate) async fn reached(&self, target: u64) {
         poll_fn(|cx| {
             let inner = &self.inner;

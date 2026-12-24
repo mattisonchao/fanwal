@@ -1078,7 +1078,12 @@ async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
 #[compio::test]
 async fn an_automatic_trim_that_cant_remove_its_segments_leaves_them() {
     let dir = temp_dir();
-    let log = builder(dir.path()).open().await.expect("opens");
+    let applied = crate::CommitWatch::new(None);
+    let log = builder(dir.path())
+        .commit_watch(&applied)
+        .open()
+        .await
+        .expect("opens");
     let mut head = 0;
     while bases(&log).len() < 2 {
         append_tens(&log, head, head + 50).await;
@@ -1087,17 +1092,8 @@ async fn an_automatic_trim_that_cant_remove_its_segments_leaves_them() {
     if !read_only(dir.path()) {
         return;
     }
-    // What the trimmer task queues once the hook has run.
-    let shared = shared(&log);
-    {
-        let mut state = shared.state.borrow_mut();
-        let generation = state.generation;
-        state.commands.push_back(Command::AutoTrim {
-            before: head,
-            generation,
-        });
-    }
-    shared.work.notify();
+    // Every sealed segment is applied: the trimmer has the writer trim.
+    applied.set(head - 1);
     // The writer runs it, and fails to remove the sealed segment.
     for _ in 0..50 {
         compio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -1295,8 +1291,6 @@ async fn a_trim_goes_no_further_than_the_applied_offset() {
     log.trim(u64::MAX).await.expect("trims");
     assert_eq!(bases(&log), all[1..], "now it is");
     applied.set(all[2] + 5);
-    log.trim(all[2] - 1).await.expect("trims");
-    assert_eq!(bases(&log), all[1..], "nor further than asked");
-    log.trim(all[2]).await.expect("trims");
+    log.trim(u64::MAX).await.expect("trims");
     assert_eq!(bases(&log), all[2..], "the segment being written stays");
 }

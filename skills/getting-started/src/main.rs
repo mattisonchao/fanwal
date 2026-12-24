@@ -1,30 +1,11 @@
 //! fanwal's getting-started example: one writer, two cursors, a truncate and
-//! a reopen, then a log that trims itself up to a commit offset. Run it with
-//! `cargo run -p skill-getting-started`.
+//! a reopen, then a log that trims itself up to its applied offset. Run it
+//! with `cargo run -p skill-getting-started`.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::Duration;
 
-use fanwal::{Commit, Error, Log};
+use fanwal::{CommitWatch, Error, Log};
 
-/// The application's side of trimming: how far it has applied the log.
-struct Applied {
-    offset: Rc<Cell<Option<u64>>>,
-}
-
-impl Commit for Applied {
-    async fn commit_offset(&self) -> Option<u64> {
-        self.offset.get()
-    }
-
-    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
-        // Make what applying the entries up to `offset` did durable (flush
-        // a database, say) before they leave the log.
-        println!("before_trim: entries up to {offset} leave the log");
-        Ok(())
-    }
-}
 #[compio::main]
 async fn main() -> Result<(), Error> {
     let dir = std::env::temp_dir().join(format!("fanwal-getting-started-{}", std::process::id()));
@@ -80,22 +61,20 @@ async fn main() -> Result<(), Error> {
 
     log.delete().await?;
 
-    // With a `Commit`, the log trims itself each time a segment is sealed:
-    // the sealed segments wholly at or below the commit offset go. Small
-    // segments here, so that a few hundred entries seal some.
-    let applied = Rc::new(Cell::new(None));
+    // With an applied watch, the log trims itself: the sealed segments
+    // wholly at or below the applied offset go. Small segments here, so
+    // that a few hundred entries seal some.
+    let applied = CommitWatch::new(None);
     let log = Log::builder(dir.with_extension("trimmed"))
         .segment_size(64 << 10)
         .max_entry_size(1 << 10)
-        .commit(Applied {
-            offset: applied.clone(),
-        })
+        .commit_watch(&applied)
         .open()
         .await?;
     let entry = [7; 1000];
     for _ in 0..300 {
         let offset = log.append(&entry).await?.offset;
-        applied.set(Some(offset));
+        applied.set(offset);
     }
     // The trim runs beside the writer; give it a moment.
     compio::time::sleep(Duration::from_millis(50)).await;

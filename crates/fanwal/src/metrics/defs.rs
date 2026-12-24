@@ -15,7 +15,7 @@ pub(crate) const CACHE_RESULT: &str = "fanwal.cache.result";
 /// What went wrong, on `fanwal.append.errors` and `fanwal.trim.errors`.
 pub(crate) const ERROR_TYPE: &str = "error.type";
 /// What started a trim, on `fanwal.trims`: `manual` (`Log::trim`) or `auto`
-/// (a sealed segment, with a `Commit`).
+/// (the trimmer, with an applied watch).
 pub(crate) const TRIM_TRIGGER: &str = "fanwal.trim.trigger";
 
 /// A metric's name, unit and description.

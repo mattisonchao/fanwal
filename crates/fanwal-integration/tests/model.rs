@@ -18,7 +18,7 @@ use std::task::Poll;
 
 use fanwal::{CommitWatch, Cursor, Entry, Error, Format, Log, LogBuilder};
 
-use common::{Settings, SimCommit, pause};
+use common::{Settings, pause};
 
 const DIR: &str = "/wal";
 
@@ -378,7 +378,6 @@ impl Formats {
 async fn random_operations_match_a_model() {
     let settings = Settings::draw();
     let formats = Formats::draw();
-    let auto_trim = compio_sim::rand::chance(0.5);
     let commits = Commits::draw(None, None);
     // The commit offset the automatic trims go up to: the applied one.
     let committed = commits.applied.clone();
@@ -388,10 +387,6 @@ async fn random_operations_match_a_model() {
             commits.give(settings.builder(Path::new(DIR)).format(formats.at(opening)));
         if let Some((offset, crc)) = initial {
             builder = builder.initial_offset(offset).initial_crc(crc);
-        }
-        if auto_trim {
-            let committed = committed.clone();
-            builder = builder.commit(SimCommit::new(move || committed.get(), 10, 0.1));
         }
         builder.open()
     };
@@ -496,11 +491,9 @@ async fn random_operations_match_a_model() {
                     Err(other) => panic!("truncate({head}): {other:?}"),
                 }
                 commits.truncated(model.head);
-                assert_eq!(
-                    log.first_offset(),
-                    model.first,
-                    "truncate({head}): first offset"
-                );
+                // The first offset is the model's, or past it by an automatic
+                // trim the truncate woke.
+                sync_first(&log, &mut model, committed.get());
                 check_cursors(&mut held, &model).await;
             }
             // Deleted and made again, before or after the head (a snapshot
@@ -715,13 +708,11 @@ async fn crash_life(
     commits.renew(commits.applied(), commits.quorum.get());
     // A log made at `initial` when the directory holds none.
     let open = |initial: u64| {
-        let commit = committed.clone();
         commits
             .give(settings.builder(Path::new(DIR)))
             .format(formats.at(boot - 1))
             .sync(sync)
             .initial_offset(initial)
-            .commit(SimCommit::new(move || commit.get(), 10, 0.1))
             .open()
     };
     // A delete that was cut short may have left no log: it is made again

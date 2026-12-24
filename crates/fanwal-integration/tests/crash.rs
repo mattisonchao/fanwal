@@ -13,7 +13,7 @@ use std::rc::Rc;
 use compio_sim::process;
 use fanwal::{CommitWatch, Format};
 
-use common::{Appender, Settings, SimCommit, check_range, pause};
+use common::{Appender, Settings, check_live, pause};
 
 /// What the test keeps across the process's lives: the highest offset any
 /// incarnation saw acknowledged, the number of the last boot, and the last
@@ -50,13 +50,13 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
     // offset, the last acknowledged one here. The log also trims itself up
     // to it, with a hook that is slow and sometimes
     // fails, so crashes land in the middle of automatic trims.
-    let committed = seen.clone();
     let quorum = CommitWatch::new(seen.acked.get());
+    let applied = CommitWatch::new(seen.acked.get());
     let log = settings
         .builder(Path::new("/wal"))
         .format(format)
         .quorum_commit_watch(&quorum)
-        .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
+        .commit_watch(&applied)
         .open()
         .await
         .expect("the log opens after a crash");
@@ -67,7 +67,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
             log.head()
         );
     }
-    check_range(&log, log.first_offset(), log.head()).await;
+    check_live(&log).await;
     seen.checked.set(boot);
 
     let appender = Appender::new(&log);
@@ -76,6 +76,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
         let appender = appender.clone();
         let seen = seen.clone();
         let quorum = quorum.clone();
+        let applied = applied.clone();
         compio::runtime::spawn(async move {
             loop {
                 let offset = appender.append().await.expect("appends succeed").offset;
@@ -83,6 +84,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, formats: Formats) {
                     seen.acked.set(Some(offset));
                 }
                 quorum.set(offset);
+                applied.set(offset);
                 pause(5).await;
             }
         })

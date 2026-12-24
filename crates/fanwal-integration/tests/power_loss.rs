@@ -14,7 +14,7 @@ use std::rc::Rc;
 use compio_sim::{machine, process};
 use fanwal::{CommitWatch, Format};
 
-use common::{Appender, Settings, SimCommit, check_range, pause};
+use common::{Appender, Settings, check_live, pause};
 
 #[derive(Default)]
 struct Seen {
@@ -26,14 +26,14 @@ struct Seen {
 async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
     let boot = seen.booted.get() + 1;
     seen.booted.set(boot);
-    let committed = seen.clone();
     let quorum = CommitWatch::new(seen.acked.get());
+    let applied = CommitWatch::new(seen.acked.get());
     let log = settings
         .builder(Path::new("/wal"))
         .quorum_commit_watch(&quorum)
         .sync(true)
         .format(format)
-        .commit(SimCommit::new(move || committed.acked.get(), 50, 0.2))
+        .commit_watch(&applied)
         .open()
         .await
         .expect("the log opens after a power loss");
@@ -44,7 +44,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
             log.head()
         );
     }
-    check_range(&log, log.first_offset(), log.head()).await;
+    check_live(&log).await;
     seen.checked.set(boot);
 
     let appender = Appender::new(&log);
@@ -52,6 +52,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
         let appender = appender.clone();
         let seen = seen.clone();
         let quorum = quorum.clone();
+        let applied = applied.clone();
         compio::runtime::spawn(async move {
             loop {
                 let offset = appender.append().await.expect("appends succeed").offset;
@@ -59,6 +60,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
                     seen.acked.set(Some(offset));
                 }
                 quorum.set(offset);
+                applied.set(offset);
                 pause(5).await;
             }
         })

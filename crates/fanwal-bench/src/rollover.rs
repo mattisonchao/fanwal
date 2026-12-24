@@ -89,7 +89,7 @@ pub(crate) fn rollover_command(args: &Args) -> Result<(), String> {
 }
 
 /// The base offsets of the log's segments in `dir`, in order (not spares).
-fn segment_bases(dir: &Path, format: Format) -> Result<Vec<u64>, String> {
+pub(crate) fn segment_bases(dir: &Path, format: Format) -> Result<Vec<u64>, String> {
     let mut bases = Vec::new();
     for item in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
         let name = item.map_err(|error| error.to_string())?.file_name();
@@ -107,7 +107,7 @@ fn segment_bases(dir: &Path, format: Format) -> Result<Vec<u64>, String> {
 }
 
 /// `<name>_p50_us=.. <name>_p99_us=.. <name>_p999_us=.. <name>_max_us=..`.
-fn summary(name: &str, latencies: &mut [Duration]) -> String {
+pub(crate) fn summary(name: &str, latencies: &mut [Duration]) -> String {
     latencies.sort_unstable();
     let percentile = |p: f64| {
         latencies

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::ops::Range;
@@ -42,9 +42,14 @@ pub(crate) struct Shared {
     pub(crate) work: Rc<Signal>,
     /// The writer coroutine; dropping it with the last handle stops it.
     pub(crate) task: RefCell<Option<JoinHandle<()>>>,
-    /// The last automatic trim's task; dropping it with the last handle
-    /// stops one still in flight.
+    /// The trimmer, with an applied watch; dropping it with the last handle
+    /// stops it.
     pub(crate) trimmer: RefCell<Option<JoinHandle<()>>>,
+    /// Wakes the trimmer: a segment was sealed, the log was truncated or
+    /// trimmed, or it closes.
+    pub(crate) trimmer_wake: Rc<Signal>,
+    /// The log is closing: the trimmer stops.
+    pub(crate) trimmer_stop: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +98,6 @@ pub(crate) struct State {
     /// Truncates called and not finished: appends made meanwhile
     /// would be dropped by them, so they fail at once.
     pub(crate) rewinds: usize,
-    /// An automatic trim is in flight: its task or its command.
-    pub(crate) auto_trim: bool,
     /// A delete closed the log: a delete through another handle finishes
     /// it.
     pub(crate) deleting: bool,
@@ -144,23 +147,6 @@ impl State {
             .range(base.saturating_add(1)..)
             .next()
             .map(|(base, _)| *base)
-    }
-
-    /// Where a trim of the sealed segments wholly below `before` leaves the
-    /// first offset: the base of the first segment it keeps. `None` when it
-    /// would trim nothing.
-    pub(crate) fn trim_point(&self, before: u64) -> Option<u64> {
-        let mut point = None;
-        for (base, info) in &self.segments {
-            if info.active {
-                break;
-            }
-            match self.next_segment(*base) {
-                Some(next) if next <= before => point = Some(next),
-                _ => break,
-            }
-        }
-        point
     }
 }
 
@@ -288,10 +274,9 @@ pub(crate) enum Command {
         reply: Rc<Reply<Result<(), Error>>>,
     },
     Trim(u64, Rc<Reply<Result<(), Error>>>),
-    /// An automatic trim below `before`, whose hook has run: skipped if the
-    /// log is no longer at `generation`.
+    /// An automatic trim of the sealed segments wholly at or below the
+    /// applied offset: skipped if the log is no longer at `generation`.
     AutoTrim {
-        before: u64,
         generation: u64,
     },
     Close {

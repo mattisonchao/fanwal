@@ -60,8 +60,6 @@ It resolves at once for an offset already below the head (even one trimmed since
 
 A disk with no room for the next segment doesn't stop the log: the appends waiting for that segment, and the ones after them not yet durable, fail with `Err(DiskFull)`, and nothing of theirs is written. Their offsets go to the next appends, and the next batch tries the roll-over again. No room inside a segment is a failed write: it stops the log.
 
-`log.downgrade()` gives a `WeakLog`, which doesn't keep the log alive; `weak.upgrade()` is `Some(log)` while a handle, cursor or pending append still holds it. A `Commit` that reads the log holds one (a `Log` in it would keep the log alive forever). `WeakLog::default()` points at nothing, to fill in once `open` returns: while `open` recovers a V1 log it may ask the `Commit` for its commit offset before any `Log` exists.
-
 ## Read
 
 ```mermaid
@@ -88,47 +86,34 @@ A cursor is also a `futures_core::Stream`. An `Entry` points into the shared cac
 
 A log keeps everything until it is trimmed. Trimming is by whole segments: a segment goes once every entry in it may go.
 
-Give the log your commit offset through the `Commit` trait and it trims itself:
+Give the log your applied offset through a `CommitWatch` and it trims itself:
 
 ```rust
-use fanwal::Commit;
+use fanwal::CommitWatch;
 
-struct Applied(Rc<Db>);
-
-impl Commit for Applied {
-    /// The highest committed offset, `None` when nothing is committed.
-    async fn commit_offset(&self) -> Option<u64> {
-        self.0.applied()
-    }
-
-    /// Runs before the entries up to `offset` leave the log.
-    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
-        self.0.flush().await   // make what they did durable first
-    }
-}
-
-let log = Log::builder("/data/wal").commit(Applied(db.clone())).open().await?;
+let applied = CommitWatch::new(None);
+let log = Log::builder("/data/wal").commit_watch(&applied).open().await?;
+// As your state machine applies entries:
+applied.set(offset);
 ```
 
 ```mermaid
 sequenceDiagram
+  participant A as Your app
+  participant T as Trimmer
   participant W as Writer
-  participant T as Trim task
-  participant A as Your Commit
-  W->>W: segment full, start the next
-  W->>T: spawn (one at a time)
-  T->>A: commit_offset()
-  T->>A: before_trim(offset)
-  T->>W: trim the sealed segments <= offset
+  A->>A: applied.set(offset)
+  T->>T: wakes once applied passes the oldest sealed segment
+  T->>W: trim the sealed segments <= applied
   W->>W: delete or recycle the files
 ```
 
-- The log asks when a segment is sealed, never on a timer. The sealed segments whose entries are all at or below the commit offset go. One still holding uncommitted entries waits for the next segment to be sealed, so expect up to about one segment more on disk than the commit offset needs.
-- `commit_offset` and `before_trim` run in a task of their own, so appends go on while your hook flushes. Both futures may be `!Send`: the log lives on one thread.
-- `before_trim` gets the last offset that leaves (at most the commit offset). If it fails, that trim is skipped and counted in `fanwal.trim.errors`; the log goes on and the next sealed segment tries again. It does nothing by default.
-- A truncate or close while a trim's hook runs skips that trim. `close` and `delete` first wait for the hook (or `commit_offset`) in flight to return, start no trim after, and drop the log's `Commit` before they return.
+- One trimmer task per log waits for the applied offset to reach the last entry of the oldest sealed segment (with nothing sealed, for a seal). There is no timer. A segment holding entries not applied yet stays, so expect up to about one segment more on disk than the applied offset needs.
+- Setting the watch costs a comparison; it wakes the trimmer only when it reaches what the trimmer waits for.
+- Set it to what is applied, never to the quorum offset: the log never lets go of an entry the application doesn't hold yet. A watch belongs to one open log.
+- `close` and `delete` stop the trimmer and let go of the watches before they return.
 - Cursors below the new first offset get `Err(Trimmed)` on their next read.
-- Without a `Commit` nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one.
+- Without an applied watch nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one; with one, never past the applied offset.
 
 With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards a damaged tail of the last segment that starts past the quorum offset (a write a crash cut short) and zeroes it; damage at or below it, or any damage without a quorum watch, fails the open with `Corrupt`. This is the same in V1 and V2. `truncate` refuses a head at or below the quorum offset with `BelowCommit`, and with an applied watch (`LogBuilder::commit_watch`) `trim` goes no further than the applied offset.
 

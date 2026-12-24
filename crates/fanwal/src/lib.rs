@@ -33,8 +33,8 @@
 //! #   break;
 //! }
 //!
-//! // Deletes the segments below by hand; with a `Commit` the log also
-//! // trims itself up to the commit offset (`LogBuilder::commit`).
+//! // Deletes the segments below by hand; with an applied watch the log
+//! // also trims itself up to it (`LogBuilder::commit_watch`).
 //! log.trim(offset).await?;
 //! # Ok(())
 //! # }
@@ -67,7 +67,7 @@ mod write;
 pub use error::Error;
 pub use fanwal_segment::IoMode;
 pub use log::{
-    Append, Buffer, BufferBuilder, Commit, CommitWatch, Format, Log, LogBuilder, LogStatus,
-    Permits, Recovery, WeakLog, remove,
+    Append, Buffer, BufferBuilder, CommitWatch, Format, Log, LogBuilder, LogStatus, Permits,
+    Recovery, remove,
 };
 pub use read::{Cursor, Entry, EntryMeta};

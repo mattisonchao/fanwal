@@ -3,14 +3,11 @@
 
 #![allow(dead_code, reason = "each test binary uses part of it")]
 
-use std::cell::Cell;
-use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::rc::Rc;
 use std::time::Duration;
 
-use fanwal::{Append, Buffer, Commit, IoMode, Log, LogBuilder, Permits};
+use fanwal::{Append, Buffer, IoMode, Log, LogBuilder, Permits};
 
 /// A block, the unit of segment sizes: small segments and memory make a
 /// short run roll segments over, evict chunks and split records across
@@ -243,63 +240,30 @@ pub async fn remove_file(path: &Path) {
         .expect("the file is removed");
 }
 
-/// A commit offset that never changes.
-#[derive(Clone, Copy, Debug)]
-pub struct Fixed(pub Option<u64>);
-
-impl Commit for Fixed {
-    async fn commit_offset(&self) -> Option<u64> {
-        self.0
-    }
-}
-
-/// A [`Commit`] whose offset `offset` says, answered after a random pause,
-/// and whose `before_trim` takes a random time below `hook_ms` and fails
-/// with the chance `fail`. It counts the hook's calls and failures.
-pub struct SimCommit<F> {
-    offset: F,
-    hook_ms: u64,
-    fail: f64,
-    hooks: Rc<Cell<u64>>,
-    failures: Rc<Cell<u64>>,
-}
-
-impl<F: Fn() -> Option<u64>> SimCommit<F> {
-    pub fn new(offset: F, hook_ms: u64, fail: f64) -> SimCommit<F> {
-        SimCommit {
-            offset,
-            hook_ms,
-            fail,
-            hooks: Rc::default(),
-            failures: Rc::default(),
+/// Reads the log from its first offset to its head, checking each entry,
+/// while automatic trims may run: a cursor they leave behind starts again
+/// from the new first offset.
+pub async fn check_live(log: &Log) {
+    let head = log.head();
+    let mut expected = log.first_offset();
+    let mut cursor = log.cursor(expected).expect("a cursor at the first offset");
+    while expected < head {
+        match cursor.next().await {
+            Ok(Some(entry)) => {
+                assert_eq!(entry.offset(), expected, "in order");
+                assert!(*entry == *self::entry(expected), "entry {expected}");
+                expected += 1;
+            }
+            Err(fanwal::Error::Trimmed { first }) => {
+                assert!(first > expected, "trimmed past the cursor");
+                expected = first;
+                cursor = log.cursor(first).expect("a cursor at the new first offset");
+            }
+            other => panic!(
+                "reading {expected}: {:?}",
+                other.map(|entry| entry.map(|entry| entry.offset()))
+            ),
         }
-    }
-
-    /// The hook's calls, then its failures, as they go on.
-    pub fn counts(&self) -> (Rc<Cell<u64>>, Rc<Cell<u64>>) {
-        (self.hooks.clone(), self.failures.clone())
-    }
-}
-
-impl<F: Fn() -> Option<u64>> Commit for SimCommit<F> {
-    async fn commit_offset(&self) -> Option<u64> {
-        pause(2).await;
-        (self.offset)()
-    }
-
-    async fn before_trim(&self, offset: u64) -> io::Result<()> {
-        self.hooks.set(self.hooks.get() + 1);
-        let committed = (self.offset)();
-        assert!(
-            committed.is_some_and(|committed| offset <= committed),
-            "before_trim({offset}) is never past the commit offset {committed:?}"
-        );
-        pause(self.hook_ms).await;
-        if compio_sim::rand::chance(self.fail) {
-            self.failures.set(self.failures.get() + 1);
-            return Err(io::Error::other("the hook failed"));
-        }
-        Ok(())
     }
 }
 
