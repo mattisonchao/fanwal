@@ -27,10 +27,11 @@ pub async fn list_dir(dir: &Path) -> io::Result<Vec<OsString>> {
     }
 }
 
-/// Removes `dir` and everything in it.
+/// Removes `dir` and everything in it, without blocking the thread.
 ///
 /// Under compio-sim it removes a log's directory, which holds only files,
-/// through compio; otherwise it is `std::fs::remove_dir_all`.
+/// through compio; otherwise it runs `std::fs::remove_dir_all` on compio's
+/// blocking pool, as compio 0.19 can't list a directory.
 ///
 /// # Errors
 ///
@@ -45,7 +46,11 @@ pub async fn remove_dir_all(dir: &Path) -> io::Result<()> {
     }
     #[cfg(not(compio_sim))]
     {
-        std::fs::remove_dir_all(dir)
+        let dir = dir.to_path_buf();
+        match compio::runtime::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("the directory removal stopped")),
+        }
     }
 }
 
