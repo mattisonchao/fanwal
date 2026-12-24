@@ -1,0 +1,81 @@
+name: Release candidate
+
+# The full run, on a release candidate: every check of checks.yml on Linux
+# x86_64, arm64 and macOS, the Go WAL interop matrix, and 512 simulated seeds
+# of every test, the first 64 replay-checked. Runs on a pushed tag
+# `vX.Y.Z-rc.N`, or by hand on any ref:
+#
+#   gh workflow run rc.yml -f ref=<branch, tag or commit>
+#
+# `rc-result` passes only when every job passed, and sets the commit status
+# `rc-result` on the commit it checked. A release is the tag `vX.Y.Z` on a
+# commit with a successful `rc-result` (AGENTS.md, Releases).
+on:
+  push:
+    tags: ["v*-rc.*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag or commit to check
+        required: true
+
+concurrency:
+  group: rc-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # The commit to check, resolved once so that every job checks the same one
+  # even if a branch moves during the run.
+  commit:
+    name: commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    name: checks
+    needs: commit
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+      all-os: true
+      sim-seeds: 512
+      sim-shard-width: 32
+
+  # The summary: passes only when every job passed (none skipped), and
+  # records the outcome as the commit status `rc-result` on the checked commit.
+  rc-result:
+    name: rc-result
+    if: always()
+    needs: [commit, checks]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          SHA: ${{ needs.commit.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "job results: ${RESULTS}"
+          state=success
+          for result in ${RESULTS}; do
+            [ "${result}" = success ] || state=failure
+          done
+          if [ -n "${SHA}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" -f state="${state}" \
+              -f context=rc-result -f target_url="${RUN_URL}" \
+              -f description="release-candidate checks: ${state}"
+            echo "rc-result ${state} on ${SHA}"
+          fi
+          [ "${state}" = success ]

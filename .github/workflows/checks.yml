@@ -1,0 +1,273 @@
+name: Checks
+
+# Every check of a commit, called by ci.yml (pull requests and pushes to
+# main) and rc.yml (release candidates) with different settings: the
+# operating systems and how many simulated seeds run. Every step runs a
+# recipe of the root justfile, so CI and a local `just check` do the same
+# thing.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check; empty for the one that triggered the run.
+        type: string
+        default: ""
+      code:
+        description: Whether to run the code jobs; false runs only the docs check.
+        type: boolean
+        default: true
+      all-os:
+        description: Check on Linux arm64 and macOS too, not only Linux x86_64.
+        type: boolean
+        default: false
+      sim-seeds:
+        description: How many seeds of every simulated test run (0 to N-1).
+        type: number
+      sim-shard-width:
+        description: Seeds per simulated shard; half as many below 64, which run twice.
+        type: number
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  docs:
+    name: docs links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - run: python3 scripts/doc-links.py
+
+  check:
+    name: check (${{ matrix.os }})
+    if: inputs.code
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.all-os && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || '["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just fmt-check
+      - run: just module-files
+        if: runner.os == 'Linux'
+      - run: just lint
+      - run: just style
+        if: runner.os == 'Linux'
+      - run: just doc
+      - run: just test
+      - run: just test-buffered
+
+  # The MSRV, as Cargo.toml's rust-version. RUSTUP_TOOLCHAIN overrides
+  # rust-toolchain.toml (channel = stable), which would otherwise build this
+  # job with the newest stable and hide an MSRV break.
+  msrv:
+    name: msrv (1.99)
+    if: inputs.code
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+      - run: rustc --version && rustc --version | grep -q "^rustc 1\.99\."
+
+  # fanwal without its default `opentelemetry` feature: no metrics, and
+  # neither nanometer nor opentelemetry in the tree.
+  no-default-features:
+    name: no default features
+    if: inputs.code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just no-default-features
+
+  # fanwal-integration on compio-sim (Linux only): seeds 0 to sim-seeds-1 of
+  # every simulated test, split by seed so no runner takes long. `sim-build`
+  # compiles the tests once into a nextest archive and plans the shards
+  # (`just sim-plan`); each `sim` shard runs every test from the archive over
+  # its own seeds (`just sim-shard`), every test even after one fails, so one
+  # failure hides no other. Seeds 0 to 63 run twice to check that they
+  # replay. A failure names the test and the seed: `just sim-replay <seed>
+  # <test>`. `sim-seeds` checks from the shards' sweep reports that together
+  # they ran every seed of every test exactly once.
+  sim-lint:
+    name: compio-sim lint
+    if: inputs.code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0
+      - uses: Swatinem/rust-cache@v2
+      - run: just sim-lint
+
+  sim-build:
+    name: compio-sim build
+    if: inputs.code
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@v2
+      - id: plan
+        run: echo "shards=$(just sim-plan "$SEEDS" "$WIDTH")" | tee -a "$GITHUB_OUTPUT"
+        env: { SEEDS: "${{ inputs.sim-seeds }}", WIDTH: "${{ inputs.sim-shard-width }}" }
+      - run: just sim-archive sim.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sim-archive
+          path: sim.tar.zst
+          retention-days: 3
+
+  sim:
+    name: compio-sim, seeds ${{ matrix.first }}-${{ matrix.last }}
+    needs: sim-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sim-build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: sim-archive
+      - run: just sim-shard sim.tar.zst "$FIRST" "$COUNT"
+        env:
+          FIRST: ${{ matrix.first }}
+          COUNT: ${{ matrix.count }}
+          COMPIO_SIM_JOBS: "0"
+          COMPIO_SIM_REPORT: sim-report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sim-report-${{ matrix.first }}
+          path: sim-report
+          retention-days: 3
+
+  sim-seeds:
+    name: compio-sim, every seed once
+    needs: sim
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: sim-archive
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sim-report-*
+          path: sim-reports
+      - run: just sim-seeds sim.tar.zst sim-reports "$SEEDS"
+        env: { SEEDS: "${{ inputs.sim-seeds }}" }
+
+  # Line coverage of the library crates' unit tests, direct I/O and the
+  # buffered fallback merged (`just coverage`). The level is a little below
+  # the one reached (98.6%), so that a new uncovered line fails it.
+  coverage:
+    name: coverage
+    if: inputs.code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@1.40.0,cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - run: just coverage --fail-under-lines 98
+
+  # V1 against the Go WAL, byte for byte, on real files (scripts/interop):
+  # the same plan run by both, a directory handed back and forth, and a
+  # directory that still holds the format before V1. Each segment size with
+  # direct I/O and the buffered fallback; an empty size is each script's
+  # default. The Go WAL's source is its public repository at a pinned commit.
+  interop:
+    name: Go WAL interop (${{ matrix.size || 'default' }}, ${{ matrix.mode }})
+    if: inputs.code
+    runs-on: ubuntu-latest
+    env:
+      # The repository and commit that hold the Go WAL.
+      GO_WAL_REPO: oxia-db/oxia
+      GO_WAL_REF: a48a21ec1951353e1b012b5962b15b911fd4519c
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ["65536", "98304", ""]
+        mode: [direct, buffered]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.GO_WAL_REPO }}
+          ref: ${{ env.GO_WAL_REF }}
+          path: go-wal
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go-wal/go.work
+          cache-dependency-path: go-wal/**/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: same plan, byte for byte
+        run: scripts/interop/run.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: handed back and forth
+        run: scripts/interop/switch.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: the format before V1
+        run: scripts/interop/before-v1.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }

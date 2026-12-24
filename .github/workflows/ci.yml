@@ -1,8 +1,10 @@
 name: CI
 
-# Pull requests run a fast set on Linux; a pull request that changes only
-# documentation runs only the docs check. Pushes to main run everything:
-# Linux x86_64, arm64 and macOS.
+# Small and fast, about ten minutes: the checks of checks.yml with 64
+# simulated seeds of every test, all replay-checked. Pull requests run on
+# Linux x86_64; a pull request that changes only documentation runs only the
+# docs check. Pushes to main also run Linux arm64 and macOS. The full run, 512
+# seeds, is rc.yml's, on a release candidate.
 #
 # Branch protection requires one check, `ci-result`, which passes when every
 # job passed or was skipped on purpose.
@@ -17,12 +19,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+permissions:
+  contents: read
 
-# Every step runs a recipe of the root justfile, so CI and a local
-# `just check` do the same thing.
 jobs:
   # Decides whether the code jobs run: on pushes always; on a pull request
   # unless every changed file is documentation (*.md, assets/, LICENSE).
@@ -48,252 +47,22 @@ jobs:
           code=$(echo "${changed}" | grep -Ev '(\.md$|^assets/|^LICENSE$)' | grep -q . && echo true || echo false)
           echo "code=${code}" | tee -a "$GITHUB_OUTPUT"
 
-  docs:
-    name: docs links
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: python3 scripts/doc-links.py
-
-  check:
-    name: check (${{ matrix.os }})
+  checks:
+    name: checks
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pull requests: Linux x86_64. Pushes: also arm64 and macOS.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || '["ubuntu-latest"]') }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0
-      - uses: Swatinem/rust-cache@v2
-      - run: just fmt-check
-      - run: just module-files
-        if: runner.os == 'Linux'
-      - run: just lint
-      - run: just style
-        if: runner.os == 'Linux'
-      - run: just doc
-      - run: just test
-      - run: just test-buffered
-
-  # The MSRV, as Cargo.toml's rust-version. RUSTUP_TOOLCHAIN overrides
-  # rust-toolchain.toml (channel = stable), which would otherwise build this
-  # job with the newest stable and hide an MSRV break.
-  msrv:
-    name: msrv (1.99)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: "1.99"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets
-      - run: rustc --version && rustc --version | grep -q "^rustc 1\.99\."
-
-  # fanwal without its default `opentelemetry` feature: no metrics, and
-  # neither nanometer nor opentelemetry in the tree.
-  no-default-features:
-    name: no default features
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0
-      - uses: Swatinem/rust-cache@v2
-      - run: just no-default-features
-
-  # fanwal-integration on compio-sim (Linux only): 512 seeds of every
-  # simulated test, split by seed so no runner takes long. `sim-build`
-  # compiles the tests once into a nextest archive; the `sim` shards each run
-  # every test from it over their own seeds (`just sim-shard`), with every
-  # test run even after one fails, so one failure hides no other. Seeds 0 to
-  # 63 run twice to check that they replay, so their shards are narrower.
-  # A failure names the test and the seed: `just sim-replay <seed> <test>`.
-  # `sim-seeds` checks from the shards' sweep reports that together they ran
-  # seeds 0 to 511 of every test exactly once.
-  sim-lint:
-    name: compio-sim lint
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0
-      - uses: Swatinem/rust-cache@v2
-      - run: just sim-lint
-
-  sim-build:
-    name: compio-sim build
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0,cargo-nextest@0.9.152
-      - uses: Swatinem/rust-cache@v2
-      - run: just sim-archive sim.tar.zst
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sim-archive
-          path: sim.tar.zst
-          retention-days: 3
-
-  sim:
-    name: compio-sim, seeds ${{ matrix.first }}-${{ matrix.last }}
-    needs: sim-build
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Seeds 0 to 63, each run twice: 16 seeds a shard.
-          - { first: 0, last: 15, count: 16 }
-          - { first: 16, last: 31, count: 16 }
-          - { first: 32, last: 47, count: 16 }
-          - { first: 48, last: 63, count: 16 }
-          # Seeds 64 to 511, once: 32 seeds a shard.
-          - { first: 64, last: 95, count: 32 }
-          - { first: 96, last: 127, count: 32 }
-          - { first: 128, last: 159, count: 32 }
-          - { first: 160, last: 191, count: 32 }
-          - { first: 192, last: 223, count: 32 }
-          - { first: 224, last: 255, count: 32 }
-          - { first: 256, last: 287, count: 32 }
-          - { first: 288, last: 319, count: 32 }
-          - { first: 320, last: 351, count: 32 }
-          - { first: 352, last: 383, count: 32 }
-          - { first: 384, last: 415, count: 32 }
-          - { first: 416, last: 447, count: 32 }
-          - { first: 448, last: 479, count: 32 }
-          - { first: 480, last: 511, count: 32 }
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0,cargo-nextest@0.9.152
-      - uses: actions/download-artifact@v8
-        with:
-          name: sim-archive
-      - run: just sim-shard sim.tar.zst ${{ matrix.first }} ${{ matrix.count }}
-        env:
-          COMPIO_SIM_JOBS: "0"
-          COMPIO_SIM_REPORT: sim-report
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sim-report-${{ matrix.first }}
-          path: sim-report
-          retention-days: 3
-
-  sim-seeds:
-    name: compio-sim, every seed once
-    needs: sim
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0,cargo-nextest@0.9.152
-      - uses: actions/download-artifact@v8
-        with:
-          name: sim-archive
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: sim-report-*
-          path: sim-reports
-      - run: just sim-seeds sim.tar.zst sim-reports 512
-
-  # Line coverage of the library crates' unit tests, direct I/O and the
-  # buffered fallback merged (`just coverage`). The level is a little below
-  # the one reached (98.6%), so that a new uncovered line fails it.
-  coverage:
-    name: coverage
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.40.0,cargo-llvm-cov
-      - uses: Swatinem/rust-cache@v2
-      - run: just coverage --fail-under-lines 98
-
-  # V1 against the Go WAL, byte for byte, on real files (scripts/interop):
-  # the same plan run by both, a directory handed back and forth, and a
-  # directory that still holds the format before V1. Each segment size with
-  # direct I/O and the buffered fallback; an empty size is each script's
-  # default. The Go WAL's source is its public repository at a pinned commit.
-  interop:
-    name: Go WAL interop (${{ matrix.size || 'default' }}, ${{ matrix.mode }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    env:
-      # The repository and commit that hold the Go WAL.
-      GO_WAL_REPO: oxia-db/oxia
-      GO_WAL_REF: a48a21ec1951353e1b012b5962b15b911fd4519c
-    strategy:
-      fail-fast: false
-      matrix:
-        size: ["65536", "98304", ""]
-        mode: [direct, buffered]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ env.GO_WAL_REPO }}
-          ref: ${{ env.GO_WAL_REF }}
-          path: go-wal
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go-wal/go.work
-          cache-dependency-path: go-wal/**/go.sum
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: same plan, byte for byte
-        run: scripts/interop/run.sh go-wal "$SIZE" "$MODE"
-        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
-      - name: handed back and forth
-        run: scripts/interop/switch.sh go-wal "$SIZE" "$MODE"
-        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
-      - name: the format before V1
-        run: scripts/interop/before-v1.sh go-wal "$SIZE" "$MODE"
-        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+    uses: ./.github/workflows/checks.yml
+    with:
+      code: ${{ needs.changes.outputs.code == 'true' }}
+      all-os: ${{ github.event_name == 'push' }}
+      sim-seeds: 64
+      sim-shard-width: 16
 
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv, no-default-features, sim-lint, sim-build, sim, sim-seeds, coverage, interop]
+    needs: [changes, checks]
     runs-on: ubuntu-latest
     steps:
       - env:
