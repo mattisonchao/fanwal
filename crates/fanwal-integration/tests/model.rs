@@ -465,8 +465,42 @@ async fn random_operations_match_a_model() {
     for _ in 0..steps {
         sync_first(&log, &mut model, committed.get());
         match compio_sim::rand::below(100) {
+            // A burst of one to three segments' worth, all made before any
+            // is awaited, with more appends while the writer works through
+            // it: they land in its roll-overs, writes and syncs.
+            0..4 => {
+                let segments = compio_sim::rand::range(1..4);
+                let mut appends = Vec::new();
+                let mut bytes_appended = 0;
+                let append = |model: &mut Model, appends: &mut Vec<_>| {
+                    let bytes = model.next_entry();
+                    let len = bytes.len() as u64;
+                    appends.push((model.head, log.append(&bytes)));
+                    model.push(bytes);
+                    len
+                };
+                while bytes_appended <= segments * settings.segment_size() {
+                    bytes_appended += append(&mut model, &mut appends);
+                }
+                let burst_end = model.head;
+                while log.head() < burst_end {
+                    pause(compio_sim::rand::range(1..4)).await;
+                    for _ in 0..compio_sim::rand::below(4) {
+                        append(&mut model, &mut appends);
+                    }
+                }
+                for (offset, append) in appends {
+                    let got = append
+                        .await
+                        .unwrap_or_else(|error| panic!("append {offset}: {error:?}"));
+                    assert_eq!(got.offset, offset, "appends get offsets in call order");
+                }
+                if compio_sim::rand::chance(0.3) {
+                    commits.advance(model.first, model.head);
+                }
+            }
             // Appends, all made before any is awaited.
-            0..40 => {
+            4..40 => {
                 let count = compio_sim::rand::range(1..12);
                 let mut appends = Vec::new();
                 for _ in 0..count {
