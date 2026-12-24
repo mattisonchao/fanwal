@@ -43,8 +43,10 @@ impl Settings {
             } else {
                 IoMode::Buffered
             },
-            // Under a chunk, or a chunk and a part of one.
-            segment_blocks: compio_sim::rand::range(2..13),
+            // Under a chunk, or a chunk and a part of one. Not 64 KiB: twice
+            // the roll-overs makes the power-cut sweeps twice as slow, and the
+            // smallest segment has tests of its own.
+            segment_blocks: compio_sim::rand::range(4..10),
             memory_blocks,
             // All the memory is the buffer's minimum, or it takes some of it
             // from its permits.
