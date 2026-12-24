@@ -101,7 +101,7 @@ append waiting for it resolves to `failed`, and so is counted under `failed`.
 - Writes are the records the writer appends, framed: what `append` wrote plus
   the record framing, not the page padding of direct I/O. Reads are whole
   chunks (cursor misses, prefetches, recovery and the scan of a truncate).
-- With `sync(true)` a record's data is durable when its write returns:
+- A record's data is durable when its write returns:
   `O_DSYNC` on Linux, a full fsync right after the write on macOS. That time is
   in `fanwal.disk.write.duration`; there is no separate data sync to time.
 - Segment files are created at `segment_size`, so `fanwal.disk.size` is

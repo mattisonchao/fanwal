@@ -44,19 +44,13 @@ let appended = log.append(&encoded).await?;
 let offset = appended.offset;   // appended.checksum: the record's CRC in V1
 ```
 
-`append` copies the bytes into the open batch at once; the future resolves to an `EntryMeta` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores and the `previous_checksum` it chains from (`None` in V2). A cursor's `entry.meta()` gives the same `EntryMeta` back. Offsets are entry numbers in call order. `log.next_offset()` is the offset the next `append` gets; `log.head()` the next one to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
+`append` copies the bytes into the open batch at once; the future resolves to an `EntryMeta` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores and the `previous_checksum` it chains from (`None` in V2). A cursor's `entry.meta()` gives the same `EntryMeta` back. Offsets are entry numbers in call order; `log.head()` is the next one to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
 
-The `Append` future can be cloned: every clone resolves to the same result, and it is counted in the metrics once. To wait for an offset without its `Append`, from any task:
+Appends resolve in offset order: when one resolves `Ok`, every append made before it is durable too. To know a batch is durable, await its last append; track the last offset you appended from what it resolves to.
 
-```rust
-log.wait_durable(offset).await?;   // once log.head() > offset
-```
+## Errors
 
-It resolves at once for an offset already below the head (even one trimmed since), fails with `Err(Failed)` or `Err(Closed)` if the log stops first, and with `Err(OutOfRange)` (or `Err(Trimmed)` after emptying the log past it) when a truncate drops the offset before it is durable.
-
-## Status and errors
-
-`log.status()` is a `LogStatus`: `Open`, `Failed` or `Closed`. A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over, its directory sync and a V1 index), `truncate`, or the last write of `close`. So does a panic in the log's writer task. The call that saw it, and every later one, gets `Err(Failed(cause))` with the same `cause`, the `io::Error` that stopped the log (a `truncate` that finds a damaged segment gets `Err(Corrupt)`, and later calls `Failed` with it as the cause); reopen the log. `Err(Io)` means the log goes on: a failed `trim`, open or read.
+A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over and its directory sync), `truncate`, or the last write of `close`. So does a panic in the log's writer task. The call that saw it, and every later one, gets `Err(Failed(cause))` with the same `cause`, the `io::Error` that stopped the log (a `truncate` that finds a damaged segment gets `Err(Corrupt)`, and later calls `Failed` with it as the cause); reopen the log. `Hooks::on_failed` gets the same cause once. `Err(Io)` means the log goes on: a failed `trim`, open or read; a failed V1 index write is only counted.
 
 A disk with no room for the next segment doesn't stop the log: the appends waiting for that segment, and the ones after them not yet durable, fail with `Err(DiskFull)`, and nothing of theirs is written. Their offsets go to the next appends, and the next batch tries the roll-over again. No room inside a segment is a failed write: it stops the log.
 
@@ -140,8 +134,8 @@ let log = Log::builder("/data/wal").commit_watch(&applied).hooks(Flush(db)).open
 
 ## Rewind and delete
 
-- `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot. Appends made after `truncate` is called fail with `Err(OutOfRange)` until it is done: it would drop them.
-- To start a log over at an offset (a snapshot installed past the head), delete it and open it again with `.initial_offset(offset)`, and in V1 `.initial_crc(crc)` for the chain. Both are used only when `open` creates the log; an existing log ignores them (a V1 log with no entry yet takes `initial_crc` again).
+- `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`. Appends made after `truncate` is called fail with `Err(OutOfRange)` until it is done: it would drop them.
+- To install a snapshot, delete the log when the snapshot starts, and open it again when the first entry after it arrives, with `.initial_offset(offset)`, and in V1 `.initial_crc(crc)` for the chain. Both are used only when `open` creates the log; an existing log ignores them (a V1 log with no entry yet takes `initial_crc` again).
 - `log.close()` writes what is pending; `log.delete()` also removes the directory. It renames it to `<dir>.deleting-<n>` and syncs the parent first, so a crash leaves the whole log or none of it, then removes the files off the thread. If that fails, `fanwal::remove(dir)` (or opening `dir` again) finishes it; `remove` also deletes a log that isn't open.
 
 [compio]: https://github.com/compio-rs/compio

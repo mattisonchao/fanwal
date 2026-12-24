@@ -8,7 +8,7 @@ description: fanwal's two segment formats, V1 and V2, how to pick one, how a V1 
 A log writes its segments in one format, set with `LogBuilder::format`, and reads segments of either. Unset, a log keeps the format on disk and a new one is `Format::V2`; V1 moves to V2 only with an explicit `.format(Format::V2)`.
 
 - **V2**, fanwal's own: each batch of appends is one record, framed into fragments in 32 KiB blocks with a CRC chained through the segment. Files are `<first offset, 20 digits>.seg`; trimmed files are kept as spares and reused.
-- **V1**: one record per entry, `size | previous CRC | CRC | entry` (big-endian `u32`s). The CRC is CRC-32C continued from the previous record's, so it chains across segments; an `EntryMeta` carries it as `checksum`, and the CRC its record chains from as `previous_checksum` (for the first entry of a new log, its `initial_crc`). An append resolves to the same `EntryMeta` that `entry.meta()` reads back; `entry.checksum()` is a shortcut. Files are `<first offset>.txnx`, preallocated with zeros (one byte past `segment_size`); a sealed segment has `<first offset>.idxx`, the CRC then each entry's position. The index is written beside the writer after a roll-over (fanwal reads it only when it opens a log, and rebuilds one that is missing or damaged); trims, truncates and close wait for it, so a closed directory always has it for the Go WAL. V1 segments are under 4 GiB and never recycled.
+- **V1**: one record per entry, `size | previous CRC | CRC | entry` (big-endian `u32`s). The CRC is CRC-32C continued from the previous record's, so it chains across segments; an `EntryMeta` carries it as `checksum`, and the CRC its record chains from as `previous_checksum` (for the first entry of a new log, its `initial_crc`). An append resolves to the same `EntryMeta` that `entry.meta()` reads back. Files are `<first offset>.txnx`, preallocated with zeros (one byte past `segment_size`); a sealed segment has `<first offset>.idxx`, the CRC then each entry's position. The index is written beside the writer after a roll-over (fanwal reads it only when it opens a log, and rebuilds one that is missing or damaged); trims, truncates and close wait for it, so a closed directory always has it for the Go WAL. V1 segments are under 4 GiB and never recycled.
 
 Both go through the same writer, cache and cursors: in V1 a batch becomes several records written in one write.
 
@@ -28,10 +28,10 @@ let log = Log::builder("/data/wal")
 let appended = log.append(b"entry").await?;
 let mut cursor = log.cursor(appended.offset)?;
 let entry = cursor.next().await?.expect("the entry");
-assert_eq!(entry.checksum(), appended.checksum);
+assert_eq!(entry.meta().checksum, appended.checksum);
 // Start over at an offset, the V1 chain from a given CRC: delete the log
 // and make it again.
-let seed = entry.checksum().unwrap_or(0);
+let seed = entry.meta().checksum.unwrap_or(0);
 log.delete().await?;
 let log = Log::builder("/data/wal")
     .format(Format::V1)

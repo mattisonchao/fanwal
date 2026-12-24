@@ -20,7 +20,7 @@ flowchart LR
 ## Writes
 
 - One writer coroutine per log owns the files. Appends copy into the open batch; the writer takes the whole batch, frames it as one record and writes it. Whatever arrives meanwhile is the next batch, so batches grow with load and there is no batch size to set.
-- A write is durable when it completes: files are opened with `O_DSYNC` on Linux (`F_FULLFSYNC` follows each write on macOS). With `sync(false)` appends resolve once written.
+- A write is durable when it completes: files are opened with `O_DSYNC` on Linux (`F_FULLFSYNC` follows each write on macOS).
 - With direct I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS, chosen by `IoMode::Auto` where the file system supports it) the last partial 4 KiB page stays in memory and each write rewrites it, followed by the new bytes, in one aligned write. Elsewhere (tmpfs, some overlay file systems) the buffered fallback writes only the new bytes.
 - A failed write, or a panic in the writer task, stops the log: every later call fails with `Error::Failed(cause)`, the same cause each time. Reopen it to recover. No room for the next segment is `Error::DiskFull` instead: the appends waiting for it fail, nothing is written, and the next batch tries again.
 
@@ -47,7 +47,7 @@ flowchart LR
 - A truncate at a batch boundary cuts the segment there and zeroes every old byte after the cut, so a record written there again can't chain on to the old ones. A truncate inside a batch first writes the entries it keeps into `cut.seg`, which a rename makes the segment starting at that batch (or the one it replaces, when the batch starts its segment); only then is the old segment zeroed from the batch on. A crash before the rename leaves the batch whole; opening the log removes `cut.seg`.
 - A truncate into a `.txn` segment of the format before V1 never writes that format: it removes the segments after it, zeroes it after the cut and rewrites its index, both durably, then starts a new segment at the new head. A crash part way leaves the log as it was or shorter, never with a hole; when it leaves the `.txn` segment last, opening seals it again from its data.
 - A truncate to or below the first offset (which empties the log) makes its new segment first, durable, as `reset-<base>.seg` (`reset-<base>.txnx` in V1); then the old segments go and it takes its name. Once that file exists emptying the log is decided: opening the log after a crash finishes it, so the log never forgets its head.
-- Each truncate ends a generation of the log and records the head it ended at. An `Append`, or a `wait_durable` future, remembers the generation it was made in: when that generation has ended, its offset was durable if it is below the head the generation ended at, and otherwise it never will be. Clones of an `Append` share one result, decided once.
+- Each truncate ends a generation of the log and records the head it ended at. An `Append` remembers the generation it was made in: when that generation has ended, its offset was durable if it is below the head the generation ended at, and otherwise it never will be.
 
 ## The cache
 
