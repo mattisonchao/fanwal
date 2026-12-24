@@ -10,8 +10,8 @@
 #
 # Usage: scripts/interop/run.sh <clone of the Go WAL's repository> [segment size] [io mode]
 #
-# Needs Go (the clone's toolchain version is fetched if needed) and cargo. Not
-# run in CI.
+# Needs Go (the clone's toolchain version is fetched if needed) and cargo. CI
+# runs it (the interop job) at several segment sizes, in both I/O modes.
 set -euo pipefail
 
 clone=$(realpath "${1:?usage: run.sh CLONE [SEGMENT_SIZE] [IO_MODE]}")

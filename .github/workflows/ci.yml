@@ -158,12 +158,54 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: just coverage --fail-under-lines 98
 
+  # V1 against the Go WAL, byte for byte, on real files (scripts/interop):
+  # the same plan run by both, a directory handed back and forth, and a
+  # directory that still holds the format before V1. Each segment size with
+  # direct I/O and the buffered fallback; an empty size is each script's
+  # default. The Go WAL's source is its public repository at a pinned commit.
+  interop:
+    name: Go WAL interop (${{ matrix.size || 'default' }}, ${{ matrix.mode }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # The repository and commit that hold the Go WAL.
+      GO_WAL_REPO: oxia-db/oxia
+      GO_WAL_REF: a48a21ec1951353e1b012b5962b15b911fd4519c
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ["65536", "98304", ""]
+        mode: [direct, buffered]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.GO_WAL_REPO }}
+          ref: ${{ env.GO_WAL_REF }}
+          path: go-wal
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go-wal/go.work
+          cache-dependency-path: go-wal/**/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: same plan, byte for byte
+        run: scripts/interop/run.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: handed back and forth
+        run: scripts/interop/switch.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: the format before V1
+        run: scripts/interop/before-v1.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+
   # The one required check. A job skipped on purpose (a docs-only pull
   # request) counts as passed; a failed or cancelled one fails this check.
   ci-result:
     name: ci-result
     if: always()
-    needs: [changes, docs, check, msrv, no-default-features, sim, coverage]
+    needs: [changes, docs, check, msrv, no-default-features, sim, coverage, interop]
     runs-on: ubuntu-latest
     steps:
       - env:

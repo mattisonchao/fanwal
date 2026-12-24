@@ -10,7 +10,8 @@
 #
 # Usage: scripts/interop/switch.sh <clone of the Go WAL's repository> [segment size] [io mode]
 #
-# Needs Go and cargo. Not run in CI.
+# Needs Go and cargo. CI runs it (the interop job) at several segment sizes,
+# in both I/O modes.
 set -euo pipefail
 
 clone=$(realpath "${1:?usage: switch.sh CLONE [SEGMENT_SIZE] [IO_MODE]}")
