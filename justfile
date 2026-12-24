@@ -12,6 +12,9 @@ sim_env := "RUSTFLAGS=\"--cfg compio_sim\" RUSTDOCFLAGS=\"--cfg compio_sim\" CAR
 # The crates whose unit-test coverage `just coverage` measures.
 coverage_crates := "-p fanwal -p fanwal-cache -p fanwal-codec -p fanwal-segment"
 
+# The seeds `sim-shard` runs twice, to check that they replay; the rest run once.
+sim_replay_seeds := "64"
+
 # List the recipes.
 default:
     @just --list
@@ -100,11 +103,25 @@ sim-test seeds="64" *args:
 sim-archive file="target/sim/sim.tar.zst":
     {{sim_env}} cargo nextest archive -p fanwal-integration --cargo-profile sim --archive-file {{file}}
 
+# Split seeds 0 to SEEDS-1 into shards for `sim-shard`, as a JSON list of
+# {first, last, count}: WIDTH seeds a shard, half that below $sim_replay_seeds,
+# which run twice. CI runs one job per shard: `just sim-plan 512 32`.
+sim-plan seeds width:
+    @first=0; shards=(); \
+    while [ "${first}" -lt {{seeds}} ]; do \
+        if [ "${first}" -lt {{sim_replay_seeds}} ]; then width=$(( {{width}} / 2 )); end={{sim_replay_seeds}}; \
+        else width={{width}}; end={{seeds}}; fi; \
+        end=$(( end < {{seeds}} ? end : {{seeds}} )); count=$(( end - first < width ? end - first : width )); \
+        shards+=("{\"first\":${first},\"last\":$(( first + count - 1 )),\"count\":${count}}"); \
+        first=$(( first + count )); \
+    done; \
+    (IFS=,; echo "[${shards[*]}]")
+
 # Run seeds FIRST to FIRST+COUNT-1 of every simulated test from an archive
-# (`sim-archive`). Seeds below 64 run twice to check that they replay, the
-# rest once: `just sim-shard target/sim/sim.tar.zst 64 32`.
+# (`sim-archive`). Seeds below $sim_replay_seeds run twice to check that they
+# replay, the rest once: `just sim-shard target/sim/sim.tar.zst 64 32`.
 sim-shard archive first count *args:
-    replay=$(( {{first}} < 64 ? 64 - {{first}} : 0 )); \
+    replay=$(( {{first}} < {{sim_replay_seeds}} ? {{sim_replay_seeds}} - {{first}} : 0 )); \
     COMPIO_SIM_FIRST_SEED={{first}} COMPIO_SIM_SEEDS={{count}} \
         COMPIO_SIM_CHECK_DETERMINISM=$(( replay > 0 )) COMPIO_SIM_CHECK_DETERMINISM_SEEDS=${replay} \
         cargo nextest run --archive-file {{archive}} --workspace-remap . --no-fail-fast {{args}}
