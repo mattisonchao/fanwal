@@ -160,10 +160,18 @@ async fn truncates_racing_appends_and_cursors() {
     let mut next = log.head();
     let mut acked = 0;
     for _ in 0..rounds {
-        assert_eq!(log.next_offset(), next, "the offset the next append gets");
+        assert_eq!(
+            log.next_offset_for_tests(),
+            next,
+            "the offset the next append gets"
+        );
         let append = |next: &mut u64| {
             let offset = *next;
-            assert_eq!(log.next_offset(), offset, "next_offset follows each append");
+            assert_eq!(
+                log.next_offset_for_tests(),
+                offset,
+                "next_offset follows each append"
+            );
             *next += 1;
             (offset, log.append(&entry(offset)))
         };
@@ -324,13 +332,13 @@ async fn appends_after_a_truncate_is_called_never_succeed_and_vanish() {
         let to = if compio_sim::rand::chance(0.3) {
             compio_sim::rand::range(0..log.first_offset() + 1)
         } else {
-            compio_sim::rand::range(log.first_offset()..log.next_offset() + 1)
+            compio_sim::rand::range(log.first_offset()..log.next_offset_for_tests() + 1)
         };
         let mut rewind: Pin<Box<dyn Future<Output = Result<(), Error>>>> =
             Box::pin(log.truncate(to));
         start(&mut rewind).await;
         let late: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
-            .map(|_| (log.next_offset(), appender.append()))
+            .map(|_| (log.next_offset_for_tests(), appender.append()))
             .collect();
         if compio_sim::rand::chance(0.5) {
             pause(3).await;

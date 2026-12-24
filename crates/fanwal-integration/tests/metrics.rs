@@ -429,7 +429,7 @@ async fn failed_appends_are_counted_by_what_went_wrong() {
 }
 
 #[compio_sim::test]
-async fn a_cloned_append_is_counted_once() {
+async fn a_failed_append_is_counted_once() {
     let run = Run::new();
     let dir = Path::new(DIR);
     let log = run.builder(dir, &[]).open().await.expect("opens");
@@ -439,23 +439,10 @@ async fn a_cloned_append_is_counted_once() {
         OpFilter::any().under(dir).kinds([DiskOp::Write]),
     );
     let append = log.append(b"lost");
-    let tasks: Vec<_> = (0..4)
-        .map(|_| {
-            let clone = append.clone();
-            compio::runtime::spawn(clone)
-        })
-        .collect();
     assert!(
         matches!(append.await, Err(Error::Failed(_))),
         "the write failed"
     );
-    for task in tasks {
-        let result = task.await.expect("the task finishes");
-        assert!(
-            matches!(result, Err(Error::Failed(_))),
-            "each clone: {result:?}"
-        );
-    }
     drop(log);
     Disk::current().stop_failing();
 

@@ -100,7 +100,7 @@ pub fn entry(offset: u64) -> Vec<u8> {
 }
 
 /// Appends with the entry bytes of the offset each append gets, which
-/// `Log::next_offset` tells.
+/// `Log::next_offset_for_tests` tells.
 #[derive(Clone)]
 pub struct Appender {
     log: Log,
@@ -113,7 +113,7 @@ impl Appender {
 
     /// Appends the next entry; the future resolves to its offset.
     pub fn append(&self) -> Append {
-        self.log.append(&entry(self.log.next_offset()))
+        self.log.append(&entry(self.log.next_offset_for_tests()))
     }
 }
 

@@ -343,7 +343,7 @@ async fn a_roll_over_while_closing_starts_no_trim() {
     let mut appends = Vec::new();
     let mut bytes = 0;
     while bytes < 3 * settings.segment_size() {
-        bytes += common::entry(log.next_offset()).len() as u64;
+        bytes += common::entry(log.next_offset_for_tests()).len() as u64;
         appends.push(appender.append());
     }
     let count = appends.len() as u64;

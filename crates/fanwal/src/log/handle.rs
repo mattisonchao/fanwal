@@ -1,15 +1,13 @@
 use std::fmt;
-use std::future::{Future, poll_fn};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::task::Poll;
 
 use fanwal_cache::CursorSlot;
 use fanwal_codec::BatchBuilder;
 
 use crate::error::Error;
 use crate::log::Append;
-use crate::log::{Format, LogBuilder, LogStatus};
+use crate::log::{Format, LogBuilder};
 use crate::read::Cursor;
 use crate::state::Reply;
 use crate::state::{Checksums, Command, Shared, Status};
@@ -195,68 +193,13 @@ impl Log {
     }
 
     /// The offset the next [`append`](Log::append) will get: the head plus
-    /// the entries appended and not yet durable.
+    /// the entries appended and not yet durable. Only under `--cfg
+    /// compio_sim`, for tests that tie an entry's bytes to its offset.
+    #[cfg(compio_sim)]
+    #[doc(hidden)]
     #[must_use]
-    pub fn next_offset(&self) -> u64 {
+    pub fn next_offset_for_tests(&self) -> u64 {
         self.shared.state.borrow().next_offset
-    }
-
-    /// Whether the log takes appends: open, stopped by a failed write
-    /// ([`LogStatus::Failed`]), or closed.
-    #[must_use]
-    pub fn status(&self) -> LogStatus {
-        self.shared.state.borrow().status.into()
-    }
-
-    /// A future that resolves once the entry at `offset` is durable: once
-    /// [`head`](Log::head) is past it. Like [`Append`], it borrows nothing,
-    /// and it waits for appends made by any handle. An offset already below
-    /// the head resolves at once, even when it was trimmed since: it was
-    /// durable. An offset not appended yet waits until it is appended and
-    /// durable.
-    ///
-    /// The future fails with [`Error::Failed`] or [`Error::Closed`] when the
-    /// log fails or closes before `offset` is durable. A
-    /// [`truncate`](Log::truncate) done after the call drops what isn't
-    /// durable yet, so `offset` then never becomes durable: the future fails
-    /// with [`Error::Trimmed`] when the truncate emptied the log past
-    /// `offset`, else with [`Error::OutOfRange`]. An `offset` that was
-    /// durable before the truncate resolves `Ok`, even though the entry is
-    /// gone.
-    pub fn wait_durable(&self, offset: u64) -> impl Future<Output = Result<(), Error>> + use<> {
-        let shared = self.shared.clone();
-        let generation = shared.state.borrow().generation;
-        poll_fn(move |cx| {
-            let state = shared.state.borrow();
-            let durable = if generation == state.generation {
-                offset < state.head
-            } else {
-                usize::try_from(generation)
-                    .ok()
-                    .and_then(|generation| state.ended_heads.get(generation))
-                    .is_some_and(|head| offset < *head)
-            };
-            Poll::Ready(if durable {
-                Ok(())
-            } else if generation != state.generation {
-                if offset < state.first_offset {
-                    Err(Error::Trimmed {
-                        first: state.first_offset,
-                    })
-                } else {
-                    Err(state.dropped(generation))
-                }
-            } else {
-                match state.status {
-                    Status::Failed => Err(state.failed()),
-                    Status::Closed => Err(Error::Closed),
-                    Status::Open => {
-                        shared.head.register(cx.waker());
-                        return Poll::Pending;
-                    }
-                }
-            })
-        })
     }
 
     /// Writes the open batch, waits for it, and closes the log for every

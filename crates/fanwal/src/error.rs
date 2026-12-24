@@ -45,6 +45,14 @@ pub enum Error {
     /// task panicked. Every call after that fails with this error and the
     /// same cause; entries already durable can still be read. Reopen the
     /// log to go on.
+    ///
+    /// What stops the log: a failed write or sync while writing a batch of
+    /// appends (with a segment roll-over and its directory sync), a failed
+    /// [`truncate`](crate::Log::truncate), a failed last write in
+    /// [`close`](crate::Log::close), or a panic in the writer task. A
+    /// failed [`trim`](crate::Log::trim), a failed V1 index write, or a
+    /// disk with no room for the next segment ([`Error::DiskFull`]),
+    /// doesn't stop the log.
     #[error("the log stopped after a failure; reopen it")]
     Failed(#[source] Arc<io::Error>),
     /// The log is closed.

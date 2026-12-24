@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -15,20 +14,15 @@ use crate::state::{Checksums, Shared, Status};
 /// The entry was copied when `append` was called, so the future borrows
 /// nothing, and dropping it doesn't cancel the write.
 ///
-/// Clones share one append: each resolves to the same result, which is
-/// decided (and counted in the metrics) once, by whichever clone sees it
-/// first. Dropping any of them doesn't cancel the write either.
-#[derive(Clone)]
+/// Appends resolve in offset order: when one resolves `Ok`, the appends
+/// made before it are durable too, so awaiting the last of a batch covers
+/// the batch.
 #[must_use = "the future resolves to the entry's offset once it is durable"]
 pub struct Append {
-    inner: Rc<Inner>,
-}
-
-struct Inner {
     /// What the append waits for; `None` when it failed before it was taken.
     waiting: Option<Waiting>,
-    /// The result, once a clone has seen it.
-    outcome: RefCell<Option<Result<EntryMeta, Error>>>,
+    /// The result, once there is one.
+    outcome: Option<Result<EntryMeta, Error>>,
 }
 
 struct Waiting {
@@ -50,25 +44,21 @@ impl Append {
         started: Started,
     ) -> Append {
         Append {
-            inner: Rc::new(Inner {
-                waiting: Some(Waiting {
-                    shared,
-                    offset,
-                    generation,
-                    checksums,
-                    started,
-                }),
-                outcome: RefCell::new(None),
+            waiting: Some(Waiting {
+                shared,
+                offset,
+                generation,
+                checksums,
+                started,
             }),
+            outcome: None,
         }
     }
 
     pub(crate) fn failed(error: Error) -> Append {
         Append {
-            inner: Rc::new(Inner {
-                waiting: None,
-                outcome: RefCell::new(Some(Err(error))),
-            }),
+            waiting: None,
+            outcome: Some(Err(error)),
         }
     }
 }
@@ -113,11 +103,11 @@ impl Future for Append {
     type Output = Result<EntryMeta, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = &*self.inner;
-        if let Some(outcome) = &*inner.outcome.borrow() {
+        let this = self.get_mut();
+        if let Some(outcome) = &this.outcome {
             return Poll::Ready(duplicate(outcome));
         }
-        let waiting = inner
+        let waiting = this
             .waiting
             .as_ref()
             .expect("an append without a result is waiting");
@@ -130,7 +120,7 @@ impl Future for Append {
             Err(error) => metrics.append_failed(error),
         }
         let copy = duplicate(&result);
-        *inner.outcome.borrow_mut() = Some(result);
+        this.outcome = Some(result);
         Poll::Ready(copy)
     }
 }

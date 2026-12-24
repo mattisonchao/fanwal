@@ -131,7 +131,7 @@ async fn a_close_with_appends_waiting_for_a_full_disk_closes() {
     let mut pending = Vec::new();
     let mut queued = 0;
     while queued < settings.segment_size() + 4096 {
-        queued += entry(log.next_offset()).len() as u64;
+        queued += entry(log.next_offset_for_tests()).len() as u64;
         pending.push(appender.append());
     }
     log.clone().close().await.expect("closes");

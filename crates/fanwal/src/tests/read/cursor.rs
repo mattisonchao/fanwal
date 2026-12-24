@@ -76,12 +76,12 @@ async fn read_sizes(log: &Log, sizes: &[usize], from: u64) {
         );
         if let Some(previous) = previous {
             assert_eq!(
-                read.checksum(),
+                read.meta().checksum,
                 Some(v1::checksum(previous, &read)),
                 "the CRC of {offset} chains from the record before"
             );
         }
-        previous = read.checksum();
+        previous = read.meta().checksum;
     }
 }
 
@@ -404,7 +404,7 @@ async fn read_chain(log: &Log, from: u64, to: u64, mut previous: u32) {
             Some(previous),
             "entry {offset} stores the CRC it chains from"
         );
-        previous = read.checksum().expect("a V1 CRC");
+        previous = read.meta().checksum.expect("a V1 CRC");
     }
 }
 
@@ -444,7 +444,7 @@ async fn v2_entries_have_no_crcs() {
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
-        (read.checksum(), read.meta().previous_checksum),
+        (read.meta().checksum, read.meta().previous_checksum),
         (None, None),
         "V2's CRC covers fragments"
     );
@@ -583,7 +583,7 @@ fn written(log: &Log, base: u64) -> u64 {
 /// Appends each payload, one record each: every append is awaited before
 /// the next.
 async fn append_each(log: &Log, payloads: &[Vec<u8>]) {
-    for (offset, payload) in (log.next_offset()..).zip(payloads) {
+    for (offset, payload) in (log.head()..).zip(payloads) {
         let got = log.append(payload).await.expect("appends").offset;
         assert_eq!(got, offset, "offsets in order");
     }

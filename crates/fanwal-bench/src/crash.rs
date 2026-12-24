@@ -123,15 +123,19 @@ pub(crate) fn child_command(args: &Args) -> Result<(), String> {
                 .open()
                 .await
                 .map_err(|error| error.to_string())?;
+            // Only this process appends, and nothing is in flight yet: the
+            // tasks count the offsets themselves, from the head.
+            let next = std::rc::Rc::new(std::cell::Cell::new(log.head()));
             let mut tasks = Vec::new();
             for _ in 0..32 {
                 let log = log.clone();
+                let next = next.clone();
                 tasks.push(compio::runtime::spawn(async move {
                     loop {
-                        // Only this process appends, so the next offset is
-                        // the one this append gets.
                         let offset = {
-                            let append = log.append(&entry(log.next_offset(), SIZE));
+                            let offset = next.get();
+                            next.set(offset + 1);
+                            let append = log.append(&entry(offset, SIZE));
                             append.await
                         };
                         let Ok(appended) = offset else { break };
