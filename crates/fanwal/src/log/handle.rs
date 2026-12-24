@@ -46,10 +46,19 @@ impl Log {
     /// The future borrows nothing, and dropping it doesn't cancel the write.
     /// Entries get offsets in the order `append` is called.
     ///
-    /// The future fails with [`Error::EntryTooLarge`] (nothing written),
+    /// The future fails with [`Error::Io`] of kind
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) for an empty entry
+    /// (nothing written: a V1 record of size 0 reads as the end of a segment),
+    /// [`Error::EntryTooLarge`] (nothing written),
     /// [`Error::OutOfRange`] when a truncate or reset called before it drops
     /// it, [`Error::Failed`] after a failed write, or [`Error::Closed`].
     pub fn append(&self, entry: &[u8]) -> Append {
+        if entry.is_empty() {
+            return self.failed(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an empty entry",
+            )));
+        }
         let max = self.shared.options.max_entry_size;
         if entry.len() > max {
             return self.failed(Error::EntryTooLarge {

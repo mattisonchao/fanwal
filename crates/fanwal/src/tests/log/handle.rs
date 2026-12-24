@@ -55,6 +55,26 @@ async fn an_entry_too_large_is_refused_without_an_offset() {
 }
 
 #[compio::test]
+async fn an_empty_entry_is_refused_without_an_offset() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let refused = log.append(&[]).await;
+    assert!(
+        matches!(&refused, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
+        "an empty entry is invalid input: {refused:?}"
+    );
+    assert!(
+        shared(&log).state.borrow().open_batch.is_none(),
+        "the empty entry went into no batch"
+    );
+    assert_eq!(
+        log.append(b"a").await.expect("appends").offset,
+        0,
+        "the refused entry took no offset"
+    );
+}
+
+#[compio::test]
 async fn appends_after_a_failure_or_close_are_refused() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");

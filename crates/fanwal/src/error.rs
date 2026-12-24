@@ -63,7 +63,8 @@ pub enum Error {
         /// The first such file.
         file: PathBuf,
     },
-    /// The file system failed.
+    /// The file system failed, or an argument is invalid: an empty entry is
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
     ///
     /// Some of these failures also stop the log: then
     /// [`Log::status`](crate::Log::status) is
