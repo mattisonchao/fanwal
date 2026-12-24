@@ -25,7 +25,8 @@ pub enum AnySegment {
 
 impl AnySegment {
     /// Creates the segment file at `path` in `dir`, whose first entry is
-    /// `base`, at least `len` bytes long (zeros), and makes its name durable.
+    /// `base`, at least `len` bytes long (zeros), and makes it and its name
+    /// durable.
     /// With `spare`, that file is renamed to `path` and reused instead.
     ///
     /// # Errors
@@ -46,6 +47,7 @@ impl AnySegment {
         let file = open_segment_file(path, true, direct, sync).await?;
         if file.metadata().await?.len() < len {
             file.set_len(len).await?;
+            file.sync_all().await?;
         }
         sync_dir(dir).await?;
         Ok(AnySegment::from_file(file, base, direct, sync))
