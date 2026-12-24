@@ -67,3 +67,10 @@ Our own rules, on top of the guide, are in [Code](#code): single thread and `!Se
 ## Releases
 
 Versions ship in order (0.1, 0.2, ...). A version ships only when every feature planned for it is implemented and tested; a release is never just a version bump.
+
+CI on pull requests and pushes to main is kept small (about ten minutes, 64 simulated seeds). The full run is on a release candidate, and a release reuses it:
+
+1. **RC tag.** On the release commit (version bumped), push the tag `vX.Y.Z-rc.N`.
+2. **Full run.** The tag starts `.github/workflows/rc.yml`: every check on Linux x86_64, arm64 and macOS, the Go WAL interop matrix, and 512 simulated seeds of every test. It sets the commit status `rc-result` on that commit. On a failure, fix it and tag the fixed commit `-rc.N+1`. (`gh workflow run rc.yml -f ref=<ref>` runs it by hand.)
+3. **Release tag on the same commit.** Only once `rc-result` passed: `gh api repos/mattisonchao/fanwal/commits/<sha>/status --jq '.statuses[] | select(.context == "rc-result") | .state'` must print `success`. Then tag that commit `vX.Y.Z`. Don't run the tests again.
+4. **Publish** from that tag, then write the release page.
