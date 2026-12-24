@@ -118,10 +118,8 @@ impl Writer {
         // before a command: the first write after it waits for its
         // directory sync, and a V1 index is on disk before its segment is
         // trimmed or cut, or the log closes.
-        let settled = match self.dir_synced().await {
-            Ok(()) => self.index_written().await,
-            Err(error) => Err(error),
-        };
+        self.index_written(shared).await;
+        let settled = self.dir_synced().await;
         if let Err(error) = &settled {
             self.fail(shared, error);
         }
@@ -140,13 +138,12 @@ impl Writer {
                     Err(error)
                 } else if shared.state.borrow().status == Status::Open {
                     // Writing the open batch may roll over once more.
-                    match self.flush(shared).await {
-                        Ok(()) => match self.index_written().await {
-                            Ok(()) => self.write_index(shared).await,
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
+                    let flushed = self.flush(shared).await;
+                    if flushed.is_ok() {
+                        self.index_written(shared).await;
+                        self.write_index(shared).await;
                     }
+                    flushed
                 } else {
                     Ok(())
                 };
@@ -294,14 +291,14 @@ impl Writer {
     }
 
     /// Waits for the index of the V1 segment sealed last, if it is still
-    /// being written.
-    async fn index_written(&mut self) -> Result<(), Error> {
+    /// being written. A failed write is counted, not fatal: an open
+    /// rebuilds a missing or bad index from its segment, as the Go WAL does.
+    async fn index_written(&mut self, shared: &Shared) {
         let Some(write) = self.index_write.take() else {
-            return Ok(());
+            return;
         };
-        match write.await {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(Error::Io(std::io::Error::other("the index write stopped"))),
+        if !matches!(write.await, Ok(Ok(()))) {
+            shared.metrics.index_write_failed();
         }
     }
 
@@ -581,33 +578,36 @@ impl Writer {
     }
 
     /// Writes the index file of the V1 segment being written, if it holds
-    /// entries. Not synced: a lost index is rebuilt from the segment.
-    async fn write_index(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+    /// entries. Not synced: a lost index is rebuilt from the segment, so a
+    /// failed write is only counted.
+    async fn write_index(&mut self, shared: &Rc<Shared>) {
         if self.format != Format::V1 || self.positions.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(base) = self.active.as_ref().map(Segment::base_offset) else {
-            return Ok(());
+            return;
         };
         let file = v1::encode_index(&self.positions);
-        write_index_file(&v1_index_path(&shared.dir, base), file).await?;
-        Ok(())
+        if write_v1_index(v1_index_path(&shared.dir, base), file)
+            .await
+            .is_err()
+        {
+            shared.metrics.index_write_failed();
+        }
     }
 
     /// Seals the segment being written. A V1 segment's index is written
     /// beside the writer (once the one before is done): readers and recovery
     /// don't need it, and commands wait for it.
     async fn seal_active(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
-        self.index_written().await?;
+        self.index_written(shared).await;
         if self.format == Format::V1
             && !self.positions.is_empty()
             && let Some(base) = self.active.as_ref().map(Segment::base_offset)
         {
             let file = v1::encode_index(&self.positions);
             let path = v1_index_path(&shared.dir, base);
-            self.index_write = Some(compio::runtime::spawn(async move {
-                write_index_file(&path, file).await
-            }));
+            self.index_write = Some(compio::runtime::spawn(write_v1_index(path, file)));
         }
         let mut old = self.active.take().expect("a segment being written");
         old.seal();
@@ -758,7 +758,7 @@ impl Writer {
         including: bool,
     ) -> Result<(), Error> {
         // A V1 index being written goes on disk before its segment goes.
-        self.index_written().await?;
+        self.index_written(shared).await;
         let bases: Vec<(u64, PathBuf, Option<PathBuf>)> = {
             let state = shared.state.borrow();
             state
@@ -1315,7 +1315,7 @@ impl Writer {
     /// after it, so the files on disk never have a hole.
     async fn trim(&mut self, shared: &Rc<Shared>, before: u64) -> Result<(), Error> {
         // A V1 index being written goes on disk before its segment goes.
-        self.index_written().await?;
+        self.index_written(shared).await;
         let victims: Vec<(u64, Format)> = {
             let state = shared.state.borrow();
             state
@@ -1413,6 +1413,16 @@ async fn zero_durably(path: &std::path::Path, at: u64, len: usize) -> Result<(),
     file.sync_data().await?;
     file.close().await?;
     Ok(())
+}
+
+/// Writes a V1 index file. A failed write removes what it left, if it can,
+/// so that no reader of the directory finds a torn index.
+async fn write_v1_index(path: PathBuf, file: Vec<u8>) -> std::io::Result<()> {
+    let written = write_index_file(&path, file).await;
+    if written.is_err() {
+        let _ = remove_file_if_exists(&path).await;
+    }
+    written
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
-use fanwal::{Error, Log, LogBuilder};
+use fanwal::{Error, Format, Log, LogBuilder};
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
@@ -32,7 +32,9 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 
-use common::{CHUNK, Fixed, Settings, SimCommit, append_all, entry, pause, segment_files};
+use common::{
+    CHUNK, Fixed, Settings, SimCommit, append_all, entry, file_names, pause, segment_files,
+};
 
 const DIR: &str = "/wal";
 
@@ -328,6 +330,7 @@ async fn every_series_is_there_once_the_log_opens() {
         "fanwal.cache.evictions",
         "fanwal.trims",
         "fanwal.truncates",
+        "fanwal.index.errors",
     ] {
         assert_eq!(get(&points, metric, &[]), 0, "{metric}");
     }
@@ -809,4 +812,53 @@ async fn a_failed_before_trim_is_counted_and_skips_the_trim() {
 /// ready), so that its files on disk and its metrics agree.
 async fn settle() {
     compio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[compio_sim::test]
+async fn a_failed_index_write_is_counted_and_the_log_goes_on() {
+    let run = Run::new();
+    let dir = Path::new(DIR);
+    let log = run
+        .builder(dir, &[])
+        .format(Format::V1)
+        .open()
+        .await
+        .expect("opens");
+    Disk::current().fail_at(
+        1,
+        libc::EIO,
+        OpFilter::any()
+            .under(dir.join("0.idxx"))
+            .kinds([DiskOp::Write]),
+    );
+    append_all(&log, 0..2000).await;
+    log.append(&entry(2000))
+        .await
+        .expect("the log goes on after the failed index write");
+    log.close().await.expect("closes");
+    Disk::current().stop_failing();
+    let names = file_names(dir).await;
+    assert!(
+        names.iter().filter(|name| name.ends_with(".txnx")).count() > 1,
+        "segment 0 was sealed: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "0.idxx"),
+        "the failed write left no torn index: {names:?}"
+    );
+    let points = run.collect(DIR);
+    assert_eq!(
+        get(&points, "fanwal.index.errors", &[]),
+        1,
+        "the index of segment 0"
+    );
+
+    let log = run
+        .builder(dir, &[])
+        .format(Format::V1)
+        .open()
+        .await
+        .expect("reopens, rebuilding the index");
+    read_all(&log, 0, 2001).await;
+    log.close().await.expect("closes");
 }

@@ -144,6 +144,7 @@ Logs that share a `Cache` (`LogBuilder::cache`) report per log: `fanwal.cache.us
 | `fanwal.trims` | counter | `{trim}` | Trims that succeeded, by `fanwal.trim.trigger` |
 | `fanwal.trim.errors` | counter | `{error}` | Automatic trims that failed, by `error.type`: `before_trim` when the hook failed and the trim was skipped, or the error removing files (`io`). A manual trim returns its error instead |
 | `fanwal.truncates` | counter | `{truncate}` | Truncates that succeeded |
+| `fanwal.index.errors` | counter | `{error}` | V1 index files (`.idxx`) that failed to write. Not fatal: the log goes on, and the next open rebuilds the index from its segment |
 | `fanwal.recovery.duration` | histogram | s | Time `open` takes, the scan of the last segment included |
 
 ## Sizes are up-down counters

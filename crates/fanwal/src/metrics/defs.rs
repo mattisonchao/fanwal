@@ -149,6 +149,11 @@ pub(crate) const TRUNCATES: Def = Def {
     unit: "{truncate}",
     description: "Truncates that succeeded",
 };
+pub(crate) const INDEX_ERRORS: Def = Def {
+    name: "fanwal.index.errors",
+    unit: "{error}",
+    description: "V1 index files that failed to write; an open rebuilds them from their segments",
+};
 pub(crate) const RECOVERY_DURATION: Def = Def {
     name: "fanwal.recovery.duration",
     unit: "s",

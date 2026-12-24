@@ -71,12 +71,13 @@ pub enum Error {
     /// [`LogStatus::Failed`](crate::LogStatus::Failed), every later call
     /// fails with [`Error::Failed`], and the log must be reopened. They are
     /// a failed write or sync of the log's files: writing a batch of appends
-    /// (with a segment roll-over, its directory sync and, in V1, the sealed
-    /// segment's index), [`truncate`](crate::Log::truncate),
+    /// (with a segment roll-over and its directory sync),
+    /// [`truncate`](crate::Log::truncate),
     /// [`reset`](crate::Log::reset), and the last write of
     /// [`close`](crate::Log::close). A failed [`trim`](crate::Log::trim)
     /// leaves the log open. Check `status()` after an `Io` error to tell
-    /// which happened.
+    /// which happened. A failed write of a V1 index file stops nothing: it
+    /// is counted in `fanwal.index.errors`, and an open rebuilds the index.
     #[error(transparent)]
     Io(#[from] io::Error),
 }
