@@ -58,7 +58,9 @@ It resolves at once for an offset already below the head (even one trimmed since
 
 ## Status and errors
 
-`log.status()` is a `LogStatus`: `Open`, `Failed` or `Closed`. A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over, its directory sync and a V1 index), `truncate`, `reset`, or the last write of `close`. The call that saw it gets `Err(Io)` or `Err(Failed)`, and every later one `Err(Failed)`; reopen the log. A failed `trim` leaves the log open, so after an `Err(Io)` check `status()` to tell which happened.
+`log.status()` is a `LogStatus`: `Open`, `Failed` or `Closed`. A failed write or sync of the log's files stops it: writing a batch (with a segment roll-over, its directory sync and a V1 index), `truncate`, `reset`, or the last write of `close`. So does a panic in the log's writer task. The call that saw it, and every later one, gets `Err(Failed(cause))` with the same `cause`, the `io::Error` that stopped the log (a `truncate` that finds a damaged segment gets `Err(Corrupt)`, and later calls `Failed` with it as the cause); reopen the log. `Err(Io)` means the log goes on: a failed `trim`, open or read.
+
+A disk with no room for the next segment doesn't stop the log: the appends waiting for that segment, and the ones after them not yet durable, fail with `Err(DiskFull)`, and nothing of theirs is written. Their offsets go to the next appends, and the next batch tries the roll-over again. No room inside a segment is a failed write: it stops the log.
 
 `log.downgrade()` gives a `WeakLog`, which doesn't keep the log alive; `weak.upgrade()` is `Some(log)` while a handle, cursor or pending append still holds it. A `Commit` that reads the log holds one (a `Log` in it would keep the log alive forever). `WeakLog::default()` points at nothing, to fill in once `open` returns: while `open` recovers a V1 log it may ask the `Commit` for its commit offset before any `Log` exists.
 

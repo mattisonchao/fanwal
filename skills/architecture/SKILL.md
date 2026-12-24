@@ -22,7 +22,7 @@ flowchart LR
 - One writer coroutine per log owns the files. Appends copy into the open batch; the writer takes the whole batch, frames it as one record and writes it. Whatever arrives meanwhile is the next batch, so batches grow with load and there is no batch size to set.
 - A write is durable when it completes: files are opened with `O_DSYNC` on Linux (`F_FULLFSYNC` follows each write on macOS). With `sync(false)` appends resolve once written.
 - With direct I/O (`O_DIRECT` on Linux, `F_NOCACHE` on macOS, chosen by `IoMode::Auto` where the file system supports it) the last partial 4 KiB page stays in memory and each write rewrites it, followed by the new bytes, in one aligned write. Elsewhere (tmpfs, some overlay file systems) the buffered fallback writes only the new bytes.
-- A failed write stops the log: later appends fail with `Error::Failed`. Reopen it to recover.
+- A failed write, or a panic in the writer task, stops the log: every later call fails with `Error::Failed(cause)`, the same cause each time. Reopen it to recover. No room for the next segment is `Error::DiskFull` instead: the appends waiting for it fail, nothing is written, and the next batch tries again.
 
 ## Segment files
 
