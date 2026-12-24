@@ -139,7 +139,12 @@ async fn read_chunk(
                 .await
                 .map_err(|error| io_error(error.into()))?;
             let shared = shared.upgrade().ok_or(LoadError::Gone)?;
-            if let Some(info) = shared.state.borrow_mut().segments.get_mut(&key.segment()) {
+            let mut state = shared.state.borrow_mut();
+            // The file opened may be one a truncate since replaced.
+            if !state.truncating
+                && state.generation == generation
+                && let Some(info) = state.segments.get_mut(&key.segment())
+            {
                 info.reader.get_or_insert_with(|| reader.clone());
             }
             reader

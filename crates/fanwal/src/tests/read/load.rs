@@ -338,3 +338,21 @@ async fn a_load_that_finishes_during_a_truncate_is_not_cached() {
         "a chunk read while a truncate ran isn't cached"
     );
 }
+
+#[compio::test]
+async fn a_file_opened_during_a_truncate_is_not_kept_as_the_segments_reader() {
+    let dir = temp_dir();
+    let log = rolled_over(builder(dir.path())).await;
+    let shared = shared(&log);
+    if let Some(info) = shared.state.borrow_mut().segments.get_mut(&0) {
+        info.reader = None;
+    }
+    let slot = start_load(&shared, ChunkKey::new(0, 1));
+    shared.state.borrow_mut().truncating = true;
+    finished(&slot).await.expect("the load finishes");
+    shared.state.borrow_mut().truncating = false;
+    assert!(
+        shared.state.borrow().segments[&0].reader.is_none(),
+        "the file it opened may be one the truncate replaced"
+    );
+}
