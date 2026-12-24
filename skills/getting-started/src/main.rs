@@ -1,5 +1,6 @@
 //! fanwal's getting-started example: one writer, two cursors, a truncate and
-//! a reopen, then a log that trims itself up to its applied offset. Run it
+//! a reopen, a follower's cursor that acks and rewinds, then a log that
+//! trims itself up to its applied offset. Run it
 //! with `cargo run -p skill-getting-started`.
 
 use std::time::Duration;
@@ -58,6 +59,17 @@ async fn main() -> Result<(), Error> {
         log.first_offset(),
         log.head()
     );
+
+    // A follower's cursor: ack what the follower made durable, and when the
+    // stream breaks, rewind to just after the ack and send again.
+    let mut follower = log.cursor(log.first_offset())?;
+    while follower.offset() < log.head() {
+        follower.next().await?;
+    }
+    follower.ack(0);
+    follower.rewind();
+    let again = follower.next().await?.expect("an entry");
+    println!("rewound: entry {} again", again.offset());
 
     log.delete().await?;
 

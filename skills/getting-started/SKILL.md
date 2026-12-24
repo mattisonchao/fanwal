@@ -1,6 +1,6 @@
 ---
 name: getting-started
-description: Open a fanwal log, append entries, read them with cursors, trim it (by hand or up to the applied offset), react to it with hooks, truncate and delete it. Use when starting with fanwal.
+description: Open a fanwal log, append entries, read them with cursors (and ack and rewind a follower's cursor), trim it (by hand or up to the applied offset), react to it with hooks, truncate and delete it. Use when starting with fanwal.
 ---
 
 # Getting started
@@ -75,6 +75,38 @@ while let Some(entry) = cursor.next().await? {
 ```
 
 A cursor is also a `futures_core::Stream`. An `Entry` points into the shared cache without a copy and keeps its chunk in memory while you hold it, so drop entries promptly.
+
+## Replication
+
+A replication leader keeps one cursor per follower and acks it with what the follower made durable. `cursor.ack(offset)` is cumulative and only moves forward (a lower or repeated ack does nothing); `cursor.acked()` reads it back. `cursor.rewind()` moves the cursor to just after the ack (to where it was opened, before any ack) and drops what it held in memory.
+
+```rust
+let mut cursor = log.cursor(follower_next)?;
+loop {
+    if let Some(durable) = follower.durable() {
+        cursor.ack(durable);
+    }
+    match cursor.next().await {
+        Ok(Some(entry)) => {
+            if follower.send(&entry).await.is_err() {
+                cursor.rewind();               // the stream broke: send again after the ack
+            }
+        }
+        Ok(None) => break,                     // the log closed
+        Err(Error::Trimmed { first }) => {
+            follower.install_snapshot(first - 1).await?;
+            cursor.ack(first - 1);             // the snapshot holds everything up to it
+            cursor.rewind();                   // on from the entry after it
+        }
+        Err(error) => return Err(error),
+    }
+}
+```
+
+- After a rewind, `next` behaves like a new cursor at that offset: `Err(Trimmed)` below the first offset, a wait at the head, `Err(OutOfRange)` past it (an ack past the head, or a `truncate` that dropped acked entries) until the head passes it. These errors leave the cursor where it is, so it can be acked and rewound again.
+- An ack may be past what the cursor read (a snapshot) or before where it was opened.
+- Acks don't hold back trimming or keep chunks in memory: trimming follows the applied watch only, and a follower left behind gets `Trimmed` and then a snapshot.
+- A rewind works the same on a cursor read as a `Stream`, one that already returned an error, and one idle past `cursor_ttl`. During a `truncate`, `next` waits for it, then reads what is in the log after it.
 
 ## Trimming
 
