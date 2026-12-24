@@ -33,7 +33,8 @@ use opentelemetry_sdk::metrics::{
 };
 
 use common::{
-    CHUNK, Fixed, Settings, SimCommit, append_all, entry, file_names, pause, segment_files,
+    BLOCK, CHUNK, Fixed, Settings, SimCommit, append_all, entry, file_names, own_buffer, pause,
+    segment_files,
 };
 
 const DIR: &str = "/wal";
@@ -158,7 +159,7 @@ impl Run {
         attributes.extend_from_slice(extra);
         self.settings
             .builder(dir)
-            .memory_limit(MEMORY)
+            .buffer(&own_buffer(MEMORY))
             .meter_provider(&METRICS.0)
             .metric_attributes(&attributes)
     }
@@ -519,6 +520,8 @@ async fn a_reopened_log_reads_from_disk_and_prefetches() {
     let log = run
         .builder(dir, &[])
         .prefetch(1)
+        // Two chunks a segment, so a miss has a next chunk to prefetch.
+        .segment_size(2 * CHUNK as u64)
         .open()
         .await
         .expect("opens");
@@ -533,6 +536,7 @@ async fn a_reopened_log_reads_from_disk_and_prefetches() {
     let log = run
         .builder(dir, &[])
         .prefetch(1)
+        .segment_size(2 * CHUNK as u64)
         .open()
         .await
         .expect("reopens");
@@ -559,8 +563,8 @@ async fn a_reopened_log_reads_from_disk_and_prefetches() {
         "reads from disk"
     );
     assert!(
-        get(&points, "fanwal.disk.io", &read) >= bytes_before + CHUNK as i64,
-        "every read is a whole chunk"
+        get(&points, "fanwal.disk.io", &read) >= bytes_before + 2 * BLOCK as i64,
+        "every read is a whole chunk, at least two blocks"
     );
     // Counters add up across the two opens of the same directory.
     assert_eq!(
@@ -576,7 +580,7 @@ async fn a_small_cache_counts_its_evictions() {
     let run = Run::new();
     let log = run
         .builder(Path::new(DIR), &[])
-        .memory_limit(2 * CHUNK)
+        .buffer(&own_buffer(2 * CHUNK))
         .open()
         .await
         .expect("opens");

@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
-use fanwal::{IoMode, Log};
+use fanwal::{Buffer, IoMode, Log, Permits};
 
 use crate::args::{Args, mode_name, parse_mode};
 use crate::data::{percentile, run_dir};
@@ -170,7 +170,7 @@ async fn fanout_run(
     let path = run_dir(dir, "fanout");
     let log = Log::builder(&path)
         .io_mode(mode)
-        .memory_limit(memory)
+        .buffer(&Buffer::new(&Permits::new(memory)).map_err(|error| error.to_string())?)
         .max_entry_size(size.max(1024))
         .open()
         .await

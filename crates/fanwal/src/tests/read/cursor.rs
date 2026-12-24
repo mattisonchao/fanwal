@@ -536,7 +536,7 @@ async fn forgotten_joined_records_are_pruned() {
         .io_mode(crate::testing::io_mode())
         .chunk_size(CHUNK)
         .segment_size(64 * CHUNK as u64)
-        .memory_limit(16 * CHUNK)
+        .buffer(&crate::testing::own_buffer(16 * CHUNK))
         .max_entry_size(16 << 10)
         .open()
         .await

@@ -1,20 +1,28 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fanwal_cache::CHUNK_SIZE;
 use fanwal_codec::{BATCH_HEADER_SIZE, BLOCK_SIZE, RecordWriter};
 use fanwal_segment::IoMode;
 
 use crate::error::Error;
 use crate::log::Log;
-use crate::log::{Cache, Commit, CommitSource, CommitWatch, Format};
+use crate::log::{Buffer, Commit, CommitSource, CommitWatch, Format, Permits};
+
+/// The memory of a log opened without a [`Buffer`]: permits of its own.
+pub(crate) const DEFAULT_MEMORY: usize = 64 << 20;
+
+/// The smallest segment: two blocks.
+pub(crate) const MIN_SEGMENT_SIZE: u64 = 2 * BLOCK_SIZE as u64;
 
 /// The settings of a log.
 #[derive(Clone, Debug)]
 pub(crate) struct Options {
-    pub(crate) memory_limit: usize,
-    pub(crate) max_entry_size: usize,
+    /// A cap on entries below the largest a segment holds.
+    pub(crate) max_entry_size: Option<usize>,
     pub(crate) prefetch: usize,
     pub(crate) cursor_ttl: Duration,
+    /// [`CHUNK_SIZE`]; unit tests make it smaller to cross chunks sooner.
     pub(crate) chunk_size: usize,
     pub(crate) segment_size: u64,
     pub(crate) recycle_segments: usize,
@@ -41,18 +49,17 @@ pub(crate) struct Options {
     /// The quorum commit offset: the barrier.
     pub(crate) quorum_commit_watch: Option<CommitWatch>,
     pub(crate) commit: Option<CommitSource>,
-    /// A cache shared with other logs, which replaces `memory_limit`.
-    pub(crate) cache: Option<Cache>,
+    /// The thread's buffer; without one, `open` makes one of the log's own.
+    pub(crate) buffer: Option<Buffer>,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options {
-            memory_limit: 64 << 20,
-            max_entry_size: 1 << 20,
+            max_entry_size: None,
             prefetch: 1,
             cursor_ttl: Duration::from_secs(30),
-            chunk_size: 256 << 10,
+            chunk_size: CHUNK_SIZE,
             segment_size: 64 << 20,
             recycle_segments: 2,
             io_mode: IoMode::Auto,
@@ -68,7 +75,7 @@ impl Default for Options {
             commit_watch: None,
             quorum_commit_watch: None,
             commit: None,
-            cache: None,
+            buffer: None,
         }
     }
 }
@@ -78,22 +85,65 @@ impl Options {
         self.chunk_size as u64
     }
 
-    /// The memory the log's cache may take: the shared cache's limit, or
-    /// `memory_limit`.
-    pub(crate) fn cache_limit(&self) -> usize {
-        self.cache
-            .as_ref()
-            .map_or(self.memory_limit, Cache::memory_limit)
+    /// The length of chunk `index` of a segment: a whole chunk, or what is
+    /// left of the segment for its last one.
+    pub(crate) fn chunk_len(&self, index: u64) -> usize {
+        let start = index * self.chunk_size_u64();
+        let left = self.segment_size.saturating_sub(start);
+        usize::try_from(left).map_or(self.chunk_size, |left| left.min(self.chunk_size))
     }
 
-    /// How many chunks recovery keeps to warm the cache: what the cache has
+    /// The log's buffer: the one it was given, or a new one of its own.
+    pub(crate) fn buffer(&mut self) -> Buffer {
+        self.buffer
+            .get_or_insert_with(|| {
+                Buffer::new(&Permits::new(DEFAULT_MEMORY))
+                    .expect("new permits have room for a buffer's minimum")
+            })
+            .clone()
+    }
+
+    /// How many chunks recovery keeps to warm the cache: what the buffer has
     /// room for, and at least two.
     pub(crate) fn warm_chunks(&self) -> usize {
-        let room = match &self.cache {
-            Some(cache) => cache.memory_limit().saturating_sub(cache.used()),
-            None => self.memory_limit,
-        };
+        let room = self
+            .buffer
+            .as_ref()
+            .map_or(DEFAULT_MEMORY, |buffer| buffer.inner().room());
         (room / self.chunk_size).max(2)
+    }
+
+    /// The largest entry a segment holds: with its 12-byte header in V1,
+    /// framed as a batch of one in V2.
+    pub(crate) fn largest_entry(&self, format: Format) -> usize {
+        let size = usize::try_from(self.segment_size).unwrap_or(usize::MAX);
+        match format {
+            Format::V1 => size.saturating_sub(fanwal_codec::v1::HEADER_SIZE),
+            Format::V2 => {
+                // The largest that fits wherever a record starts, by
+                // bisection: the framing grows with the entry.
+                let fits = |entry: usize| {
+                    RecordWriter::max_encoded_len(entry + BATCH_HEADER_SIZE + 10) <= size
+                };
+                let (mut fitting, mut too_large) = (0, size);
+                while too_large - fitting > 1 {
+                    let middle = fitting + (too_large - fitting) / 2;
+                    if fits(middle) {
+                        fitting = middle;
+                    } else {
+                        too_large = middle;
+                    }
+                }
+                fitting
+            }
+        }
+    }
+
+    /// The largest entry `append` takes: the cap, or what a segment of the
+    /// log's format holds.
+    pub(crate) fn max_entry(&self) -> usize {
+        let largest = self.largest_entry(self.format);
+        self.max_entry_size.map_or(largest, |cap| cap.min(largest))
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -109,28 +159,14 @@ impl Options {
                 ),
             );
         }
-        if self.segment_size < 2 * self.chunk_size_u64()
-            || !self.segment_size.is_multiple_of(self.chunk_size_u64())
+        if self.segment_size < MIN_SEGMENT_SIZE
+            || !self.segment_size.is_multiple_of(BLOCK_SIZE as u64)
         {
             return invalid(
                 "segment_size",
                 format!(
-                    "{} is not a whole number of chunks of {}, at least two",
-                    self.segment_size, self.chunk_size
-                ),
-            );
-        }
-        if self.cache_limit() < 2 * self.chunk_size {
-            return invalid(
-                if self.cache.is_some() {
-                    "cache"
-                } else {
-                    "memory_limit"
-                },
-                format!(
-                    "{} is less than two chunks of {}",
-                    self.cache_limit(),
-                    self.chunk_size
+                    "{} is not a whole number of {BLOCK_SIZE}-byte blocks, at least {MIN_SEGMENT_SIZE}",
+                    self.segment_size
                 ),
             );
         }
@@ -147,34 +183,23 @@ impl Options {
         fn invalid(name: &'static str, reason: String) -> Result<(), Error> {
             Err(Error::InvalidOption { name, reason })
         }
-        if format == Format::V1 {
-            if self.segment_size > u64::from(u32::MAX) {
-                return invalid(
-                    "segment_size",
-                    format!("{} is 4 GiB or more, too large for V1", self.segment_size),
-                );
-            }
-            let framed = self.max_entry_size as u64 + fanwal_codec::v1::HEADER_SIZE as u64;
-            if self.max_entry_size == 0 || framed > self.segment_size {
+        if format == Format::V1 && self.segment_size > u64::from(u32::MAX) {
+            return invalid(
+                "segment_size",
+                format!("{} is 4 GiB or more, too large for V1", self.segment_size),
+            );
+        }
+        if let Some(cap) = self.max_entry_size {
+            let largest = self.largest_entry(format);
+            if cap == 0 || cap > largest {
                 return invalid(
                     "max_entry_size",
                     format!(
-                        "{} must be at least 1 and, with its 12-byte header, at most segment_size {}",
-                        self.max_entry_size, self.segment_size
+                        "{cap} must be at least 1 and at most {largest}, the largest entry a {:?} segment of {} holds",
+                        format, self.segment_size
                     ),
                 );
             }
-            return Ok(());
-        }
-        let largest = RecordWriter::max_encoded_len(self.max_entry_size + BATCH_HEADER_SIZE + 10);
-        if self.max_entry_size == 0 || largest as u64 > self.segment_size / 4 {
-            return invalid(
-                "max_entry_size",
-                format!(
-                    "{} must be at least 1 and, framed, at most a quarter of segment_size {}",
-                    self.max_entry_size, self.segment_size
-                ),
-            );
         }
         Ok(())
     }
@@ -186,7 +211,7 @@ impl Options {
 /// ```no_run
 /// # async fn example() -> Result<(), fanwal::Error> {
 /// let log = fanwal::Log::builder("/data/wal")
-///     .memory_limit(16 << 20)
+///     .buffer(&fanwal::Buffer::new(&fanwal::Permits::new(16 << 20))?)
 ///     .segment_size(64 << 20)
 ///     .open()
 ///     .await?;
@@ -208,32 +233,25 @@ impl LogBuilder {
         }
     }
 
-    /// All the log's memory: cached chunks, shared by every cursor. Default
-    /// 64 MiB. Chunks that cursors or entries hold can take it over the
-    /// limit; nothing else does. Ignored when the log is given a shared
-    /// [`cache`](LogBuilder::cache).
-    pub fn memory_limit(mut self, bytes: usize) -> LogBuilder {
-        self.options.memory_limit = bytes;
+    /// Caches the log's chunks in `buffer`, the thread's [`Buffer`], shared
+    /// with the other logs of the thread opened with it; see [`Buffer`] for
+    /// how they share it. The log gives its chunks back when it closes or
+    /// its last handle drops. Default: a buffer of the log's own, over
+    /// [`Permits`] of 64 MiB of its own.
+    pub fn buffer(mut self, buffer: &Buffer) -> LogBuilder {
+        self.options.buffer = Some(buffer.clone());
         self
     }
 
-    /// Reads through `cache`, a memory budget shared with other logs of the
-    /// thread, instead of a cache of its own; [`memory_limit`](LogBuilder::memory_limit)
-    /// is then ignored. The log keeps its own chunks in it and gives them
-    /// back when it closes or its last handle drops; see [`Cache`] for how
-    /// the logs share it. Default none: a cache of the log's own.
+    /// A cap on the entries `append` takes, below the largest a segment
+    /// holds: `segment_size` - 12 in V1, and in V2 about `segment_size` less
+    /// the framing of its blocks (7 bytes per 32 KiB block, and a few more).
+    /// Default none: the largest a segment holds.
     ///
-    /// Opening fails with [`Error::InvalidOption`] when the cache's limit is
-    /// less than two of this log's chunks.
-    pub fn cache(mut self, cache: &Cache) -> LogBuilder {
-        self.options.cache = Some(cache.clone());
-        self
-    }
-
-    /// The largest entry `append` takes. Default 1 MiB; framed, at most a
-    /// quarter of `segment_size`.
+    /// Opening fails with [`Error::InvalidOption`] for 0 or a cap above the
+    /// largest a segment holds.
     pub fn max_entry_size(mut self, bytes: usize) -> LogBuilder {
-        self.options.max_entry_size = bytes;
+        self.options.max_entry_size = Some(bytes);
         self
     }
 
@@ -252,13 +270,17 @@ impl LogBuilder {
         self
     }
 
-    /// The cache's unit, a whole number of 32 KiB blocks. Default 256 KiB.
-    pub fn chunk_size(mut self, bytes: usize) -> LogBuilder {
+    /// The cache's unit, 256 KiB outside tests: smaller chunks make tests
+    /// cross chunks sooner.
+    #[cfg(test)]
+    pub(crate) fn chunk_size(mut self, bytes: usize) -> LogBuilder {
         self.options.chunk_size = bytes;
         self
     }
 
-    /// The size of a segment file, a whole number of chunks. Default 64 MiB.
+    /// The size of a segment file: a whole number of 32 KiB blocks, at
+    /// least 64 KiB. Default 64 MiB. The cache reads a segment in chunks of
+    /// 256 KiB; its last chunk may be shorter.
     pub fn segment_size(mut self, bytes: u64) -> LogBuilder {
         self.options.segment_size = bytes;
         self

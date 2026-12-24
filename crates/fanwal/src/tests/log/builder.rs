@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use fanwal_cache::CHUNK_SIZE;
+
 use super::*;
 use crate::testing::TestCommit;
 
@@ -11,8 +13,7 @@ fn options(format: Format) -> Options {
     Options {
         chunk_size: CHUNK,
         segment_size: SEGMENT,
-        memory_limit: 2 * CHUNK,
-        max_entry_size: 1000,
+        max_entry_size: Some(1000),
         format,
         requested_format: Some(format),
         ..Options::default()
@@ -57,7 +58,7 @@ async fn the_builder_sets_each_option() {
     let commit = TestCommit::new(Path::new("/somewhere"));
     commit.commit(8);
     let built = Log::builder("/somewhere")
-        .memory_limit(1)
+        .buffer(&crate::testing::own_buffer(1))
         .max_entry_size(2)
         .prefetch(3)
         .cursor_ttl(Duration::from_secs(4))
@@ -74,7 +75,7 @@ async fn the_builder_sets_each_option() {
     assert_eq!(built.dir, PathBuf::from("/somewhere"), "the directory");
     assert_eq!(
         (
-            options.memory_limit,
+            options.buffer.as_ref().map(Buffer::used),
             options.max_entry_size,
             options.prefetch,
             options.cursor_ttl,
@@ -82,7 +83,7 @@ async fn the_builder_sets_each_option() {
             options.segment_size,
             options.recycle_segments,
         ),
-        (1, 2, 3, Duration::from_secs(4), 5, 6, 7),
+        (Some(0), Some(2), 3, Duration::from_secs(4), 5, 6, 7),
         "each setter sets its own option"
     );
     assert_eq!(options.io_mode, IoMode::Buffered, "the I/O mode");
@@ -115,63 +116,85 @@ fn chunks_are_whole_blocks() {
     let options = Options {
         chunk_size: 2 * BLOCK_SIZE,
         segment_size: 4 * 2 * BLOCK_SIZE as u64,
-        memory_limit: 4 * BLOCK_SIZE,
         ..options(Format::V2)
     };
     assert!(options.validate().is_ok(), "two blocks make a chunk");
 }
 
 #[test]
-fn segments_are_at_least_two_whole_chunks() {
-    for segment_size in [CHUNK as u64, SEGMENT + 1, SEGMENT - 1, 0] {
+fn segments_are_whole_blocks_and_at_least_two() {
+    let block = BLOCK_SIZE as u64;
+    for segment_size in [block, 2 * block + 1, 3 * block - 1, 0, 1000] {
         let options = Options {
             segment_size,
             ..options(Format::V2)
         };
         assert_eq!(refused(&options), "segment_size", "{segment_size} bytes");
     }
-    let options = Options {
-        segment_size: 2 * CHUNK as u64,
-        max_entry_size: 100,
-        ..options(Format::V2)
-    };
-    assert!(options.validate().is_ok(), "two chunks make a segment");
+    for segment_size in [2 * block, 3 * block, 9 * block] {
+        let options = Options {
+            segment_size,
+            chunk_size: CHUNK_SIZE,
+            ..options(Format::V2)
+        };
+        assert!(
+            options.validate().is_ok(),
+            "{segment_size} bytes: not a whole number of chunks is fine"
+        );
+    }
 }
 
 #[test]
-fn the_memory_holds_at_least_two_chunks() {
+fn a_segments_last_chunk_may_be_shorter() {
     let options = Options {
-        memory_limit: 2 * CHUNK - 1,
-        ..options(Format::V2)
+        segment_size: 9 * BLOCK_SIZE as u64,
+        chunk_size: CHUNK_SIZE,
+        ..Options::default()
     };
-    assert_eq!(refused(&options), "memory_limit", "under two chunks");
-}
-
-#[test]
-fn a_v2_entry_framed_fits_in_a_quarter_segment() {
-    let largest = (0..SEGMENT as usize)
-        .rev()
-        .find(|size| {
-            Options {
-                max_entry_size: *size,
-                ..options(Format::V2)
-            }
-            .validate()
-            .is_ok()
-        })
-        .expect("some entry size is valid");
-    let framed = RecordWriter::max_encoded_len(largest + BATCH_HEADER_SIZE + 10) as u64;
-    assert!(
-        framed <= SEGMENT / 4,
-        "the largest entry, {largest} bytes, frames into a quarter segment"
+    assert_eq!(options.chunk_len(0), CHUNK_SIZE);
+    assert_eq!(options.chunk_len(1), BLOCK_SIZE, "the ninth block alone");
+    assert_eq!(options.chunk_len(2), 0, "past the segment");
+    let small = Options {
+        segment_size: 2 * BLOCK_SIZE as u64,
+        ..options
+    };
+    assert_eq!(
+        small.chunk_len(0),
+        2 * BLOCK_SIZE,
+        "a segment under a chunk"
     );
-    let refused_size = Options {
-        max_entry_size: largest + 1,
-        ..options(Format::V2)
-    };
-    assert_eq!(refused(&refused_size), "max_entry_size", "one byte more");
+}
+
+#[test]
+fn a_v2_entry_takes_about_a_segment() {
+    for segment_size in [SEGMENT, 2 * BLOCK_SIZE as u64, 64 << 20] {
+        let options = Options {
+            segment_size,
+            max_entry_size: None,
+            ..options(Format::V2)
+        };
+        let largest = options.largest_entry(Format::V2);
+        let framed = RecordWriter::max_encoded_len(largest + BATCH_HEADER_SIZE + 10) as u64;
+        assert!(framed <= segment_size, "{largest} frames into the segment");
+        let blocks = segment_size / BLOCK_SIZE as u64;
+        assert!(
+            largest as u64 + 12 * blocks + 64 >= segment_size,
+            "{largest} is about all of {segment_size}"
+        );
+        assert_eq!(options.max_entry(), largest, "no cap: the largest");
+        let capped = Options {
+            max_entry_size: Some(largest),
+            ..options.clone()
+        };
+        assert!(capped.validate().is_ok(), "a cap of the largest");
+        let over = Options {
+            max_entry_size: Some(largest + 1),
+            ..options.clone()
+        };
+        assert_eq!(refused(&over), "max_entry_size", "one byte more");
+    }
     let zero = Options {
-        max_entry_size: 0,
+        max_entry_size: Some(0),
         ..options(Format::V2)
     };
     assert_eq!(refused(&zero), "max_entry_size", "an entry of no bytes");
@@ -181,20 +204,30 @@ fn a_v2_entry_framed_fits_in_a_quarter_segment() {
 fn a_v1_entry_with_its_header_fits_in_a_segment() {
     let header = fanwal_codec::v1::HEADER_SIZE;
     let fits = Options {
-        max_entry_size: SEGMENT as usize - header,
+        max_entry_size: Some(SEGMENT as usize - header),
         ..options(Format::V1)
     };
     assert!(
         fits.validate().is_ok(),
         "V1 takes an entry as large as a segment less its header"
     );
+    assert_eq!(fits.max_entry(), SEGMENT as usize - header);
+    let uncapped = Options {
+        max_entry_size: None,
+        ..options(Format::V1)
+    };
+    assert_eq!(
+        uncapped.max_entry(),
+        SEGMENT as usize - header,
+        "the default"
+    );
     let too_large = Options {
-        max_entry_size: SEGMENT as usize - header + 1,
+        max_entry_size: Some(SEGMENT as usize - header + 1),
         ..options(Format::V1)
     };
     assert_eq!(refused(&too_large), "max_entry_size", "one byte more");
     let zero = Options {
-        max_entry_size: 0,
+        max_entry_size: Some(0),
         ..options(Format::V1)
     };
     assert_eq!(refused(&zero), "max_entry_size", "an entry of no bytes");
@@ -203,19 +236,27 @@ fn a_v1_entry_with_its_header_fits_in_a_segment() {
         requested_format: Some(Format::V2),
         ..fits
     };
-    assert_eq!(refused(&v2), "max_entry_size", "V2 frames into a quarter");
+    assert_eq!(refused(&v2), "max_entry_size", "V2 frames its blocks");
+}
+
+#[test]
+fn a_cap_lowers_the_largest_entry() {
+    let capped = Options {
+        max_entry_size: Some(100),
+        ..options(Format::V2)
+    };
+    assert_eq!(capped.max_entry(), 100);
 }
 
 #[test]
 fn a_v1_segment_is_under_4_gib() {
-    let chunk = 1 << 20;
     let at = |segment_size: u64| Options {
-        chunk_size: chunk,
         segment_size,
-        memory_limit: 2 * chunk,
+        chunk_size: CHUNK_SIZE,
         ..options(Format::V1)
     };
-    let largest = u64::from(u32::MAX) / chunk as u64 * chunk as u64;
+    let block = BLOCK_SIZE as u64;
+    let largest = u64::from(u32::MAX) / block * block;
     assert!(at(largest).validate().is_ok(), "just under 4 GiB");
     assert_eq!(refused(&at(1 << 32)), "segment_size", "4 GiB");
     assert!(
@@ -234,7 +275,7 @@ fn a_v1_segment_is_under_4_gib() {
 fn the_general_checks_come_before_the_format_checks() {
     let options = Options {
         chunk_size: 1000,
-        max_entry_size: 0,
+        max_entry_size: Some(0),
         ..options(Format::V1)
     };
     assert_eq!(
@@ -276,22 +317,27 @@ async fn a_log_records_through_its_meter_provider() {
 }
 
 #[test]
-fn a_shared_cache_replaces_the_memory_limit() {
-    let cache = Cache::new(4 * CHUNK);
-    let shared = Options {
-        memory_limit: 1,
-        cache: Some(cache.clone()),
+fn a_buffer_is_kept_and_counted_to_warm_the_cache() {
+    let buffer = crate::testing::own_buffer(4 * CHUNK);
+    let mut given = Options {
+        buffer: Some(buffer.clone()),
         ..options(Format::V2)
     };
-    assert!(shared.validate().is_ok(), "memory_limit is ignored");
-    assert_eq!(shared.cache_limit(), 4 * CHUNK);
-    assert_eq!(shared.warm_chunks(), 4, "the whole cache is free");
-    let too_small = Options {
-        cache: Some(Cache::new(2 * CHUNK - 1)),
+    assert_eq!(given.warm_chunks(), 4, "the whole buffer is free");
+    assert_eq!(given.buffer().inner().min(), 4 * CHUNK, "the one given");
+    let mut own = options(Format::V2);
+    assert_eq!(own.warm_chunks(), 2048, "64 MiB of its own, in chunks");
+    let made = own.buffer();
+    assert!(own.buffer.is_some(), "made once and kept");
+    assert_eq!(made.inner().permits().limit(), 64 << 20);
+    let tiny = Options {
+        buffer: Some(
+            Buffer::builder(&Permits::new(0))
+                .min(0)
+                .build()
+                .expect("zero"),
+        ),
         ..options(Format::V2)
     };
-    assert_eq!(refused(&too_small), "cache", "under two chunks");
-    let own = options(Format::V2);
-    assert_eq!(own.cache_limit(), 2 * CHUNK);
-    assert_eq!(own.warm_chunks(), 2);
+    assert_eq!(tiny.warm_chunks(), 2, "at least two");
 }

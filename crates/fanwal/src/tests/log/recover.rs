@@ -9,11 +9,11 @@ fn options(format: Format) -> Options {
     Options {
         chunk_size: CHUNK,
         segment_size: SEGMENT,
-        memory_limit: 16 * CHUNK,
-        max_entry_size: match format {
+        max_entry_size: Some(match format {
             Format::V1 => 40 << 10,
             Format::V2 => 16 << 10,
-        },
+        }),
+        buffer: Some(crate::testing::own_buffer(16 * CHUNK)),
         io_mode: io_mode(),
         format,
         ..Options::default()
@@ -223,7 +223,7 @@ async fn an_existing_v2_segment_is_scanned_to_its_end() {
     let written = log.shared().state.borrow().segments[&0].written;
     drop(log);
     let options = Options {
-        memory_limit: 2 * CHUNK,
+        buffer: Some(crate::testing::own_buffer(2 * CHUNK)),
         ..options(Format::V2)
     };
     let direct = direct(dir.path()).await;

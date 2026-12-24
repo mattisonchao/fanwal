@@ -4,34 +4,41 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::chunk::{Chunk, ChunkKey};
+use crate::chunk::{CHUNK_SIZE, Chunk, ChunkKey};
+use crate::permits::Permits;
 use crate::slot::CursorSlot;
 
-/// Told when a cache's share of its pool changes, whichever cache's insert
-/// caused it: another cache sharing the pool may evict its chunks.
-pub trait Watch {
-    /// The cache's chunks now take `used` bytes; `evicted` of them were just
-    /// evicted to make room.
-    fn changed(&self, used: usize, evicted: u64);
-}
+/// Told each time the memory a log's chunks take changes, whichever log's
+/// insert caused it: the chunks it now takes, and how many of them were
+/// just evicted.
+pub type Observer = Box<dyn Fn(usize, u64)>;
 
-/// A memory limit that several [`Cache`](crate::Cache)s share: every log of
-/// one thread, or a single log. Cheap to clone; `!Send`.
+/// The memory of one thread's logs: it holds every cached chunk of the
+/// [`Cache`](crate::Cache)s made in it and does all their eviction. Cheap to
+/// clone; `!Send`.
 ///
-/// Each cache keeps its own chunks; the pool only counts them against one
-/// limit. When an insert doesn't fit, the pool evicts from the cache that
-/// holds the most memory (the inserting one on a tie) its unreferenced chunk
-/// with the earliest offset, and repeats, so a cache under its fair share never loses chunks to a
-/// larger one. If that isn't enough, cursors idle past their cache's TTL
-/// release their refs, in every cache, and eviction runs again. Referenced
-/// chunks are never evicted, so the pool can go over its limit by what is
-/// referenced.
-pub struct Pool<P> {
+/// It takes its minimum from the [`Permits`] once, when it is made. Inside
+/// the minimum, inserting and evicting touch no atomic. Above it, a chunk
+/// first takes memory from the permits, with one compare-and-swap; when
+/// there is none, the buffer evicts its own unreferenced chunk with the
+/// earliest offset, from the cache that takes the most memory (the
+/// inserting one on a tie), and reuses that memory. If nothing can be
+/// evicted, cursors idle past their cache's TTL release their refs and
+/// eviction runs again. Removed chunks give back to the permits what they
+/// took above the minimum.
+///
+/// Referenced chunks are never evicted, so a buffer can go over what it has
+/// taken by what is referenced. Memory never moves between buffers: what a
+/// buffer took stays with it until its chunks are removed or it is dropped.
+pub struct Buffer<P> {
     pub(crate) budget: Rc<RefCell<Budget<P>>>,
 }
 
 pub(crate) struct Budget<P> {
-    limit: usize,
+    permits: Permits,
+    min: usize,
+    /// What the buffer took from the permits: `min`, and what it took above.
+    reserved: usize,
     used: usize,
     pub(crate) members: Vec<Option<Member<P>>>,
     /// Indices of `members` left empty by dropped caches.
@@ -44,27 +51,46 @@ pub(crate) struct Member<P> {
     pub(crate) evictions: u64,
     ttl: Duration,
     pub(crate) slots: Vec<Weak<CursorSlot<P>>>,
-    watch: Option<Box<dyn Watch>>,
+    observer: Option<Observer>,
 }
 
-impl<P> Pool<P> {
-    /// A pool of `limit` bytes, with no cache yet.
+impl<P> Buffer<P> {
+    /// A buffer that takes `min` bytes from `permits` now, or `None` when
+    /// fewer are free.
     #[must_use]
-    pub fn new(limit: usize) -> Pool<P> {
-        Pool {
+    pub fn new(permits: &Permits, min: usize) -> Option<Buffer<P>> {
+        if !permits.take_exact(min) {
+            return None;
+        }
+        Some(Buffer {
             budget: Rc::new(RefCell::new(Budget {
-                limit,
+                permits: permits.clone(),
+                min,
+                reserved: min,
                 used: 0,
                 members: Vec::new(),
                 free: Vec::new(),
             })),
-        }
+        })
     }
 
-    /// The memory limit.
+    /// The permits it takes from.
     #[must_use]
-    pub fn limit(&self) -> usize {
-        self.budget.borrow().limit
+    pub fn permits(&self) -> Permits {
+        self.budget.borrow().permits.clone()
+    }
+
+    /// The memory it took from the permits when it was made.
+    #[must_use]
+    pub fn min(&self) -> usize {
+        self.budget.borrow().min
+    }
+
+    /// The memory it has taken from the permits: its minimum and what it
+    /// took above.
+    #[must_use]
+    pub fn reserved(&self) -> usize {
+        self.budget.borrow().reserved
     }
 
     /// The memory the chunks of every cache take.
@@ -73,11 +99,19 @@ impl<P> Pool<P> {
         self.budget.borrow().used
     }
 
-    /// How many caches share the pool.
+    /// How many caches it holds.
     #[must_use]
     pub fn caches(&self) -> usize {
         let budget = self.budget.borrow();
         budget.members.len() - budget.free.len()
+    }
+
+    /// The memory a new chunk could take right now without evicting: what
+    /// the buffer took and doesn't use, and what is free in the permits.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        let budget = self.budget.borrow();
+        budget.reserved.saturating_sub(budget.used) + budget.permits.free()
     }
 
     /// Adds a cache releasing cursors idle for `ttl`; returns its index.
@@ -88,7 +122,7 @@ impl<P> Pool<P> {
             evictions: 0,
             ttl,
             slots: Vec::new(),
-            watch: None,
+            observer: None,
         };
         let mut budget = self.budget.borrow_mut();
         if let Some(id) = budget.free.pop() {
@@ -101,18 +135,19 @@ impl<P> Pool<P> {
     }
 }
 
-impl<P> Clone for Pool<P> {
-    fn clone(&self) -> Pool<P> {
-        Pool {
+impl<P> Clone for Buffer<P> {
+    fn clone(&self) -> Buffer<P> {
+        Buffer {
             budget: self.budget.clone(),
         }
     }
 }
 
-impl<P> fmt::Debug for Pool<P> {
+impl<P> fmt::Debug for Buffer<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pool")
-            .field("limit", &self.limit())
+        f.debug_struct("Buffer")
+            .field("min", &self.min())
+            .field("reserved", &self.reserved())
             .field("used", &self.used())
             .field("caches", &self.caches())
             .finish()
@@ -120,10 +155,6 @@ impl<P> fmt::Debug for Pool<P> {
 }
 
 impl<P> Budget<P> {
-    pub(crate) fn limit(&self) -> usize {
-        self.limit
-    }
-
     pub(crate) fn member(&self, id: usize) -> &Member<P> {
         self.members[id]
             .as_ref()
@@ -136,14 +167,21 @@ impl<P> Budget<P> {
             .expect("a cache's member lives as long as the cache")
     }
 
+    /// Whether `bytes` more fit in what the buffer took, or are free in the
+    /// permits, without evicting.
     pub(crate) fn has_room(&self, bytes: usize) -> bool {
-        self.used + bytes <= self.limit
+        self.fits(bytes) || self.permits.free() >= self.used + bytes - self.reserved
     }
 
-    pub(crate) fn set_watch(&mut self, id: usize, watch: Box<dyn Watch>) {
+    /// Whether `bytes` more fit in what the buffer took.
+    fn fits(&self, bytes: usize) -> bool {
+        self.used + bytes <= self.reserved
+    }
+
+    pub(crate) fn set_observer(&mut self, id: usize, observer: Observer) {
         let member = self.member_mut(id);
-        watch.changed(member.used, 0);
-        member.watch = Some(watch);
+        observer(member.used, 0);
+        member.observer = Some(observer);
     }
 
     pub(crate) fn register(&mut self, id: usize, slot: &Rc<CursorSlot<P>>) {
@@ -170,6 +208,7 @@ impl<P> Budget<P> {
     pub(crate) fn remove(&mut self, id: usize, key: ChunkKey) -> Option<Rc<Chunk>> {
         let chunk = self.take(id, key)?;
         self.member(id).changed(0);
+        self.give_back();
         Some(chunk)
     }
 
@@ -185,6 +224,7 @@ impl<P> Budget<P> {
             self.take(id, key);
         }
         self.member(id).changed(0);
+        self.give_back();
     }
 
     /// Drops every chunk of member `id`.
@@ -194,13 +234,15 @@ impl<P> Budget<P> {
         member.chunks.clear();
         member.changed(0);
         self.used -= used;
+        self.give_back();
     }
 
-    /// Drops member `id` with its chunks, giving back what they took.
+    /// Drops member `id` with its chunks.
     pub(crate) fn leave(&mut self, id: usize) {
         let member = self.members[id].take().expect("a cache leaves once");
         self.used -= member.used;
         self.free.push(id);
+        self.give_back();
     }
 
     fn take(&mut self, id: usize, key: ChunkKey) -> Option<Rc<Chunk>> {
@@ -211,12 +253,29 @@ impl<P> Budget<P> {
         Some(chunk)
     }
 
+    /// Gives back to the permits what the buffer took above its minimum and
+    /// no longer uses. Inside the minimum, touches no atomic.
+    fn give_back(&mut self) {
+        let keep = self.used.max(self.min);
+        if self.reserved > keep {
+            self.permits.give(self.reserved - keep);
+            self.reserved = keep;
+        }
+    }
+
     fn make_room(&mut self, id: usize, bytes: usize, now: Instant) {
-        if self.has_room(bytes) {
+        if self.fits(bytes) {
             return;
         }
+        // Above what the buffer took: take more, a chunk's worth at least.
+        let short = self.used + bytes - self.reserved;
+        if let Some(taken) = self.permits.take(short, short.next_multiple_of(CHUNK_SIZE)) {
+            self.reserved += taken;
+            return;
+        }
+        // None left: reuse the memory of the buffer's own chunks.
         self.evict(id, bytes);
-        if !self.has_room(bytes) {
+        if !self.fits(bytes) {
             self.expire(now);
             self.evict(id, bytes);
         }
@@ -232,7 +291,7 @@ impl<P> Budget<P> {
         let mut from: Vec<Option<ChunkKey>> = vec![None; self.members.len()];
         let mut exhausted = vec![false; self.members.len()];
         let mut evicted = vec![0_u64; self.members.len()];
-        while !self.has_room(bytes) {
+        while !self.fits(bytes) {
             let largest = self
                 .members
                 .iter()
@@ -280,14 +339,20 @@ impl<P> Budget<P> {
     }
 }
 
+impl<P> Drop for Budget<P> {
+    fn drop(&mut self) {
+        self.permits.give(self.reserved);
+    }
+}
+
 impl<P> Member<P> {
     fn changed(&self, evicted: u64) {
-        if let Some(watch) = &self.watch {
-            watch.changed(self.used, evicted);
+        if let Some(observer) = &self.observer {
+            observer(self.used, evicted);
         }
     }
 }
 
 #[cfg(test)]
-#[path = "tests/pool.rs"]
+#[path = "tests/buffer.rs"]
 mod tests;

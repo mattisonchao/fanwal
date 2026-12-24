@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use fanwal_cache::{Chunk, ChunkKey, Pool};
+use fanwal_cache::{Chunk, ChunkKey};
 use fanwal_codec::v1;
 use fanwal_segment::{
     FileName, Segment, cut_path, list_dir, next_path, parse_file_name, remove_file_if_exists,
@@ -47,8 +47,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     // Held from here on, and let go of if opening fails.
     let watches = Watches::hold(&mut options)?;
     let barrier = watches.barrier();
+    let buffer = options.buffer();
     let meter = Meter::new(&dir, &options);
-    let metrics = LogMetrics::new(&meter, options.cache_limit());
+    let metrics = LogMetrics::new(&meter, buffer.inner().permits().limit());
     let started = metrics.recovery_duration.start();
     // A delete of this log that failed or crashed left its files under
     // another name: finish it, so the space comes back.
@@ -253,13 +254,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     } = tail;
     segments.insert(base, info);
 
-    let chunk_size = options.chunk_size;
     let chunk_size_u64 = options.chunk_size_u64();
-    let pool = match &options.cache {
-        Some(cache) => cache.pool().clone(),
-        None => Pool::new(options.memory_limit),
-    };
-    let mut cache = LogCache::new(&meter, &pool, options.cursor_ttl);
+    let mut cache = LogCache::new(&meter, buffer.inner(), options.cursor_ttl);
     let now = crate::state::now();
     let mut tail_chunk = None;
     let tail_index = written / chunk_size_u64;
@@ -271,7 +267,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         }
         let valid = usize::try_from(written - start)
             .unwrap_or(usize::MAX)
-            .min(chunk_size);
+            .min(options.chunk_len(index));
         bytes.truncate(valid);
         let chunk = cache.insert(
             Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes)),
@@ -283,7 +279,10 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     }
     if tail_partial && tail_chunk.is_none() {
         let start = tail_index * chunk_size_u64;
-        let mut bytes = segment.reader().read(start, chunk_size).await?;
+        let mut bytes = segment
+            .reader()
+            .read(start, options.chunk_len(tail_index))
+            .await?;
         metrics.disk_read(1, bytes.len() as u64);
         bytes.truncate(usize::try_from(written - start).expect("inside a chunk"));
         let chunk = Rc::new(Chunk::from_vec(ChunkKey::new(base, tail_index), bytes));
@@ -292,6 +291,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
 
     let shared = Rc::new(Shared {
         dir,
+        max_entry: options.max_entry(),
         options,
         direct,
         state: RefCell::new(State {

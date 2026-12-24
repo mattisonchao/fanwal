@@ -65,7 +65,7 @@ pub(crate) fn start_load(shared: &Rc<Shared>, key: ChunkKey) -> Rc<LoadSlot> {
 /// Starts loading the chunk with `key` ahead of the cursors, unless it is
 /// cached, already loading, or the cache has no room for it.
 pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
-    let chunk_size = shared.options.chunk_size;
+    let chunk_len = shared.options.chunk_len(key.index());
     {
         let state = shared.state.borrow();
         let Some(info) = state.segments.get(&key.segment()) else {
@@ -85,7 +85,7 @@ pub(crate) fn prefetch(shared: &Rc<Shared>, key: ChunkKey) {
             return;
         }
         let cache = shared.cache.borrow();
-        if cache.get(key).is_some() || !cache.has_room(chunk_size) {
+        if cache.get(key).is_some() || !cache.has_room(chunk_len) {
             return;
         }
     }
@@ -119,7 +119,7 @@ async fn read_chunk(
         Error::Io(error) => LoadError::Io(error.kind(), error.to_string()),
         other => LoadError::Io(io::ErrorKind::Other, other.to_string()),
     };
-    let (reader, written, path, direct, chunk_size, format) = {
+    let (reader, written, path, direct, chunk_size, chunk_len, format, file_len) = {
         let shared = shared.upgrade().ok_or(LoadError::Gone)?;
         let state = shared.state.borrow();
         let info = state.segments.get(&key.segment()).ok_or(LoadError::Gone)?;
@@ -129,7 +129,9 @@ async fn read_chunk(
             info.segment_path(&shared.dir, key.segment()),
             shared.direct,
             shared.options.chunk_size,
+            shared.options.chunk_len(key.index()),
             info.format,
+            info.file_len,
         )
     };
     let reader = match reader {
@@ -151,10 +153,38 @@ async fn read_chunk(
         }
     };
     let start = key.index() * chunk_size as u64;
-    // A sealed V1 segment may be shorter than a whole number of chunks.
     let read = match format {
+        // What the file holds of the chunk: a V1 file is a byte longer
+        // than its segment, and a sealed one may be shorter.
         Format::V1 => reader.read_available(start, chunk_size).await,
-        Format::V2 => reader.read(start, chunk_size).await,
+        Format::V2 => {
+            // The segment being written is at least `segment_size` long; a
+            // sealed one is as long as its file, from whichever size it was
+            // written with.
+            let len = if written.is_some() {
+                chunk_len
+            } else {
+                let file_len = match file_len {
+                    Some(file_len) => file_len,
+                    None => sealed_len(shared, key.segment(), generation, &reader)
+                        .await
+                        .map_err(|error| io_error(error.into()))?,
+                };
+                usize::try_from(file_len.saturating_sub(start))
+                    .map_or(chunk_size, |left| left.min(chunk_size))
+            };
+            if len == 0 {
+                return Err(LoadError::Io(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "chunk {} is past the end of segment {}",
+                        key.index(),
+                        key.segment()
+                    ),
+                ));
+            }
+            reader.read(start, len).await
+        }
     };
     let mut bytes = read.map_err(|error| io_error(error.into()))?;
     let read = bytes.len() as u64;
@@ -162,7 +192,7 @@ async fn read_chunk(
     // read: the bytes after it may still change.
     if let Some(written) = written {
         let valid = usize::try_from(written.saturating_sub(start)).unwrap_or(usize::MAX);
-        bytes.truncate(valid.min(chunk_size));
+        bytes.truncate(valid.min(chunk_len));
     }
     let chunk = Rc::new(Chunk::from_vec(key, bytes));
     let shared = shared.upgrade().ok_or(LoadError::Gone)?;
@@ -180,6 +210,29 @@ async fn read_chunk(
     }
     let chunk = shared.cache.borrow_mut().insert(chunk, crate::state::now());
     Ok(chunk)
+}
+
+/// The file length of the sealed segment with `base`, read once and kept.
+async fn sealed_len(
+    shared: &Weak<Shared>,
+    base: u64,
+    generation: u64,
+    reader: &SegmentReader,
+) -> Result<u64, fanwal_segment::SegmentError> {
+    let file_len = reader.file_len().await?;
+    if let Some(shared) = shared.upgrade() {
+        let mut state = shared.state.borrow_mut();
+        // Kept only for the file the log still has: a truncate may have
+        // replaced it meanwhile.
+        if !state.truncating
+            && state.generation == generation
+            && let Some(info) = state.segments.get_mut(&base)
+            && !info.active
+        {
+            info.file_len = Some(file_len);
+        }
+    }
+    Ok(file_len)
 }
 
 #[cfg(test)]

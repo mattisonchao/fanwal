@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use fanwal::{CommitWatch, Error, Format, Log, LogBuilder};
 use fanwal_codec::v1;
 
-use common::{CHUNK, Settings, exists, file_names, read_file, remove_file, write_file};
+use common::{BLOCK, Settings, exists, file_names, own_buffer, read_file, remove_file, write_file};
 
 const DIR: &str = "/wal";
 
@@ -26,7 +26,7 @@ fn builder(settings: &Settings, dir: &Path) -> LogBuilder {
     settings
         .builder(dir)
         .format(Format::V1)
-        .memory_limit(4 * CHUNK)
+        .buffer(&own_buffer(4 * BLOCK))
         .max_entry_size(40 << 10)
 }
 
@@ -39,10 +39,10 @@ fn v2_builder(settings: &Settings, dir: &Path) -> LogBuilder {
 }
 
 /// The entry with `offset`: its size and bytes follow from the offset; some
-/// are larger than a chunk.
+/// are larger than a block.
 fn entry(offset: u64) -> Vec<u8> {
     let len = if offset % 50 == 7 {
-        usize::try_from(offset * 131 % 8000).expect("small") + CHUNK
+        usize::try_from(offset * 131 % 8000).expect("small") + BLOCK
     } else {
         usize::try_from(offset * 37 % 900 + 1).expect("small")
     };

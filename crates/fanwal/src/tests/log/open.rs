@@ -3,6 +3,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use fanwal_codec::BLOCK_SIZE;
 use fanwal_codec::v0;
 use fanwal_codec::v1::Step as V1Step;
 
@@ -896,7 +897,7 @@ async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
 
     let quorum = CommitWatch::new(None);
     let log = v1_builder(dir.path())
-        .memory_limit(2 * CHUNK)
+        .buffer(&crate::testing::own_buffer(2 * CHUNK))
         .quorum_commit_watch(&quorum)
         .open()
         .await
@@ -1109,7 +1110,7 @@ async fn an_unset_format_keeps_what_is_on_disk() {
         .io_mode(crate::testing::io_mode())
         .chunk_size(CHUNK)
         .segment_size(SEGMENT)
-        .memory_limit(16 * CHUNK)
+        .buffer(&crate::testing::own_buffer(16 * CHUNK))
         .max_entry_size(40 << 10)
         .open()
         .await
@@ -1136,4 +1137,91 @@ async fn an_unset_format_keeps_what_is_on_disk() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     assert_eq!(shared(&log).options.format, Format::V2, "a new log is V2");
+}
+
+/// A log in `format` whose segments are three blocks and whose chunks are
+/// two: each segment's last chunk is half a chunk.
+fn partial_chunks(dir: &Path, format: Format) -> crate::LogBuilder {
+    Log::builder(dir)
+        .format(format)
+        .io_mode(crate::testing::io_mode())
+        .chunk_size(2 * BLOCK_SIZE)
+        .segment_size(3 * BLOCK_SIZE as u64)
+        .buffer(&crate::testing::own_buffer(4 * BLOCK_SIZE))
+        .max_entry_size(20 << 10)
+}
+
+#[compio::test]
+async fn a_segments_last_chunk_may_be_partial() {
+    for format in [Format::V1, Format::V2] {
+        let dir = temp_dir();
+        let log = partial_chunks(dir.path(), format)
+            .open()
+            .await
+            .expect("opens");
+        append_all(&log, 0..1500).await;
+        assert!(segments(&log).len() > 4, "{format:?}: rolled over");
+        read_all(&log, 0, 1500).await;
+        let tail = shared(&log)
+            .cache
+            .borrow()
+            .get(ChunkKey::new(0, 1))
+            .map(|chunk| chunk.capacity());
+        assert!(
+            tail.is_none_or(|capacity| capacity <= BLOCK_SIZE + 1),
+            "{format:?}: the last chunk holds one block: {tail:?}"
+        );
+        log.close().await.expect("closes");
+
+        let log = partial_chunks(dir.path(), format)
+            .open()
+            .await
+            .expect("reopens");
+        assert_eq!(log.head(), 1500, "{format:?}");
+        append_all(&log, 1500..1800).await;
+        read_all(&log, 0, 1800).await;
+        let cut = 1700;
+        log.truncate(cut).await.expect("truncates");
+        append_all(&log, cut..1900).await;
+        read_all(&log, 0, 1900).await;
+        log.close().await.expect("closes");
+    }
+}
+
+#[compio::test]
+async fn a_log_reopened_with_another_segment_size_reads_its_old_segments() {
+    let small = 2 * BLOCK_SIZE as u64;
+    let large = 24 * BLOCK_SIZE as u64;
+    // Sealed segments of either size are read to their own end. (A smaller
+    // size than the last segment was written with isn't tried: recovery
+    // scans the last segment only up to the new size.)
+    for (first, second) in [(small, large), (large, large / 2)] {
+        let dir = temp_dir();
+        let open = |segment_size: u64| {
+            Log::builder(dir.path())
+                .io_mode(crate::testing::io_mode())
+                .segment_size(segment_size)
+                .max_entry_size(16 << 10)
+                .open()
+        };
+        let log = open(first).await.expect("opens");
+        for start in (0..3000).step_by(100) {
+            append_all(&log, start..start + 100).await;
+        }
+        log.close().await.expect("closes");
+        let log = open(second).await.expect("reopens with another size");
+        assert_eq!(
+            log.head(),
+            3000,
+            "{first} then {second}: {:?}",
+            segments(&log)
+        );
+        assert!(
+            segments(&log).len() > 1,
+            "sealed segments of the first size"
+        );
+        append_all(&log, 3000..3500).await;
+        read_all(&log, 0, 3500).await;
+        log.close().await.expect("closes");
+    }
 }

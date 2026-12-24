@@ -1,5 +1,5 @@
 # fanwal-cache
 
-fanwal's per-log cache of chunks, shared by every cursor (internal).
+fanwal's cache of chunks: per-thread buffers over process-wide permits (internal).
 
 Part of [fanwal](https://github.com/mattisonchao/fanwal).

@@ -9,10 +9,6 @@ use fanwal::{Format, IoMode, Log};
 
 use crate::args::Args;
 
-/// The chunk size of the logs: the smallest, so segment sizes from 64 KiB
-/// work.
-const CHUNK: usize = 32 << 10;
-
 /// `interop-write --dir D --plan P --segment-size S [--mode M]`: runs the
 /// plan's lines (`append <hex>`, `truncate <head>`, `trim <before>`,
 /// `reopen`, `close`) on a V1 log in D.
@@ -99,10 +95,7 @@ async fn open(dir: &Path, mode: IoMode, size: u64) -> Result<Log, String> {
     Log::builder(dir)
         .format(Format::V1)
         .io_mode(mode)
-        .chunk_size(CHUNK)
-        .memory_limit(4 * CHUNK)
         .segment_size(size)
-        .max_entry_size(usize::try_from(size).map_err(|error| error.to_string())? - 12)
         .open()
         .await
         .map_err(|error| error.to_string())

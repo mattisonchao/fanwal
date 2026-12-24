@@ -1,7 +1,14 @@
 use super::*;
+use crate::Permits;
 
 const CHUNK: usize = 1024;
 const TTL: Duration = Duration::from_secs(30);
+
+/// A buffer of `limit` bytes of its own: all of it its minimum, so it never
+/// takes more.
+fn own<P>(limit: usize) -> Buffer<P> {
+    Buffer::new(&Permits::new(limit), limit).unwrap()
+}
 
 fn chunk(segment: u64, index: u64) -> Rc<Chunk> {
     let chunk = Chunk::with_capacity(ChunkKey::new(segment, index), CHUNK);
@@ -12,7 +19,7 @@ fn chunk(segment: u64, index: u64) -> Rc<Chunk> {
 /// The keys cached, in offset order.
 fn keys<P>(cache: &Cache<P>) -> Vec<(u64, u64)> {
     cache
-        .pool
+        .buffer
         .budget
         .borrow()
         .member(cache.id)
@@ -24,14 +31,13 @@ fn keys<P>(cache: &Cache<P>) -> Vec<(u64, u64)> {
 
 /// How many cursor slots the cache tracks.
 fn slots<P>(cache: &Cache<P>) -> usize {
-    cache.pool.budget.borrow().member(cache.id).slots.len()
+    cache.buffer.budget.borrow().member(cache.id).slots.len()
 }
 
 #[test]
 fn keeps_everything_under_the_limit() {
-    let mut cache = Cache::<()>::new(4 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(4 * CHUNK), TTL);
     assert!(cache.is_empty());
-    assert_eq!(cache.limit(), 4 * CHUNK);
     let now = Instant::now();
     for index in 0..4 {
         assert!(cache.has_room(CHUNK), "chunk {index} fits");
@@ -46,7 +52,7 @@ fn keeps_everything_under_the_limit() {
 
 #[test]
 fn evicts_by_earliest_offset_not_by_insertion_order() {
-    let mut cache = Cache::<()>::new(3 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(3 * CHUNK), TTL);
     let now = Instant::now();
     // Inserted out of offset order.
     cache.insert(chunk(2, 1), now);
@@ -69,7 +75,7 @@ fn evicts_by_earliest_offset_not_by_insertion_order() {
 
 #[test]
 fn evicts_the_earliest_unreferenced_chunk() {
-    let mut cache = Cache::<()>::new(3 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(3 * CHUNK), TTL);
     let now = Instant::now();
     let pinned = cache.insert(chunk(1, 0), now);
     cache.insert(chunk(1, 1), now);
@@ -89,7 +95,7 @@ fn evicts_the_earliest_unreferenced_chunk() {
 
 #[test]
 fn evicts_as_many_chunks_as_the_new_one_needs() {
-    let mut cache = Cache::<()>::new(4 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(4 * CHUNK), TTL);
     let now = Instant::now();
     for index in 0..4 {
         cache.insert(chunk(1, index), now);
@@ -103,7 +109,7 @@ fn evicts_as_many_chunks_as_the_new_one_needs() {
 
 #[test]
 fn referenced_chunks_are_never_evicted() {
-    let mut cache = Cache::<()>::new(2 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(2 * CHUNK), TTL);
     let now = Instant::now();
     let held: Vec<_> = (0..5)
         .map(|index| cache.insert(chunk(1, index), now))
@@ -124,7 +130,7 @@ fn referenced_chunks_are_never_evicted() {
 
 #[test]
 fn goes_over_the_limit_only_by_what_is_referenced() {
-    let mut cache = Cache::<()>::new(2 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(2 * CHUNK), TTL);
     let now = Instant::now();
     let mut held: Vec<_> = (0..3)
         .map(|index| cache.insert(chunk(1, index), now))
@@ -143,7 +149,7 @@ fn goes_over_the_limit_only_by_what_is_referenced() {
 
 #[test]
 fn idle_cursors_release_their_refs_when_the_cache_is_full() {
-    let mut cache = Cache::<Rc<Chunk>>::new(2 * CHUNK, TTL);
+    let mut cache = Cache::<Rc<Chunk>>::new(&own(2 * CHUNK), TTL);
     let start = Instant::now();
     let idle = Rc::new(CursorSlot::new(start));
     let busy = Rc::new(CursorSlot::new(start));
@@ -168,7 +174,7 @@ fn idle_cursors_release_their_refs_when_the_cache_is_full() {
 
 #[test]
 fn cursors_idle_for_less_than_the_ttl_keep_their_refs() {
-    let mut cache = Cache::<()>::new(CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(CHUNK), TTL);
     let start = Instant::now();
     let slot = Rc::new(CursorSlot::new(start));
     cache.register(&slot);
@@ -181,7 +187,7 @@ fn cursors_idle_for_less_than_the_ttl_keep_their_refs() {
 
 #[test]
 fn idle_cursors_keep_their_refs_while_eviction_makes_room() {
-    let mut cache = Cache::<()>::new(2 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(2 * CHUNK), TTL);
     let start = Instant::now();
     let slot = Rc::new(CursorSlot::new(start));
     cache.register(&slot);
@@ -197,7 +203,7 @@ fn idle_cursors_keep_their_refs_while_eviction_makes_room() {
 
 #[test]
 fn dropped_cursors_are_forgotten() {
-    let mut cache = Cache::<()>::new(CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(CHUNK), TTL);
     let start = Instant::now();
     let gone = Rc::new(CursorSlot::new(start));
     cache.register(&gone);
@@ -212,7 +218,7 @@ fn dropped_cursors_are_forgotten() {
 
 #[test]
 fn a_second_insert_returns_the_cached_chunk() {
-    let mut cache = Cache::<()>::new(4 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(4 * CHUNK), TTL);
     let now = Instant::now();
     let first = cache.insert(chunk(1, 0), now);
     let second = cache.insert(chunk(1, 0), now);
@@ -222,7 +228,7 @@ fn a_second_insert_returns_the_cached_chunk() {
 
 #[test]
 fn remove_drops_a_chunk_even_while_it_is_referenced() {
-    let mut cache = Cache::<()>::new(4 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(4 * CHUNK), TTL);
     let now = Instant::now();
     let held = cache.insert(chunk(1, 0), now);
     let removed = cache.remove(ChunkKey::new(1, 0)).unwrap();
@@ -235,7 +241,7 @@ fn remove_drops_a_chunk_even_while_it_is_referenced() {
 
 #[test]
 fn remove_from_drops_a_segments_tail() {
-    let mut cache = Cache::<()>::new(10 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(10 * CHUNK), TTL);
     let now = Instant::now();
     for index in 0..3 {
         cache.insert(chunk(1, index), now);
@@ -257,7 +263,7 @@ fn remove_from_drops_a_segments_tail() {
 
 #[test]
 fn remove_segment_drops_only_that_segment() {
-    let mut cache = Cache::<()>::new(10 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(10 * CHUNK), TTL);
     let now = Instant::now();
     for segment in 1..=3 {
         cache.insert(chunk(segment, 0), now);
@@ -274,7 +280,7 @@ fn remove_segment_drops_only_that_segment() {
 
 #[test]
 fn clear_drops_every_chunk() {
-    let mut cache = Cache::<()>::new(10 * CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(10 * CHUNK), TTL);
     let now = Instant::now();
     cache.insert(chunk(1, 0), now);
     cache.insert(chunk(2, 0), now);
@@ -286,7 +292,7 @@ fn clear_drops_every_chunk() {
 
 #[test]
 fn cursors_marked_active_keep_their_refs() {
-    let mut cache = Cache::<()>::new(CHUNK, TTL);
+    let mut cache = Cache::<()>::new(&own(CHUNK), TTL);
     let start = Instant::now();
     let slot = Rc::new(CursorSlot::new(start));
     cache.register(&slot);
@@ -302,32 +308,31 @@ fn cursors_marked_active_keep_their_refs() {
 }
 
 #[test]
-fn dropping_the_cache_gives_its_memory_back_to_the_pool() {
-    let pool = Pool::<()>::new(4 * CHUNK);
-    let mut first = Cache::shared(&pool, TTL);
-    let mut second = Cache::shared(&pool, TTL);
+fn dropping_the_cache_gives_its_memory_back_to_the_buffer() {
+    let buffer = own::<()>(4 * CHUNK);
+    let mut first = Cache::new(&buffer, TTL);
+    let mut second = Cache::new(&buffer, TTL);
     let now = Instant::now();
     first.insert(chunk(1, 0), now);
     second.insert(chunk(1, 0), now);
     second.insert(chunk(1, 1), now);
-    assert_eq!(pool.used(), 3 * CHUNK);
-    assert_eq!(pool.caches(), 2);
+    assert_eq!(buffer.used(), 3 * CHUNK);
+    assert_eq!(buffer.caches(), 2);
     drop(second);
-    assert_eq!(pool.used(), CHUNK, "only the first cache's chunk is left");
-    assert_eq!(pool.caches(), 1);
-    let third = Cache::<()>::shared(&pool, TTL);
+    assert_eq!(buffer.used(), CHUNK, "only the first cache's chunk is left");
+    assert_eq!(buffer.caches(), 1);
+    let third = Cache::<()>::new(&buffer, TTL);
     assert_eq!(third.id, 1, "the dropped cache's place is reused");
     assert!(third.is_empty());
     assert_eq!(first.len(), 1);
-    assert!(std::ptr::eq(first.pool(), &first.pool));
-    assert_eq!(first.limit(), 4 * CHUNK);
+    assert!(std::ptr::eq(first.buffer(), &first.buffer));
 }
 
 #[test]
-fn caches_sharing_a_pool_keep_their_keys_apart() {
-    let pool = Pool::<()>::new(4 * CHUNK);
-    let mut first = Cache::shared(&pool, TTL);
-    let mut second = Cache::shared(&pool, TTL);
+fn caches_sharing_a_buffer_keep_their_keys_apart() {
+    let buffer = own::<()>(4 * CHUNK);
+    let mut first = Cache::new(&buffer, TTL);
+    let mut second = Cache::new(&buffer, TTL);
     let now = Instant::now();
     let mine = first.insert(chunk(1, 0), now);
     let theirs = second.insert(chunk(1, 0), now);
@@ -336,5 +341,5 @@ fn caches_sharing_a_pool_keep_their_keys_apart() {
     assert!(first.is_empty());
     assert_eq!(keys(&second), [(1, 0)], "clearing one leaves the other");
     second.remove_segment(1);
-    assert_eq!(pool.used(), 0);
+    assert_eq!(buffer.used(), 0);
 }

@@ -179,7 +179,7 @@ async fn prefetch_loads_only_what_is_missing_and_written() {
 #[compio::test]
 async fn prefetch_waits_for_room_in_the_cache() {
     let dir = temp_dir();
-    let log = rolled_over(builder(dir.path()).memory_limit(2 * CHUNK)).await;
+    let log = rolled_over(builder(dir.path()).buffer(&crate::testing::own_buffer(2 * CHUNK))).await;
     let shared = shared(&log);
     // Hold two chunks, as cursors would: the cache is full.
     let held = [

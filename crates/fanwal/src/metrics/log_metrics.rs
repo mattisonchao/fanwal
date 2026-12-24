@@ -42,7 +42,7 @@ pub(crate) struct LogMetrics {
 }
 
 impl LogMetrics {
-    /// The handles of a log whose cache may take `memory_limit` bytes.
+    /// The handles of a log whose buffer's permits hold `memory_limit` bytes.
     pub(crate) fn new(meter: &Meter, memory_limit: usize) -> LogMetrics {
         let cache_limit = meter.amount(&CACHE_LIMIT);
         cache_limit.set(i64::try_from(memory_limit).unwrap_or(i64::MAX));

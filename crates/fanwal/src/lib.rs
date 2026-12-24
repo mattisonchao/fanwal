@@ -8,20 +8,21 @@
 //! in flight, with direct I/O where the file system supports it.
 //!
 //! Any number of [`Cursor`]s, opened and dropped at any time, read from one
-//! cache shared by the whole log. Every cursor holds a ref on the chunk with
-//! its next entry; when the cache is full it evicts the unreferenced chunk
-//! with the earliest offset, so a slow cursor reads from disk and the writer
-//! is never blocked.
+//! cache of 256 KiB chunks shared by the whole log. Every cursor holds a ref
+//! on the chunk with its next entry; when memory runs out the unreferenced
+//! chunk with the earliest offset is evicted, so a slow cursor reads from
+//! disk and the writer is never blocked.
 //!
-//! Logs of one thread (a log per shard, say) can share one memory budget, a
-//! [`Cache`] given to each with [`LogBuilder::cache`]: each keeps its own
-//! chunks, and when it is full the log holding the most memory gives one up.
+//! Memory is one [`Permits`] counter for the process and one [`Buffer`] per
+//! thread, given to each log of the thread with [`LogBuilder::buffer`]: the
+//! buffer holds every cached chunk of its logs and does all eviction, taking
+//! memory from the permits only above its minimum.
 //!
 //! ```no_run
 //! # async fn example(encoded: &[u8], from: u64) -> Result<(), fanwal::Error> {
 //! use fanwal::Log;
 //!
-//! let log = Log::builder("/data/wal").memory_limit(64 << 20).open().await?;
+//! let log = Log::builder("/data/wal").open().await?;
 //!
 //! // Copied now; resolves once durable.
 //! let offset = log.append(encoded).await?.offset;
@@ -66,7 +67,7 @@ mod write;
 pub use error::Error;
 pub use fanwal_segment::IoMode;
 pub use log::{
-    Append, Cache, Commit, CommitWatch, Format, Log, LogBuilder, LogStatus, Recovery, WeakLog,
-    remove,
+    Append, Buffer, BufferBuilder, Commit, CommitWatch, Format, Log, LogBuilder, LogStatus,
+    Permits, Recovery, WeakLog, remove,
 };
 pub use read::{Cursor, Entry, EntryMeta};

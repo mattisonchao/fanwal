@@ -22,6 +22,8 @@ use crate::state::{Checksums, Reply, Signal};
 pub(crate) struct Shared {
     pub(crate) dir: PathBuf,
     pub(crate) options: Options,
+    /// The largest entry `append` takes.
+    pub(crate) max_entry: usize,
     pub(crate) direct: bool,
     pub(crate) state: RefCell<State>,
     pub(crate) cache: RefCell<LogCache>,
@@ -177,6 +179,9 @@ pub(crate) struct SegmentInfo {
     /// A sealed segment of the Go WAL's format before V1 (`.txn`), read as
     /// a V1 one with V0 records: always sealed, never written.
     pub(crate) v0: bool,
+    /// A sealed segment's file length, read on its first load: a log
+    /// reopened with another `segment_size` keeps files of the old one.
+    pub(crate) file_len: Option<u64>,
 }
 
 impl SegmentInfo {
@@ -185,6 +190,7 @@ impl SegmentInfo {
             format,
             damaged: false,
             v0: false,
+            file_len: None,
             reader: None,
             written: 0,
             active: false,

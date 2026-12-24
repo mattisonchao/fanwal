@@ -1,6 +1,6 @@
 [package]
 name = "fanwal-cache"
-description = "fanwal's per-log cache of chunks, shared by every cursor (internal)"
+description = "fanwal's cache of chunks: per-thread buffers over process-wide permits (internal)"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

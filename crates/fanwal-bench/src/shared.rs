@@ -1,6 +1,6 @@
 //! Many logs on one thread, as a server with a log per shard runs them,
-//! with one memory budget: shared through a `Cache`, or split evenly into
-//! each log's `memory_limit`. Each log has a writer and a cursor at its
+//! with one memory budget: one `Buffer` over `Permits` of it, shared by
+//! every log, or split evenly into a buffer of each log's own. Each log has a writer and a cursor at its
 //! tail; some logs also get a catch-up cursor halfway through, which reads
 //! the log from its start and churns the cache.
 
@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
-use fanwal::{Cache, Log};
+use fanwal::{Buffer, Log, Permits};
 
 use crate::args::Args;
 
@@ -32,7 +32,8 @@ pub(crate) fn shared_command(args: &Args) -> Result<(), String> {
     Runtime::new()
         .map_err(|error| error.to_string())?
         .block_on(async move {
-            let cache = Cache::new(memory);
+            let permits = Permits::new(memory);
+            let buffer = Buffer::new(&permits).map_err(|error| error.to_string())?;
             let mut opened = Vec::new();
             for at in 0..logs {
                 let builder = Log::builder(run.join(at.to_string()))
@@ -40,9 +41,13 @@ pub(crate) fn shared_command(args: &Args) -> Result<(), String> {
                     .segment_size(segment_size)
                     .max_entry_size(entry_bytes.max(1024));
                 let builder = if shared {
-                    builder.cache(&cache)
+                    builder.buffer(&buffer)
                 } else {
-                    builder.memory_limit(memory / logs)
+                    let own = Buffer::builder(&Permits::new(memory / logs))
+                        .min(memory / logs)
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    builder.buffer(&own)
                 };
                 opened.push(builder.open().await.map_err(|error| error.to_string())?);
             }
@@ -98,7 +103,7 @@ pub(crate) fn shared_command(args: &Args) -> Result<(), String> {
                 caught += reader.await.map_err(|_| "a reader panicked".to_owned())??;
             }
             let caught_seconds = catch_start.elapsed().as_secs_f64();
-            let used = cache.used();
+            let used = buffer.used();
             for log in opened {
                 log.close().await.map_err(|error| error.to_string())?;
             }

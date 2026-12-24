@@ -38,7 +38,7 @@ async fn append_hands_out_offsets_in_call_order_into_one_batch() {
 async fn an_entry_too_large_is_refused_without_an_offset() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    let max = shared(&log).options.max_entry_size;
+    let max = shared(&log).max_entry;
     let refused = log.append(&vec![1; max + 1]).await;
     assert!(
         matches!(refused, Err(Error::EntryTooLarge { size, max: limit }) if size == max + 1 && limit == max),
@@ -428,4 +428,68 @@ async fn a_truncate_never_drops_a_committed_entry() {
     );
     let next = log.append(b"next").await.expect("the log goes on");
     assert_eq!(next.offset, 6, "at the head it kept");
+}
+
+/// Appends the largest entry a 64 KiB segment of `format` holds, a smaller
+/// one and the largest again, each in a segment of its own; reads them back
+/// before and after reopening.
+async fn entries_of_about_a_segment(format: Format) {
+    let dir = temp_dir();
+    let open = || {
+        Log::builder(dir.path())
+            .format(format)
+            .io_mode(crate::testing::io_mode())
+            .segment_size(2 * fanwal_codec::BLOCK_SIZE as u64)
+            .open()
+    };
+    let log = open().await.expect("opens");
+    let max = shared(&log).max_entry;
+    if format == Format::V1 {
+        assert_eq!(max, (64 << 10) - 12, "the segment less a V1 header");
+    } else {
+        assert!(max > 63 << 10, "about the segment: {max}");
+    }
+    let refused = log.append(&vec![9; max + 1]).await;
+    assert!(
+        matches!(refused, Err(Error::EntryTooLarge { size, max: limit }) if size == max + 1 && limit == max),
+        "{format:?}: one byte more: {refused:?}"
+    );
+    let entries: Vec<Vec<u8>> = vec![
+        (0..max).map(|at| (at % 251) as u8).collect(),
+        vec![1; 1000],
+        (0..max).map(|at| (at % 241) as u8).collect(),
+        vec![2; max - 1],
+    ];
+    for (offset, entry) in entries.iter().enumerate() {
+        let meta = log
+            .append(entry)
+            .await
+            .expect("an entry of about a segment");
+        assert_eq!(meta.offset, offset as u64);
+    }
+    read_back(&log, &entries).await;
+    log.close().await.expect("closes");
+    let log = open().await.expect("reopens");
+    assert_eq!(log.head(), 4, "{format:?}");
+    read_back(&log, &entries).await;
+    log.close().await.expect("closes");
+}
+
+async fn read_back(log: &Log, entries: &[Vec<u8>]) {
+    let mut cursor = log.cursor(0).expect("a cursor");
+    for (offset, entry) in entries.iter().enumerate() {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset as u64);
+        assert!(*read == entry[..], "entry {offset} whole");
+    }
+}
+
+#[compio::test]
+async fn a_v1_entry_may_take_a_whole_segment() {
+    entries_of_about_a_segment(Format::V1).await;
+}
+
+#[compio::test]
+async fn a_v2_entry_may_take_about_a_whole_segment() {
+    entries_of_about_a_segment(Format::V2).await;
 }

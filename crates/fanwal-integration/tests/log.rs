@@ -1,6 +1,6 @@
 //! The log end to end through its public API: appends read back, reopening,
 //! roll-over and trim with spares, truncation, waiting cursors and many
-//! cursors sharing a small cache. The seed picks the I/O mode and sizes.
+//! cursors sharing a small buffer. The seed picks the I/O mode and sizes.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use fanwal::Error;
 
-use common::{CHUNK, MAX_ENTRY, Settings, append_all, entry, exists, read_all, segment_files};
+use common::{
+    BLOCK, MAX_ENTRY, Settings, append_all, entry, exists, own_buffer, read_all, segment_files,
+};
 
 const DIR: &str = "/wal";
 
@@ -224,10 +226,10 @@ async fn a_waiting_cursor_wakes_on_append_and_ends_on_close() {
 }
 
 #[compio_sim::test]
-async fn many_cursors_at_mixed_speeds_share_a_small_cache() {
+async fn many_cursors_at_mixed_speeds_share_a_small_buffer() {
     let log = Settings::draw()
         .builder(Path::new(DIR))
-        .memory_limit(2 * CHUNK)
+        .buffer(&own_buffer(2 * BLOCK))
         .prefetch(1)
         .open()
         .await
@@ -266,7 +268,7 @@ async fn many_cursors_at_mixed_speeds_share_a_small_cache() {
 async fn an_idle_cursor_releases_its_chunk_and_reads_again() {
     let log = Settings::draw()
         .builder(Path::new(DIR))
-        .memory_limit(2 * CHUNK)
+        .buffer(&own_buffer(2 * BLOCK))
         .cursor_ttl(Duration::from_millis(5))
         .open()
         .await
@@ -339,9 +341,8 @@ async fn bad_input_is_refused() {
     let other = Path::new("/other");
     let segment = settings.segment_size();
     for bad in [
-        settings.builder(other).chunk_size(1000),
         settings.builder(other).segment_size(segment + 1),
-        settings.builder(other).memory_limit(CHUNK),
+        settings.builder(other).segment_size(BLOCK as u64),
         settings
             .builder(other)
             .max_entry_size(usize::try_from(segment).expect("small")),
@@ -351,6 +352,15 @@ async fn bad_input_is_refused() {
             "settings that can't work are refused"
         );
     }
+    assert!(
+        matches!(
+            fanwal::Buffer::builder(&fanwal::Permits::new(BLOCK))
+                .min(BLOCK + 1)
+                .build(),
+            Err(Error::InvalidOption { name: "min", .. })
+        ),
+        "a buffer's minimum must be free"
+    );
 }
 
 #[compio_sim::test]

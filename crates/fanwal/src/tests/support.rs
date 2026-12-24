@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Wake, Waker};
 
 use crate::state::Shared;
-use crate::{Commit, Format, IoMode, Log, LogBuilder};
+use crate::{Buffer, Commit, Format, IoMode, Log, LogBuilder, Permits};
 
 /// The smallest chunk: one block.
 pub(crate) const CHUNK: usize = 32 << 10;
@@ -38,13 +38,22 @@ pub(crate) fn io_mode() -> IoMode {
     }
 }
 
+/// A buffer whose whole memory, `memory` bytes, is its minimum: it never
+/// takes from its permits after it is built.
+pub(crate) fn own_buffer(memory: usize) -> Buffer {
+    Buffer::builder(&Permits::new(memory))
+        .min(memory)
+        .build()
+        .expect("the permits have it all")
+}
+
 /// A V2 log with small chunks and segments.
 pub(crate) fn builder(dir: &Path) -> LogBuilder {
     Log::builder(dir)
         .io_mode(io_mode())
         .chunk_size(CHUNK)
         .segment_size(SEGMENT)
-        .memory_limit(16 * CHUNK)
+        .buffer(&own_buffer(16 * CHUNK))
         .max_entry_size(16 << 10)
 }
 
@@ -56,7 +65,7 @@ pub(crate) fn v1_builder(dir: &Path) -> LogBuilder {
         .io_mode(io_mode())
         .chunk_size(CHUNK)
         .segment_size(SEGMENT)
-        .memory_limit(16 * CHUNK)
+        .buffer(&own_buffer(16 * CHUNK))
         .max_entry_size(40 << 10)
 }
 

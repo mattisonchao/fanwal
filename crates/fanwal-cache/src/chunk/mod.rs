@@ -4,4 +4,4 @@
 mod buf;
 mod data;
 
-pub use data::{Chunk, ChunkKey};
+pub use data::{CHUNK_SIZE, Chunk, ChunkKey};

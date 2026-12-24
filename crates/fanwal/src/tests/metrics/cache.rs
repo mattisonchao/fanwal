@@ -10,7 +10,7 @@ fn chunk(index: u64) -> Rc<Chunk> {
 fn inserting_counts_what_the_cache_evicted() {
     let mut cache = LogCache::new(
         &Meter::default(),
-        &Pool::new(2 * CHUNK),
+        crate::testing::own_buffer(2 * CHUNK).inner(),
         Duration::from_secs(1),
     );
     let now = Instant::now();
@@ -30,7 +30,7 @@ fn inserting_counts_what_the_cache_evicted() {
 fn removing_frees_room() {
     let mut cache = LogCache::new(
         &Meter::default(),
-        &Pool::new(4 * CHUNK),
+        crate::testing::own_buffer(4 * CHUNK).inner(),
         Duration::from_secs(1),
     );
     let now = Instant::now();
@@ -61,10 +61,11 @@ fn removing_frees_room() {
 }
 
 #[test]
-fn logs_sharing_a_pool_count_their_own_chunks() {
-    let pool = Pool::new(3 * CHUNK);
-    let mut first = LogCache::new(&Meter::default(), &pool, Duration::from_secs(1));
-    let mut second = LogCache::new(&Meter::default(), &pool, Duration::from_secs(1));
+fn logs_sharing_a_buffer_count_their_own_chunks() {
+    let buffer = crate::testing::own_buffer(3 * CHUNK);
+    let pool = buffer.inner();
+    let mut first = LogCache::new(&Meter::default(), pool, Duration::from_secs(1));
+    let mut second = LogCache::new(&Meter::default(), pool, Duration::from_secs(1));
     let now = Instant::now();
     first.insert(chunk(0), now);
     first.insert(chunk(1), now);

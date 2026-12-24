@@ -10,19 +10,24 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fanwal::{Append, Commit, IoMode, Log, LogBuilder};
+use fanwal::{Append, Buffer, Commit, IoMode, Log, LogBuilder, Permits};
 
-/// The smallest sizes that are valid, so that a short run rolls segments
-/// over, evicts chunks and splits records across blocks.
-pub const CHUNK: usize = 32 << 10;
+/// A block, the unit of segment sizes: small segments and memory make a
+/// short run roll segments over, evict chunks and split records across
+/// blocks.
+pub const BLOCK: usize = 32 << 10;
+
+/// fanwal's chunk, the unit the cache reads and a buffer takes permits in.
+pub const CHUNK: usize = 256 << 10;
 
 /// A log's settings, drawn from the seed once per test so that every
 /// reopening uses the same ones.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     io_mode: IoMode,
-    segment_chunks: u64,
-    memory_chunks: usize,
+    segment_blocks: u64,
+    memory_blocks: usize,
+    min_blocks: usize,
     prefetch: usize,
     recycle: usize,
     cursor_ttl: Duration,
@@ -34,14 +39,23 @@ impl Settings {
         let small = |range: std::ops::Range<u64>| {
             usize::try_from(compio_sim::rand::range(range)).expect("small")
         };
+        let memory_blocks = small(2..12);
         Settings {
             io_mode: if compio_sim::rand::chance(0.5) {
                 IoMode::Direct
             } else {
                 IoMode::Buffered
             },
-            segment_chunks: compio_sim::rand::range(4..9),
-            memory_chunks: small(2..6),
+            // Under a chunk, or a chunk and a part of one.
+            segment_blocks: compio_sim::rand::range(2..13),
+            memory_blocks,
+            // All the memory is the buffer's minimum, or it takes some of it
+            // from its permits.
+            min_blocks: if compio_sim::rand::chance(0.5) {
+                memory_blocks
+            } else {
+                small(0..memory_blocks as u64)
+            },
             prefetch: small(0..3),
             recycle: small(0..3),
             cursor_ttl: Duration::from_millis(compio_sim::rand::range(1..200)),
@@ -52,9 +66,8 @@ impl Settings {
     pub fn builder(&self, dir: &Path) -> LogBuilder {
         Log::builder(dir)
             .io_mode(self.io_mode)
-            .chunk_size(CHUNK)
-            .segment_size(CHUNK as u64 * self.segment_chunks)
-            .memory_limit(CHUNK * self.memory_chunks)
+            .segment_size(self.segment_size())
+            .buffer(&self.buffer())
             .max_entry_size(MAX_ENTRY)
             .prefetch(self.prefetch)
             .recycle_segments(self.recycle)
@@ -62,8 +75,8 @@ impl Settings {
     }
 }
 
-/// The largest entry the tests append: framed, well under a quarter of the
-/// smallest segment.
+/// The largest entry the tests append: framed, well under the smallest
+/// segment.
 pub const MAX_ENTRY: usize = 20 << 10;
 
 /// The bytes of the entry at `offset`: its offset, then filler that follows
@@ -137,12 +150,20 @@ pub async fn pause(max_ms: u64) {
 impl Settings {
     /// The size of the log's segments.
     pub fn segment_size(&self) -> u64 {
-        CHUNK as u64 * self.segment_chunks
+        BLOCK as u64 * self.segment_blocks
     }
 
-    /// The memory the log's cache may take.
+    /// The memory the log's buffer may take.
     pub fn memory_limit(&self) -> usize {
-        CHUNK * self.memory_chunks
+        BLOCK * self.memory_blocks
+    }
+
+    /// A new buffer of the log's own, over permits of its own.
+    pub fn buffer(&self) -> Buffer {
+        Buffer::builder(&Permits::new(self.memory_limit()))
+            .min(BLOCK * self.min_blocks)
+            .build()
+            .expect("the permits have room for the minimum")
     }
 }
 
@@ -280,4 +301,12 @@ impl<F: Fn() -> Option<u64>> Commit for SimCommit<F> {
         }
         Ok(())
     }
+}
+
+/// A buffer whose whole memory, `memory` bytes, is its minimum.
+pub fn own_buffer(memory: usize) -> Buffer {
+    Buffer::builder(&Permits::new(memory))
+        .min(memory)
+        .build()
+        .expect("the permits have it all")
 }

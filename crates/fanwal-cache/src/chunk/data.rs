@@ -3,6 +3,10 @@ use std::fmt;
 
 use crate::chunk::buf::ChunkBuf;
 
+/// The size of a chunk: 256 KiB, eight 32 KiB blocks. The last chunk of a
+/// segment may be shorter.
+pub const CHUNK_SIZE: usize = 256 << 10;
+
 /// Which bytes a chunk holds: chunk `index` of the segment whose first entry
 /// is `segment`. Keys sort in offset order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -28,7 +28,8 @@ impl Commit for Applied {
 #[compio::main]
 async fn main() -> Result<(), Error> {
     let dir = std::env::temp_dir().join(format!("fanwal-getting-started-{}", std::process::id()));
-    let log = Log::builder(&dir).memory_limit(16 << 20).open().await?;
+    let buffer = fanwal::Buffer::new(&fanwal::Permits::new(16 << 20))?;
+    let log = Log::builder(&dir).buffer(&buffer).open().await?;
 
     // A cursor at the head waits for appends.
     let mut tail = log.cursor(log.head())?;
@@ -84,7 +85,6 @@ async fn main() -> Result<(), Error> {
     // segments here, so that a few hundred entries seal some.
     let applied = Rc::new(Cell::new(None));
     let log = Log::builder(dir.with_extension("trimmed"))
-        .chunk_size(32 << 10)
         .segment_size(64 << 10)
         .max_entry_size(1 << 10)
         .commit(Applied {

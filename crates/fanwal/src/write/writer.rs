@@ -575,7 +575,8 @@ impl Writer {
         while !bytes.is_empty() {
             let index = position / chunk_size as u64;
             let in_chunk = usize::try_from(position % chunk_size as u64).expect("inside a chunk");
-            let take = (chunk_size - in_chunk).min(bytes.len());
+            let chunk_len = shared.options.chunk_len(index);
+            let take = (chunk_len - in_chunk).min(bytes.len());
             let key = ChunkKey::new(base, index);
             let chunk = self.tail_chunk(shared, key, in_chunk, now);
             if let Some(chunk) = &chunk {
@@ -583,7 +584,7 @@ impl Writer {
                 let from = chunk.len();
                 chunk.append(&bytes[..take]);
                 chunk.mark_verified(from, chunk.len());
-                if chunk.len() == chunk_size {
+                if chunk.len() == chunk_len {
                     self.tail = None;
                 }
             }
@@ -603,7 +604,7 @@ impl Writer {
         in_chunk: usize,
         now: Instant,
     ) -> Option<Rc<Chunk>> {
-        let chunk_size = shared.options.chunk_size;
+        let chunk_len = shared.options.chunk_len(key.index());
         if let Some(tail) = &self.tail
             && tail.key() == key
             && tail.len() == in_chunk
@@ -613,16 +614,16 @@ impl Writer {
         self.tail = None;
         let mut cache = shared.cache.borrow_mut();
         let chunk = match cache.get(key) {
-            Some(cached) if cached.len() == in_chunk && cached.capacity() >= chunk_size => cached,
+            Some(cached) if cached.len() == in_chunk && cached.capacity() >= chunk_len => cached,
             Some(_) => {
                 cache.remove(key);
                 if in_chunk != 0 {
                     return None;
                 }
-                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_size)), now)
+                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_len)), now)
             }
             None if in_chunk == 0 => {
-                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_size)), now)
+                cache.insert(Rc::new(Chunk::with_capacity(key, chunk_len)), now)
             }
             None => return None,
         };
@@ -1207,6 +1208,7 @@ impl Writer {
                 .get_mut(&base)
                 .expect("the segment being cut");
             info.active = true;
+            info.file_len = None;
             info.written = position;
             info.reader = Some(segment.reader());
             info.index.retain(|point| point.position < position);
@@ -1217,7 +1219,7 @@ impl Writer {
         if in_chunk > 0 {
             let mut bytes = segment
                 .reader()
-                .read(index * chunk_size, options.chunk_size)
+                .read(index * chunk_size, options.chunk_len(index))
                 .await?;
             shared.metrics.disk_read(1, bytes.len() as u64);
             bytes.truncate(in_chunk);

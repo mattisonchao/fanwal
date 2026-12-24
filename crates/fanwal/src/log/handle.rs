@@ -61,7 +61,7 @@ impl Log {
                 "an empty entry",
             )));
         }
-        let max = self.shared.options.max_entry_size;
+        let max = self.shared.max_entry;
         if entry.len() > max {
             return self.failed(Error::EntryTooLarge {
                 size: entry.len(),

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use fanwal_codec::{End, RecordAssembler, Step, log_number, next_fragment};
+use fanwal_codec::{BLOCK_SIZE, End, RecordAssembler, Step, log_number, next_fragment};
 use fanwal_segment::SegmentReader;
 
 use crate::error::Error;
@@ -144,7 +144,13 @@ impl Scanner {
 
     async fn load(&mut self, index: u64) -> Result<(), Error> {
         let start = index * self.chunk_size as u64;
-        let bytes = self.reader.read(start, self.chunk_size).await?;
+        // The segment's last chunk may be shorter.
+        let len = usize::try_from(self.segment_size.saturating_sub(start))
+            .map_or(self.chunk_size, |left| {
+                left.next_multiple_of(BLOCK_SIZE).min(self.chunk_size)
+            });
+        // A sealed segment written with a smaller `segment_size` ends sooner.
+        let bytes = self.reader.read_available(start, len).await?;
         self.reads.0 += 1;
         self.reads.1 += bytes.len() as u64;
         if self.keep > 0 {

@@ -1,6 +1,7 @@
-//! Many logs share one small cache, as a server with a log per shard does:
-//! each is appended to, read by cursors fast and slow, and trimmed, while
-//! the others take the cache's room. Every cursor reads every entry of its
+//! Many logs share one small buffer, as the logs of a thread do in a server
+//! with a log per shard: each is appended to, read by cursors fast and slow,
+//! and trimmed, while the others take the buffer's room. Some runs split the
+//! logs between two buffers over one permits, as two threads would. Every cursor reads every entry of its
 //! own log, a closed, deleted or dropped log gives its share back, and
 //! acknowledged appends of every log survive process crashes and disk
 //! faults.
@@ -14,9 +15,9 @@ use std::rc::Rc;
 
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
 use compio_sim::process;
-use fanwal::{Cache, Error, Log};
+use fanwal::{Buffer, Error, Log, Permits};
 
-use common::{Appender, CHUNK, Settings, check_range, entry, pause};
+use common::{Appender, BLOCK, CHUNK, Settings, check_range, entry, pause};
 
 fn dir(log: usize) -> PathBuf {
     Path::new("/wal").join(log.to_string())
@@ -66,17 +67,28 @@ async fn read(log: Log, from: u64, total: u64, slow: bool) {
 }
 
 #[compio_sim::test]
-async fn logs_sharing_a_small_cache_read_every_entry() {
+async fn logs_sharing_a_small_buffer_read_every_entry() {
     let settings = Settings::draw();
     let count = usize::try_from(compio_sim::rand::range(2..17)).expect("small");
-    // Room for two to four chunks a log, or less when the logs are many.
+    // Room for two to four blocks a log, or less when the logs are many.
     let per_log = usize::try_from(compio_sim::rand::range(2..5)).expect("small");
-    let cache = Cache::new(CHUNK * (per_log * count).min(32));
+    let memory = BLOCK * (per_log * count).min(32);
+    let permits = Permits::new(memory);
+    let split = compio_sim::rand::chance(0.5);
+    let buffers: Vec<Buffer> = (0..if split { 2 } else { 1 })
+        .map(|_| {
+            let min = compio_sim::rand::below(memory as u64 / 2 + 1);
+            Buffer::builder(&permits)
+                .min(usize::try_from(min).expect("small"))
+                .build()
+                .expect("half the memory is free for each")
+        })
+        .collect();
     let mut logs = Vec::new();
     for at in 0..count {
         let log = settings
             .builder(&dir(at))
-            .cache(&cache)
+            .buffer(&buffers[at % buffers.len()])
             .open()
             .await
             .expect("opens");
@@ -84,6 +96,7 @@ async fn logs_sharing_a_small_cache_read_every_entry() {
     }
 
     let mut tasks = Vec::new();
+    let mut readers = 0;
     for log in &logs {
         let total = compio_sim::rand::range(100..600);
         tasks.push(compio::runtime::spawn(write(log.clone(), total)));
@@ -92,27 +105,35 @@ async fn logs_sharing_a_small_cache_read_every_entry() {
             let from = compio_sim::rand::range(log.first_offset()..log.head() + 1);
             let slow = compio_sim::rand::chance(0.3);
             tasks.push(compio::runtime::spawn(read(log.clone(), from, total, slow)));
+            readers += 1;
         }
     }
     for task in tasks {
         task.await.expect("a task finishes");
     }
+    let used = || buffers.iter().map(Buffer::used).sum::<usize>();
+    // The limit is soft: chunks held when the last ones were cached stay
+    // until the next insert makes room. A writer holds its tail chunk; a
+    // cursor, its chunk and its decoded record's.
     assert!(
-        cache.used() <= cache.memory_limit() + count * CHUNK,
-        "{cache:?} over its limit by more than the writers' tail chunks"
+        used() <= memory + (count + 2 * readers) * CHUNK,
+        "{buffers:?} over the permits by more than what was held"
     );
+    assert!(permits.used() <= memory, "the permits never go over");
 
     // Each way out gives back the log's share, and only its share.
     for log in logs {
-        let before = cache.used();
+        let before = used();
         match compio_sim::rand::below(3) {
             0 => log.close().await.expect("closes"),
             1 => log.delete().await.expect("deletes"),
             _ => drop(log),
         }
-        assert!(cache.used() <= before, "a log leaving frees memory");
+        assert!(used() <= before, "a log leaving frees memory");
     }
-    assert_eq!(cache.used(), 0, "every log gave its chunks back");
+    assert_eq!(used(), 0, "every log gave its chunks back");
+    drop(buffers);
+    assert_eq!(permits.used(), 0, "every buffer gave its memory back");
 }
 
 /// What the test keeps across the process's lives: per log, the highest
@@ -124,19 +145,22 @@ struct Seen {
     checked: Cell<u32>,
 }
 
-/// One life of the process: open every log on one cache, check each holds
+/// One life of the process: open every log on one buffer, check each holds
 /// what was acknowledged, then append to all of them, with reads, until
 /// killed; meanwhile one log's disk may fail.
 async fn life(seen: Rc<Seen>, settings: Settings, memory: usize) {
     let boot = seen.booted.get() + 1;
     seen.booted.set(boot);
     Disk::current().stop_failing();
-    let cache = Cache::new(memory);
+    let buffer = Buffer::builder(&Permits::new(memory))
+        .min(memory / 2)
+        .build()
+        .expect("new permits have room");
     let mut logs = Vec::new();
     for (at, acked) in seen.acked.iter().enumerate() {
         let log = settings
             .builder(&dir(at))
-            .cache(&cache)
+            .buffer(&buffer)
             .open()
             .await
             .expect("the log opens after a crash");
@@ -186,7 +210,7 @@ async fn life(seen: Rc<Seen>, settings: Settings, memory: usize) {
 async fn acknowledged_appends_of_every_log_survive_crashes_and_disk_faults() {
     let settings = Settings::draw();
     let count = usize::try_from(compio_sim::rand::range(2..9)).expect("small");
-    let memory = CHUNK * usize::try_from(compio_sim::rand::range(2..12)).expect("small");
+    let memory = BLOCK * usize::try_from(compio_sim::rand::range(2..12)).expect("small");
     let seen = Rc::new(Seen {
         acked: (0..count).map(|_| Cell::new(None)).collect(),
         ..Seen::default()

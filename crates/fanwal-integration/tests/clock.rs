@@ -12,7 +12,7 @@ use std::time::Duration;
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
 use fanwal::Log;
 
-use common::{CHUNK, MAX_ENTRY, append_all};
+use common::{BLOCK, MAX_ENTRY, append_all, own_buffer};
 
 const DIR: &str = "/wal";
 
@@ -30,13 +30,13 @@ async fn read_through(log: &Log) {
 }
 
 /// A cursor reads one entry and idles for `idle` of virtual time while
-/// another reads the whole log through a cache of two chunks; returns how
-/// many reads from disk the idle cursor's next entry takes.
+/// another reads the whole log through a buffer with room for two segments'
+/// chunks; returns how many reads from disk the idle cursor's next entry
+/// takes.
 async fn idle_cursor_reads(idle: Duration) -> u64 {
     let log = Log::builder(Path::new(DIR))
-        .chunk_size(CHUNK)
-        .segment_size(8 * CHUNK as u64)
-        .memory_limit(2 * CHUNK)
+        .segment_size(2 * BLOCK as u64)
+        .buffer(&own_buffer(4 * BLOCK))
         .max_entry_size(MAX_ENTRY)
         .prefetch(0)
         .cursor_ttl(Duration::from_secs(1))

@@ -1,39 +1,27 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fanwal_cache::{Cache, Chunk, ChunkKey, CursorSlot, Pool, Watch};
+use fanwal_cache::{Buffer, Cache, Chunk, ChunkKey, CursorSlot};
 
 use crate::metrics::defs::{CACHE_EVICTIONS, CACHE_USAGE};
 use crate::metrics::{Amount, Counter, Meter};
 use crate::state::Pending;
 
-/// The log's cache, in its own pool or one shared with other logs, with its
-/// metrics: the pool tells them each time the log's chunks change, even when
-/// another log's insert evicted them.
+/// The log's cache, in its own buffer or one shared with other logs of the
+/// thread, with its metrics: the buffer tells them each time the log's
+/// chunks change, even when another log's insert evicted them.
 pub(crate) struct LogCache {
     cache: Cache<Pending>,
 }
 
-/// The log's cache metrics: the memory its own chunks take, and how many of
-/// them were evicted.
-struct CacheMetrics {
-    usage: Amount,
-    evictions: Counter,
-}
-
-impl Watch for CacheMetrics {
-    fn changed(&self, used: usize, evicted: u64) {
-        self.usage.set(i64::try_from(used).unwrap_or(i64::MAX));
-        self.evictions.add(evicted);
-    }
-}
-
 impl LogCache {
-    pub(crate) fn new(meter: &Meter, pool: &Pool<Pending>, ttl: Duration) -> LogCache {
-        let mut cache = Cache::shared(pool, ttl);
-        cache.set_watch(Box::new(CacheMetrics {
-            usage: meter.amount(&CACHE_USAGE),
-            evictions: meter.counter(&CACHE_EVICTIONS, &[]),
+    pub(crate) fn new(meter: &Meter, buffer: &Buffer<Pending>, ttl: Duration) -> LogCache {
+        let mut cache = Cache::new(buffer, ttl);
+        let usage: Amount = meter.amount(&CACHE_USAGE);
+        let evictions: Counter = meter.counter(&CACHE_EVICTIONS, &[]);
+        cache.set_observer(Box::new(move |used, evicted| {
+            usage.set(i64::try_from(used).unwrap_or(i64::MAX));
+            evictions.add(evicted);
         }));
         LogCache { cache }
     }
