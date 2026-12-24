@@ -503,19 +503,29 @@ impl Writer {
         if self.format == Format::V1 {
             return self.write_next_v1(shared).await;
         }
-        let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
-            return Ok(());
-        };
         let size = shared.options.segment_size;
         let fits = |record: &RecordWriter, written: u64, batch: &BatchBuilder, count: usize| {
             written + record.encoded_len(batch.payload_len(count)) as u64 <= size
         };
+        // The batch stays open across a roll-over: the appends made
+        // meanwhile join it, after its entries.
         let written = self.active().written();
-        if !fits(&self.record, written, &batch, 1)
-            && !self.roll_over_for(shared, batch.first_offset()).await?
+        let roll_over = {
+            let state = shared.state.borrow();
+            let Some(batch) = state.open_batch.as_ref() else {
+                return Ok(());
+            };
+            (!fits(&self.record, written, batch, 1)).then(|| batch.first_offset())
+        };
+        if let Some(base) = roll_over
+            && !self.roll_over_for(shared, base).await?
         {
             return Ok(());
         }
+        // From here to putting back what doesn't fit, nothing awaits.
+        let Some(mut batch) = shared.state.borrow_mut().open_batch.take() else {
+            return Ok(());
+        };
         let written = self.active().written();
         let total = batch.len();
         let count = if fits(&self.record, written, &batch, total) {
@@ -551,6 +561,21 @@ impl Writer {
     /// Writes the open batch's entries that fit in the V1 segment, one record
     /// each. An entry whose record doesn't fit starts the next segment.
     async fn write_next_v1(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        // The batch stays open across a roll-over: the appends made
+        // meanwhile join it (and its CRCs), after its entries.
+        let roll_over = {
+            let state = shared.state.borrow();
+            let Some(batch) = state.open_batch.as_ref() else {
+                return Ok(());
+            };
+            (self.v1_fitting(shared, batch) == 0).then(|| batch.first_offset())
+        };
+        if let Some(base) = roll_over
+            && !self.roll_over_for(shared, base).await?
+        {
+            return Ok(());
+        }
+        // From here to putting back what doesn't fit, nothing awaits.
         let (mut batch, checksums) = {
             let mut state = shared.state.borrow_mut();
             let Some(batch) = state.open_batch.take() else {
@@ -558,13 +583,7 @@ impl Writer {
             };
             (batch, state.open_checksums.take())
         };
-        let mut count = self.v1_fitting(shared, &batch);
-        if count == 0 {
-            if !self.roll_over_for(shared, batch.first_offset()).await? {
-                return Ok(());
-            }
-            count = self.v1_fitting(shared, &batch);
-        }
+        let count = self.v1_fitting(shared, &batch);
         if count < batch.len() {
             let rest = batch.split_off(count);
             let mut state = shared.state.borrow_mut();
@@ -611,6 +630,7 @@ impl Writer {
         checksums: Option<&Checksums>,
     ) -> Result<(), Error> {
         let first = batch.first_offset();
+        at_head(shared, first);
         let last = batch
             .last_offset()
             .expect("a batch being written has entries");
@@ -672,6 +692,7 @@ impl Writer {
         batch: &mut BatchBuilder,
     ) -> Result<(), Error> {
         let first = batch.first_offset();
+        at_head(shared, first);
         let last = batch
             .last_offset()
             .expect("a batch being written has entries");
@@ -1881,6 +1902,22 @@ fn writer_stopped(shared: &Rc<Shared>, in_flight: Option<Rc<Reply<Result<(), Err
     if let Some(cause) = stopped {
         shared.hooks.push(HookEvent::Failed(cause));
     }
+}
+
+/// Checks that a batch starting at `first` is written at the head. Writing
+/// it past the head would move the head over offsets never written, and
+/// their appends would resolve as durable: the writer stops (and the log
+/// fails) instead.
+///
+/// # Panics
+///
+/// When `first` isn't the head: a bug.
+fn at_head(shared: &Shared, first: u64) {
+    let head = shared.state.borrow().head;
+    assert_eq!(
+        first, head,
+        "a batch is written at the head, or the entries from {head} to {first} would never be"
+    );
 }
 
 /// Ends the log's generation, whose head was `ended`, and continues at
