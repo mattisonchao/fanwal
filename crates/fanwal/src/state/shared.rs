@@ -173,9 +173,7 @@ pub(crate) struct SegmentInfo {
     pub(crate) format: Format,
     /// Opened on the first read of a segment found on disk.
     pub(crate) reader: Option<SegmentReader>,
-    /// For the segment being written, the bytes written and durable; for a
-    /// segment sealed or cut since the log opened, where its data ends;
-    /// otherwise 0.
+    /// For the segment being written, the bytes written and durable.
     pub(crate) written: u64,
     pub(crate) active: bool,
     /// Sparse positions where reading can start: about one per block.
