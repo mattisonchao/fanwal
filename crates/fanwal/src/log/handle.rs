@@ -291,15 +291,35 @@ impl Log {
     /// automatic trim in flight and dropping the `Commit`), then removes its
     /// directory: once it returns, no automatic trim runs or touches it.
     ///
+    /// The directory is first renamed to `<dir>.deleting-<n>` and the
+    /// parent synced, so a crash leaves either the whole log or none of it;
+    /// the files are then removed without blocking the thread. Appends not
+    /// yet written are written first, but their failure doesn't stop the
+    /// delete.
+    ///
+    /// When it fails, calling `delete` again on another handle, or
+    /// [`remove`](crate::remove), finishes it. Opening the log again does
+    /// too once the rename is done (and starts an empty log); before it, the
+    /// log is still whole. On a log another handle closed without deleting
+    /// it, `delete` fails with [`Error::Closed`].
+    ///
     /// # Errors
     ///
-    /// When the directory can't be removed.
+    /// When the directory can't be renamed, synced or removed.
     pub async fn delete(self) -> Result<(), Error> {
-        self.command(|reply| Command::Close {
-            delete: true,
-            reply,
-        })
-        .await
+        let dir = self.shared.dir.clone();
+        let result = self
+            .command(|reply| Command::Close {
+                delete: true,
+                reply,
+            })
+            .await;
+        match result {
+            Err(Error::Closed) if self.shared.state.borrow().deleting => {
+                crate::log::remove(&dir).await
+            }
+            result => result,
+        }
     }
 
     async fn command(

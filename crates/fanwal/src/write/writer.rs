@@ -173,10 +173,10 @@ impl Writer {
                 shared.cache.borrow_mut().clear();
                 shared.metrics.closed();
                 shared.head.notify();
-                if delete && result.is_ok() {
-                    result = fanwal_segment::remove_dir_all(&shared.dir)
-                        .await
-                        .map_err(Error::Io);
+                if delete {
+                    // Whatever the last write did, the log is not wanted.
+                    shared.state.borrow_mut().deleting = true;
+                    result = crate::log::remove(&shared.dir).await;
                 }
                 reply.send(result);
                 true

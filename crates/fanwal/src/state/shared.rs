@@ -75,6 +75,9 @@ pub(crate) struct State {
     pub(crate) rewinds: usize,
     /// An automatic trim is in flight: its task or its command.
     pub(crate) auto_trim: bool,
+    /// A delete closed the log: a delete through another handle finishes
+    /// it.
+    pub(crate) deleting: bool,
     pub(crate) loading: HashMap<ChunkKey, Rc<LoadSlot>>,
     /// Records joined from fragments in several blocks, by generation,
     /// segment and position, so cursors that reach one after another share

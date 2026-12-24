@@ -11,6 +11,7 @@ mod format;
 mod handle;
 mod open;
 mod recover;
+mod remove;
 mod status;
 mod weak;
 
@@ -22,5 +23,7 @@ pub use commit::Commit;
 pub(crate) use commit::CommitSource;
 pub use format::Format;
 pub use handle::Log;
+pub use remove::remove;
+pub(crate) use remove::remove_leftovers;
 pub use status::LogStatus;
 pub use weak::WeakLog;

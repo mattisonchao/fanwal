@@ -16,7 +16,7 @@ use crate::log::Log;
 use crate::log::recover::{
     Recovered, SealedError, load_sealed_v0, load_sealed_v1, recover_v1, recover_v2,
 };
-use crate::log::{Format, Options};
+use crate::log::{Format, Options, remove_leftovers};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
 use crate::state::{SegmentInfo, Shared, State, Status};
@@ -46,6 +46,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let meter = Meter::new(&dir, &options);
     let metrics = LogMetrics::new(&meter, options.cache_limit());
     let started = metrics.recovery_duration.start();
+    // A delete of this log that failed or crashed left its files under
+    // another name: finish it, so the space comes back.
+    remove_leftovers(&dir).await?;
     fanwal_segment::create_dir_durable(&dir).await?;
     let direct = resolve_io_mode(&dir, options.io_mode).await?;
 
@@ -276,6 +279,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             truncating: false,
             rewinds: 0,
             auto_trim: false,
+            deleting: false,
             loading: HashMap::new(),
             joined: HashMap::new(),
         }),

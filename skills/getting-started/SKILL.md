@@ -135,6 +135,6 @@ In V1 the commit offset also decides what opening does with a damaged record at 
 ## Rewind and delete
 
 - `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`, for example after installing a snapshot. Appends made after `truncate` or `reset` is called fail with `Err(OutOfRange)` until it is done: it would drop them.
-- `log.close()` writes what is pending; `log.delete()` also removes the directory.
+- `log.close()` writes what is pending; `log.delete()` also removes the directory. It renames it to `<dir>.deleting-<n>` and syncs the parent first, so a crash leaves the whole log or none of it, then removes the files off the thread. If that fails, `fanwal::remove(dir)` (or opening `dir` again) finishes it; `remove` also deletes a log that isn't open.
 
 [compio]: https://github.com/compio-rs/compio
