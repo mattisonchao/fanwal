@@ -1,7 +1,8 @@
 //! A long random sequence of operations on one log, checked step by step
 //! against a simple model: a first offset, a head, and the bytes of every
 //! entry between them. Appends, reads, cursors and entries held across
-//! steps, trims (by hand and automatic, from a commit offset), truncates,
+//! steps (acked and rewound, too), trims (by hand and automatic, from a
+//! commit offset), truncates,
 //! deleting the log and making it again at an offset, and closing and
 //! reopening, in V1, V2, or V1 then V2.
 #![cfg(all(compio_sim, target_os = "linux"))]
@@ -128,11 +129,55 @@ async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     .await
 }
 
-/// A cursor kept across steps, and an entry it returned, kept with the
-/// bytes it must keep showing.
+/// Cursors kept across steps, and entries they returned, kept with the
+/// bytes they must keep showing.
 struct Held {
-    cursors: Vec<Cursor>,
+    cursors: Vec<HeldCursor>,
     entries: Vec<(Entry, Vec<u8>)>,
+}
+
+/// A held cursor, with the model of its acks: where it was opened, and the
+/// highest offset acked.
+struct HeldCursor {
+    cursor: Cursor,
+    start: u64,
+    acked: Option<u64>,
+}
+
+impl HeldCursor {
+    fn new(cursor: Cursor) -> HeldCursor {
+        HeldCursor {
+            start: cursor.offset(),
+            cursor,
+            acked: None,
+        }
+    }
+
+    /// Acks `offset`, which counts only past the last ack.
+    fn ack(&mut self, offset: u64) {
+        self.cursor.ack(offset);
+        if self.acked.is_none_or(|acked| offset > acked) {
+            self.acked = Some(offset);
+        }
+        assert_eq!(
+            self.cursor.acked(),
+            self.acked,
+            "acks are cumulative and only move forward"
+        );
+    }
+
+    /// Rewinds to just after the last ack, or to where the cursor started.
+    fn rewind(&mut self) {
+        let at = self.cursor.offset();
+        self.cursor.rewind();
+        assert_eq!(
+            self.cursor.offset(),
+            self.acked.map_or(self.start, |acked| acked + 1),
+            "a cursor at {at} opened at {} and acked to {:?} rewinds after the ack",
+            self.start,
+            self.acked
+        );
+    }
 }
 
 /// Reads up to `count` entries with `cursor`, below the head, checking
@@ -180,37 +225,53 @@ async fn advance(
 
 /// After the log changed under them, each held cursor either reads on, or
 /// tells why it can't: `Trimmed` below the first offset, `OutOfRange` past
-/// the head. Cursors that can't read on are dropped.
+/// the head. A trimmed cursor may get a snapshot instead (acked up to the
+/// first offset and rewound); a cursor past the head may wait for the head
+/// to pass it. Other cursors that can't read on are dropped.
 async fn check_cursors(held: &mut Held, model: &Model) {
     let mut kept = Vec::new();
-    for mut cursor in held.cursors.drain(..) {
-        let at = cursor.offset();
-        if at < model.first {
-            match cursor.next().await {
-                Err(Error::Trimmed { first }) => assert_eq!(
-                    first, model.first,
-                    "a cursor at {at} is told the first offset"
-                ),
-                other => panic!(
-                    "a cursor at {at} below the first offset {}: {other:?}",
-                    model.first
-                ),
-            }
-        } else if at > model.head {
-            match poll_once(cursor.next()).await {
-                Some(Err(Error::OutOfRange { head })) => {
-                    assert_eq!(head, model.head, "a cursor at {at} is told the head");
+    for mut held_cursor in held.cursors.drain(..) {
+        let mut snapshot = false;
+        loop {
+            let cursor = &mut held_cursor.cursor;
+            let at = cursor.offset();
+            if at < model.first {
+                match cursor.next().await {
+                    Err(Error::Trimmed { first }) => assert_eq!(
+                        first, model.first,
+                        "a cursor at {at} is told the first offset"
+                    ),
+                    other => panic!(
+                        "a cursor at {at} below the first offset {}: {other:?}",
+                        model.first
+                    ),
                 }
-                other => panic!(
-                    "a cursor at {at} past the head {}: {:?}",
-                    model.head,
-                    other.map(|result| result.map(|entry| entry.map(|entry| entry.offset())))
-                ),
+                if !snapshot && compio_sim::rand::chance(0.5) {
+                    // A snapshot up to the first offset, then on from there
+                    // (or from a later ack).
+                    snapshot = true;
+                    held_cursor.ack(model.first - 1);
+                    held_cursor.rewind();
+                    continue;
+                }
+            } else if at > model.head {
+                match poll_once(cursor.next()).await {
+                    Some(Err(Error::OutOfRange { head })) => {
+                        assert_eq!(head, model.head, "a cursor at {at} is told the head");
+                    }
+                    other => panic!(
+                        "a cursor at {at} past the head {}: {:?}",
+                        model.head,
+                        other.map(|result| result.map(|entry| entry.map(|entry| entry.offset())))
+                    ),
+                }
+                if compio_sim::rand::chance(0.5) {
+                    kept.push(held_cursor);
+                }
+            } else if advance(cursor, 1, model, &mut held.entries).await {
+                kept.push(held_cursor);
             }
-        } else {
-            if advance(&mut cursor, 1, model, &mut held.entries).await {
-                kept.push(cursor);
-            }
+            break;
         }
     }
     held.cursors = kept;
@@ -430,7 +491,7 @@ async fn random_operations_match_a_model() {
                 let count = compio_sim::rand::range(1..200);
                 advance(&mut cursor, count, &model, &mut held.entries).await;
                 if held.cursors.len() < 8 && compio_sim::rand::chance(0.3) {
-                    held.cursors.push(cursor);
+                    held.cursors.push(HeldCursor::new(cursor));
                 }
             }
             // A held cursor reads on.
@@ -440,7 +501,13 @@ async fn random_operations_match_a_model() {
                     let at = usize::try_from(compio_sim::rand::below(held.cursors.len() as u64))
                         .expect("small");
                     let count = compio_sim::rand::range(1..50);
-                    advance(&mut held.cursors[at], count, &model, &mut held.entries).await;
+                    advance(
+                        &mut held.cursors[at].cursor,
+                        count,
+                        &model,
+                        &mut held.entries,
+                    )
+                    .await;
                 }
             }
             // Held entries are let go.
@@ -506,7 +573,7 @@ async fn random_operations_match_a_model() {
                 log.delete().await.expect("deletes");
                 // The new log gets new watches.
                 commits.renew(None, None);
-                for cursor in &mut held.cursors {
+                for HeldCursor { cursor, .. } in &mut held.cursors {
                     match cursor.next().await {
                         Ok(None) | Err(Error::Closed) => {}
                         other => panic!(
@@ -532,7 +599,7 @@ async fn random_operations_match_a_model() {
             88..94 => {
                 let before = log.clone();
                 log.close().await.expect("closes");
-                for cursor in &mut held.cursors {
+                for HeldCursor { cursor, .. } in &mut held.cursors {
                     match cursor.next().await {
                         Ok(None) | Err(Error::Closed) => {}
                         other => panic!(
@@ -551,6 +618,35 @@ async fn random_operations_match_a_model() {
                 // Opening may run an automatic trim of what was sealed.
                 assert_eq!(log.head(), model.head, "reopening keeps the head");
                 sync_first(&log, &mut model, committed.get());
+                check_cursors(&mut held, &model).await;
+            }
+            // A held cursor is acked, mostly at or below what it read, then
+            // maybe rewound: a follower whose stream broke, or that skipped
+            // ahead.
+            94..98 => {
+                check_cursors(&mut held, &model).await;
+                if !held.cursors.is_empty() {
+                    let at = usize::try_from(compio_sim::rand::below(held.cursors.len() as u64))
+                        .expect("small");
+                    let held_cursor = &mut held.cursors[at];
+                    let read = held_cursor.cursor.offset();
+                    let low = model.first.min(read).saturating_sub(3);
+                    let high = if compio_sim::rand::chance(0.7) {
+                        read
+                    } else {
+                        model.head + 3
+                    };
+                    held_cursor.ack(compio_sim::rand::range(low..high.max(low) + 1));
+                    if compio_sim::rand::chance(0.7) {
+                        held_cursor.rewind();
+                        let count = compio_sim::rand::range(1..50);
+                        let at = held_cursor.cursor.offset();
+                        if (model.first..=model.head).contains(&at) {
+                            advance(&mut held_cursor.cursor, count, &model, &mut held.entries)
+                                .await;
+                        }
+                    }
+                }
                 check_cursors(&mut held, &model).await;
             }
             // Everything, read again.
