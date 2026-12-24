@@ -1,6 +1,6 @@
 ---
 name: getting-started
-description: Open a fanwal log, append entries, read them with cursors, trim it (by hand or up to a commit offset) and truncate. Use when starting with fanwal.
+description: Open a fanwal log, append entries, read them with cursors, trim it (by hand or up to the applied offset), react to it with hooks, truncate and delete it. Use when starting with fanwal.
 ---
 
 # Getting started
