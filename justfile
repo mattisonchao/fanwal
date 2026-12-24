@@ -95,6 +95,29 @@ sim-test seeds="64" *args:
     {{sim_env}} COMPIO_SIM_SEEDS={{seeds}} COMPIO_SIM_CHECK_DETERMINISM=${COMPIO_SIM_CHECK_DETERMINISM:-1} \
         cargo test -p fanwal-integration --profile sim {{args}}
 
+# Build the simulated tests once into a cargo-nextest archive, which
+# `sim-shard` runs on other machines without building (CI's sim jobs).
+sim-archive file="target/sim/sim.tar.zst":
+    {{sim_env}} cargo nextest archive -p fanwal-integration --cargo-profile sim --archive-file {{file}}
+
+# Run seeds FIRST to FIRST+COUNT-1 of every simulated test from an archive
+# (`sim-archive`). Seeds below 64 run twice to check that they replay, the
+# rest once: `just sim-shard target/sim/sim.tar.zst 64 32`.
+sim-shard archive first count *args:
+    replay=$(( {{first}} < 64 ? 64 - {{first}} : 0 )); \
+    COMPIO_SIM_FIRST_SEED={{first}} COMPIO_SIM_SEEDS={{count}} \
+        COMPIO_SIM_CHECK_DETERMINISM=$(( replay > 0 )) COMPIO_SIM_CHECK_DETERMINISM_SEEDS=${replay} \
+        cargo nextest run --archive-file {{archive}} --workspace-remap . --no-fail-fast {{args}}
+
+# Check that the shards' sweep reports (COMPIO_SIM_REPORT, one directory per
+# shard under DIR) cover seeds 0 to SEEDS-1 of every test in the archive,
+# each seed once.
+sim-seeds archive dir seeds:
+    tests=$(mktemp); trap 'rm -f "${tests}"' EXIT; \
+    cargo nextest list --archive-file {{archive}} --workspace-remap . --message-format json \
+        | jq -r '."rust-suites"[] | ."binary-name" as $binary | .testcases | keys[] | "\($binary)::\(.)"' > "${tests}"; \
+    scripts/dev/sim-seeds.sh {{dir}} {{seeds}} "${tests}"
+
 # Replay one seed, e.g. `just sim-replay 17 crash`.
 sim-replay seed *args:
     {{sim_env}} COMPIO_SIM_SEED={{seed}} cargo test -p fanwal-integration --profile sim {{args}}
