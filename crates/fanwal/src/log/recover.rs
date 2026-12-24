@@ -243,7 +243,11 @@ pub(crate) async fn recover_v1(
     let mut kept = VecDeque::new();
     if let Some(barrier) = existing {
         let keep = options.warm_chunks();
-        let mut scanner = V1Scanner::new(segment.reader(), options.chunk_size, size, 0, base, keep);
+        // Where its data may end: the segment size, or further in a file
+        // written with a larger one (a V1 file is a byte past its data).
+        let extent = size.max(segment.reader().file_len().await?.saturating_sub(1));
+        let mut scanner =
+            V1Scanner::new(segment.reader(), options.chunk_size, extent, 0, base, keep);
         loop {
             match scanner.next().await? {
                 V1Scan::Record(record) => {
@@ -273,12 +277,12 @@ pub(crate) async fn recover_v1(
         metrics.disk_read(reads, bytes);
         // Data left after the end (a discarded record, or records after
         // it) would read as entries once new records reach it: zero it.
-        let slot = usize::try_from((size - end).min(v1::HEADER_SIZE as u64)).expect("small");
+        let slot = usize::try_from((extent - end).min(v1::HEADER_SIZE as u64)).expect("small");
         let after = scanner.fill(slot).await?;
         if after.iter().take(slot).any(|byte| *byte != 0) {
-            let zeros = usize::try_from(size - end).expect("a V1 segment fits in memory");
+            let zeros = usize::try_from(extent - end).expect("a V1 segment fits in memory");
             segment.truncate(end, zeros, last_offset).await?;
-            dropped = size - end;
+            dropped = extent - end;
         }
         kept = scanner.take_kept();
     }
@@ -326,11 +330,14 @@ pub(crate) async fn recover_v2(
     let mut dropped = 0;
     if let Some(barrier) = existing {
         let keep = options.warm_chunks();
+        // Where its data may end: the segment size, or further in a file
+        // written with a larger one.
+        let extent = size.max(segment.reader().file_len().await?);
         let mut scanner = Scanner::new(
             segment.reader(),
             base,
             options.chunk_size,
-            size,
+            extent,
             IndexPoint::start(base),
             keep,
         );
@@ -366,9 +373,9 @@ pub(crate) async fn recover_v2(
             }
             // The damaged write could read as entries again once the same
             // bytes are written there: zero it.
-            let zeros = usize::try_from(size - end.0).expect("a segment fits in memory");
+            let zeros = usize::try_from(extent - end.0).expect("a segment fits in memory");
             segment.truncate(end.0, zeros, last_offset).await?;
-            dropped = size - end.0;
+            dropped = extent - end.0;
         }
     }
     segment.restore(end.0, last_offset).await?;

@@ -259,7 +259,9 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     let now = crate::state::now();
     let mut tail_chunk = None;
     let tail_index = written / chunk_size_u64;
-    let tail_partial = written % chunk_size_u64 != 0;
+    // The writer goes on in a partial last chunk; one written with a larger
+    // segment size has no room left, and rolls over at its next append.
+    let tail_partial = written % chunk_size_u64 != 0 && written < options.segment_size;
     for (index, mut bytes) in kept {
         let start = index * chunk_size_u64;
         if start >= written {
@@ -267,7 +269,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         }
         let valid = usize::try_from(written - start)
             .unwrap_or(usize::MAX)
-            .min(options.chunk_len(index));
+            .min(options.tail_chunk_len(index, written));
         bytes.truncate(valid);
         let chunk = cache.insert(
             Rc::new(Chunk::from_vec(ChunkKey::new(base, index), bytes)),

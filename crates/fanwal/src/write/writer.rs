@@ -1217,7 +1217,9 @@ impl Writer {
         self.tail = None;
         let index = position / chunk_size;
         let in_chunk = usize::try_from(position % chunk_size).expect("inside a chunk");
-        if in_chunk > 0 {
+        // Past the segment size (a file written with a larger one) the writer
+        // has no room left: it rolls over at its next append.
+        if in_chunk > 0 && position < options.segment_size {
             let mut bytes = segment
                 .reader()
                 .read(index * chunk_size, options.chunk_len(index))
@@ -1249,26 +1251,18 @@ impl Writer {
                 .expect("the segment holding the offset");
             let from = info.point_for(new_head).unwrap_or(IndexPoint::start(base));
             // Where its data ends: known once this process wrote it, else
-            // anywhere up to the segment's end.
-            let end = if info.written > 0 {
-                info.written
-            } else {
-                options.segment_size
-            };
+            // anywhere up to the end of its file.
+            let end = (info.written > 0).then_some(info.written);
             (info.reader.clone(), from, end)
         };
         let reader = match reader {
             Some(reader) => reader,
             None => SegmentReader::open(&segment_path(&shared.dir, base), shared.direct).await?,
         };
-        let mut scanner = Scanner::new(
-            reader,
-            base,
-            options.chunk_size,
-            options.segment_size,
-            from,
-            0,
-        );
+        // A file written with a larger segment size holds data past it.
+        let extent = options.segment_size.max(reader.file_len().await?);
+        let end = end.unwrap_or(extent);
+        let mut scanner = Scanner::new(reader, base, options.chunk_size, extent, from, 0);
         let (cut, kept) = loop {
             let Some(record) = scanner.next_record().await? else {
                 return Err(Error::Corrupt {

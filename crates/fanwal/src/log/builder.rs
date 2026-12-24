@@ -91,6 +91,18 @@ impl Options {
         usize::try_from(left).map_or(self.chunk_size, |left| left.min(self.chunk_size))
     }
 
+    /// The bytes of chunk `index` of the segment being written that may hold
+    /// data, when `written` are written: [`chunk_len`](Options::chunk_len),
+    /// or a whole chunk when the data goes past the segment size, as in a
+    /// file written with a larger one.
+    pub(crate) fn tail_chunk_len(&self, index: u64, written: u64) -> usize {
+        if written > self.segment_size {
+            self.chunk_size
+        } else {
+            self.chunk_len(index)
+        }
+    }
+
     /// The log's buffer: the one it was given, or a new one of its own.
     pub(crate) fn buffer(&mut self) -> Buffer {
         self.buffer

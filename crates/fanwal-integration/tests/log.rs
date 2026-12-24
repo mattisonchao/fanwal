@@ -382,3 +382,45 @@ async fn free_files(dir: &Path) -> usize {
         .filter(|name| name.starts_with("free-"))
         .count()
 }
+
+#[compio_sim::test]
+async fn a_smaller_segment_size_keeps_every_entry_of_the_last_segment() {
+    let dir = Path::new(DIR);
+    let settings = Settings::draw();
+    let format = if compio_sim::rand::chance(0.5) {
+        fanwal::Format::V1
+    } else {
+        fanwal::Format::V2
+    };
+    let large = 24 * BLOCK as u64;
+    let small = 2 * BLOCK as u64;
+    let log = settings
+        .builder(dir)
+        .format(format)
+        .segment_size(large)
+        .open()
+        .await
+        .expect("opens");
+    let total = compio_sim::rand::range(50..400);
+    for start in (0..total).step_by(25) {
+        append_all(&log, start..(start + 25).min(total)).await;
+    }
+    // Dropped, not closed: the last segment stays as the writer left it.
+    drop(log);
+    let log = settings
+        .builder(dir)
+        .segment_size(small)
+        .open()
+        .await
+        .expect("reopens with a smaller segment size");
+    assert_eq!(log.head(), total, "{format:?}: every acknowledged entry");
+    read_all(&log, 0, total).await;
+    append_all(&log, total..total + 50).await;
+    read_all(&log, 0, total + 50).await;
+    if total > 10 {
+        let cut = compio_sim::rand::range(1..total);
+        log.truncate(cut).await.expect("truncates");
+        append_all(&log, cut..cut + 10).await;
+        read_all(&log, 0, cut + 10).await;
+    }
+}

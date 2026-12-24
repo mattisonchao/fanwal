@@ -1192,10 +1192,8 @@ async fn a_segments_last_chunk_may_be_partial() {
 async fn a_log_reopened_with_another_segment_size_reads_its_old_segments() {
     let small = 2 * BLOCK_SIZE as u64;
     let large = 24 * BLOCK_SIZE as u64;
-    // Sealed segments of either size are read to their own end. (A smaller
-    // size than the last segment was written with isn't tried: recovery
-    // scans the last segment only up to the new size.)
-    for (first, second) in [(small, large), (large, large / 2)] {
+    // Sealed segments of either size are read to their own end.
+    for (first, second) in [(small, large), (large, large / 2), (large, small)] {
         let dir = temp_dir();
         let open = |segment_size: u64| {
             Log::builder(dir.path())
@@ -1222,6 +1220,49 @@ async fn a_log_reopened_with_another_segment_size_reads_its_old_segments() {
         );
         append_all(&log, 3000..3500).await;
         read_all(&log, 0, 3500).await;
+        log.close().await.expect("closes");
+    }
+}
+
+#[compio::test]
+async fn reopening_with_a_smaller_segment_size_keeps_the_last_segments_entries() {
+    let large = 24 * BLOCK_SIZE as u64;
+    let small = 2 * BLOCK_SIZE as u64;
+    for format in [Format::V1, Format::V2] {
+        let dir = temp_dir();
+        let open = |segment_size: u64| {
+            let builder = match format {
+                Format::V1 => v1_builder(dir.path()),
+                Format::V2 => builder(dir.path()),
+            };
+            builder.segment_size(segment_size).open()
+        };
+        let log = open(large).await.expect("opens");
+        for start in (0..1500).step_by(100) {
+            append_all(&log, start..start + 100).await;
+        }
+        assert_eq!(segments(&log).len(), 1, "{format:?}: one large segment");
+        log.close().await.expect("closes");
+
+        let log = open(small).await.expect("reopens with a smaller size");
+        assert_eq!(log.head(), 1500, "{format:?}: every acknowledged entry");
+        read_all(&log, 0, 1500).await;
+        append_all(&log, 1500..1700).await;
+        assert!(segments(&log).len() > 1, "{format:?}: then rolls over");
+        read_all(&log, 0, 1700).await;
+        log.close().await.expect("closes");
+
+        let log = open(small).await.expect("reopens");
+        assert_eq!(log.head(), 1700, "{format:?}");
+        log.truncate(1200)
+            .await
+            .expect("truncates inside the large one");
+        append_all(&log, 1200..1300).await;
+        read_all(&log, 0, 1300).await;
+        log.close().await.expect("closes");
+        let log = open(large).await.expect("reopens with the large size");
+        assert_eq!(log.head(), 1300, "{format:?}");
+        read_all(&log, 0, 1300).await;
         log.close().await.expect("closes");
     }
 }

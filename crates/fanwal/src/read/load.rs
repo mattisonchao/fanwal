@@ -119,7 +119,7 @@ async fn read_chunk(
         Error::Io(error) => LoadError::Io(error.kind(), error.to_string()),
         other => LoadError::Io(io::ErrorKind::Other, other.to_string()),
     };
-    let (reader, written, path, direct, chunk_size, chunk_len, format, file_len) = {
+    let (reader, written, path, direct, chunk_size, chunk_len, segment_size, format, file_len) = {
         let shared = shared.upgrade().ok_or(LoadError::Gone)?;
         let state = shared.state.borrow();
         let info = state.segments.get(&key.segment()).ok_or(LoadError::Gone)?;
@@ -130,6 +130,7 @@ async fn read_chunk(
             shared.direct,
             shared.options.chunk_size,
             shared.options.chunk_len(key.index()),
+            shared.options.segment_size,
             info.format,
             info.file_len,
         )
@@ -161,8 +162,14 @@ async fn read_chunk(
             // The segment being written is at least `segment_size` long; a
             // sealed one is as long as its file, from whichever size it was
             // written with.
-            let len = if written.is_some() {
-                chunk_len
+            let len = if let Some(written) = written {
+                if written > segment_size {
+                    // A file written with a larger segment size: what it
+                    // holds of the chunk; the bytes past `written` go below.
+                    chunk_size
+                } else {
+                    chunk_len
+                }
             } else {
                 let file_len = match file_len {
                     Some(file_len) => file_len,
@@ -183,7 +190,11 @@ async fn read_chunk(
                     ),
                 ));
             }
-            reader.read(start, len).await
+            if written.is_some_and(|written| written > segment_size) {
+                reader.read_available(start, len).await
+            } else {
+                reader.read(start, len).await
+            }
         }
     };
     let mut bytes = read.map_err(|error| io_error(error.into()))?;
@@ -192,7 +203,8 @@ async fn read_chunk(
     // read: the bytes after it may still change.
     if let Some(written) = written {
         let valid = usize::try_from(written.saturating_sub(start)).unwrap_or(usize::MAX);
-        bytes.truncate(valid.min(chunk_len));
+        // No more than `written`, which is at most the chunk's length.
+        bytes.truncate(valid.min(chunk_size));
     }
     let chunk = Rc::new(Chunk::from_vec(key, bytes));
     let shared = shared.upgrade().ok_or(LoadError::Gone)?;
