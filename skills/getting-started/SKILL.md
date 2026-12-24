@@ -22,22 +22,20 @@ cargo run -p skill-getting-started
 ## Open
 
 ```rust
-let log = Log::builder("/data/wal")
-    .memory_limit(64 << 20)   // the cache shared by every cursor
-    .open()
-    .await?;
+let log = Log::builder("/data/wal").open().await?;
 ```
 
 `open` creates the directory or recovers what is in it. It must run inside a compio runtime (`Error::NoRuntime` otherwise). `Log` is a cheap handle: clone it for every task that appends or reads.
 
-A server with many logs on one thread (a log per shard, say) gives them one memory budget instead of a `memory_limit` each:
+A log opened like this caches its chunks in a buffer of its own, over 64 MiB of its own. A server with many logs gives the process one `Permits` and each thread one `Buffer`:
 
 ```rust
-let cache = fanwal::Cache::new(256 << 20);          // for every log of this thread
-let shard = Log::builder("/data/wal/7").cache(&cache).open().await?;
+let permits = fanwal::Permits::new(1 << 30);          // once, for the whole process
+let buffer = fanwal::Buffer::new(&permits)?;           // on each thread, for its logs
+let shard = Log::builder("/data/wal/7").buffer(&buffer).open().await?;
 ```
 
-Each log keeps its own chunks in it; when it is full, the log holding the most memory gives up its oldest unreferenced chunk. `cache.used()` is what they take together.
+The buffer holds every chunk of its thread's logs. It takes memory from the permits only above its minimum (`Buffer::builder(&permits).min(bytes)`, two chunks by default); when the permits run out it evicts its own oldest unreferenced chunk, from the log holding the most, and reuses it. `buffer.used()` is what its logs take together.
 
 ## Append
 

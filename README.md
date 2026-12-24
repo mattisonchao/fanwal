@@ -7,7 +7,7 @@
 
 <h2 align="center">fanwal</h2>
 
-A fan-out append-only log for [compio]'s thread-per-core runtime (io_uring on Linux): one writer, many cursors, direct I/O, and one shared cache with a memory limit.
+A fan-out append-only log for [compio]'s thread-per-core runtime (io_uring on Linux): one writer, many cursors, direct I/O, and one shared cache per log in a per-thread memory buffer.
 
 <p align="center">
   <a href="https://github.com/mattisonchao/fanwal/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-white.svg" alt="License"></a>

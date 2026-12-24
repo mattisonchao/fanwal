@@ -1,6 +1,6 @@
 ---
 name: architecture
-description: How fanwal writes, trims, caches and reads - the writer coroutine, batches, segment files, automatic trims, the shared cache and its eviction, cursors - and which settings to tune. Use when sizing a fanwal log or debugging its memory or latency.
+description: How fanwal writes, trims, caches and reads - the writer coroutine, batches, segment files, automatic trims, the cache, its buffer and eviction, cursors - and which settings to tune. Use when sizing a fanwal log or debugging its memory or latency.
 ---
 
 # Architecture
@@ -50,37 +50,39 @@ flowchart LR
 
 ## The cache
 
-- One cache per log, of `chunk_size` (256 KiB) chunks, up to `memory_limit` (64 MiB). Written bytes go into it; a cursor that misses loads the chunk from disk and prefetches `prefetch` (1) more while there is room. Every cursor reads the same copy.
-- Each cursor holds a ref on the chunk with its next entry. While there is room the cache keeps everything; when it is full it evicts the unreferenced chunk with the earliest offset. So cursors at the head share memory and never touch the disk, and a slow cursor reads from disk without pushing out what the fast ones need.
+- One cache per log, of 256 KiB chunks (a segment's last chunk may be shorter), held in its thread's `Buffer` (by default one of the log's own, over 64 MiB of its own). Written bytes go into it; a cursor that misses loads the chunk from disk and prefetches `prefetch` (1) more while there is room. Every cursor reads the same copy.
+- Each cursor holds a ref on the chunk with its next entry. While there is room the cache keeps everything; when memory runs out it evicts the unreferenced chunk with the earliest offset. So cursors at the head share memory and never touch the disk, and a slow cursor reads from disk without pushing out what the fast ones need.
 - A cursor idle for longer than `cursor_ttl` (30 s) gives up its ref when the cache needs room; its next read goes to disk if its chunk was evicted.
-- Referenced chunks are never evicted, so held `Entry` values and idle cursors can take the cache over its limit. Drop entries promptly.
+- Referenced chunks are never evicted, so held `Entry` values and idle cursors can take a buffer over its memory: the limit is soft. Drop entries promptly.
 
-### Sharing a cache
+### Permits and buffers
 
-Logs of one thread can share one memory budget: `Cache::new(limit)`, given to each log with `LogBuilder::cache(&cache)`, replaces their `memory_limit`. A `Cache` is `!Send`, like a `Log`, so every log sharing it is on its thread.
+Memory is one `Permits` per process (`Send + Sync`: one atomic counter of free bytes) and one `Buffer` per thread, given to each log of the thread with `LogBuilder::buffer(&buffer)`. A `Buffer` is `!Send`, like a `Log`.
 
 ```mermaid
 flowchart LR
-  A[log 0] --> C[Cache: one limit]
-  B[log 1] --> C
-  N[log n] --> C
-  C -->|full| E[evict from the log holding the most:\nits earliest unreferenced chunk]
+  P[Permits: one counter per process] --> B1[Buffer: thread 1]
+  P --> B2[Buffer: thread 2]
+  B1 --> A[log 0]
+  B1 --> B[log 1]
+  B1 -->|permits out| E[evict from the log holding the most:\nits earliest unreferenced chunk, and reuse it]
 ```
 
-- Each log keeps its own chunks, keyed as before; the cache only counts them against one limit. Closing, deleting, truncating or trimming a log drops only its chunks, and dropping its last handle gives back whatever it held.
+- A buffer takes its minimum (`BufferBuilder::min`, two chunks by default) from the permits once, when it is built, and fails if it isn't free. Inside the minimum, caching and evicting touch no atomic. Above it, each chunk takes memory with one relaxed compare-and-swap, and chunks removed above the minimum give theirs back.
+- When the compare-and-swap fails, the buffer evicts one of its own chunks and reuses its memory. Memory never moves between threads at runtime and no thread wakes another; an idle thread keeps what it took.
+- Each log keeps its own chunks, keyed as before; the buffer only counts them together. Closing, deleting, truncating or trimming a log drops only its chunks, and dropping its last handle gives back whatever it held.
 - When an insert doesn't fit, the log that holds the most memory gives up its earliest unreferenced chunk, and so on until it fits (on a tie, the inserting log makes room from its own). A log under its fair share keeps its chunks while a busy one churns through its own, so one catch-up reader can't flush every other log's tail. With one log this is exactly the eviction above.
 - If that isn't enough, cursors idle past their log's `cursor_ttl`, in every log, give up their refs, and eviction runs again.
 - Lookups stay per log and per chunk: sharing adds no work per entry.
-- Opening a log warms the cache only with what it has room for when the log opens (at least two chunks).
+- Opening a log warms the cache only with what its buffer has room for when the log opens (at least two chunks).
 
 ## Sizing
 
 | Setting | Default | Raise it when |
 |---|---|---|
-| `memory_limit` | 64 MiB | cursors behind the head read from disk too often |
-| `segment_size` | 64 MiB | there are very many segments; lower it to trim in smaller steps |
-| `chunk_size` | 256 KiB | cold reads are small and many |
+| `Permits::new` | 64 MiB a log | cursors behind the head read from disk too often |
+| `segment_size` | 64 MiB | there are very many segments; lower it to trim in smaller steps (whole 32 KiB blocks, at least 64 KiB) |
 | `prefetch` | 1 | catch-up cursors wait on disk reads |
-| `max_entry_size` | 1 MiB | entries are larger (framed, at most a quarter of a segment) |
+| `max_entry_size` | none | an optional cap; an entry can be up to about a segment (`segment_size` - 12 in V1) |
 
-A process with many logs on one thread (one per shard, say) gives them one `Cache` instead of a `memory_limit` each; see below.
+A process with many logs gives them one `Permits` and each thread one `Buffer`; see above.
