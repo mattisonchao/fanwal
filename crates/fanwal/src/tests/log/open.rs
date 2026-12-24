@@ -261,11 +261,15 @@ async fn read_across(log: &Log, from: u64, to: u64, v1: u64) {
     for offset in from..to {
         let read = cursor.next().await.expect("reads").expect("an entry");
         if offset < v1 {
-            assert_eq!(read.checksum(), None, "no CRC before V1, at {offset}");
+            assert_eq!(read.meta().checksum, None, "no CRC before V1, at {offset}");
             assert_eq!(read.meta().previous_checksum, None);
         } else {
             previous = v1::checksum(previous, &entry(offset));
-            assert_eq!(read.checksum(), Some(previous), "the V1 chain at {offset}");
+            assert_eq!(
+                read.meta().checksum,
+                Some(previous),
+                "the V1 chain at {offset}"
+            );
         }
     }
 }
@@ -305,9 +309,9 @@ async fn the_go_wal_golden_log_reads_and_goes_on() {
             assert_eq!(read.offset(), offset);
             assert_eq!(*read, **bytes, "entry {offset}");
             if offset == 11 {
-                assert_eq!(read.checksum(), Some(last.crc), "Go's CRC");
+                assert_eq!(read.meta().checksum, Some(last.crc), "Go's CRC");
             } else if offset < 11 {
-                assert_eq!(read.checksum(), None, "no CRC before V1");
+                assert_eq!(read.meta().checksum, None, "no CRC before V1");
             }
         }
         let appended = log.append(b"fanwal").await.expect("appends");

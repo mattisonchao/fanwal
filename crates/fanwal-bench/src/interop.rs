@@ -82,7 +82,7 @@ pub(crate) fn dump_command(args: &Args) -> Result<(), String> {
                     .ok_or("the log closed")?;
                 // The Go WAL reports 0 for an entry of its format before V1,
                 // which has no CRC.
-                let crc = entry.checksum().unwrap_or(0);
+                let crc = entry.meta().checksum.unwrap_or(0);
                 writeln!(out, "{} {crc:08x} {}", entry.offset(), to_hex(&entry))
                     .map_err(|error| error.to_string())?;
             }

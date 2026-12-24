@@ -69,12 +69,6 @@ impl Entry {
     pub fn offset(&self) -> u64 {
         self.meta.offset
     }
-
-    /// The entry's CRC in a V1 segment; `meta().checksum`.
-    #[must_use]
-    pub fn checksum(&self) -> Option<u32> {
-        self.meta.checksum
-    }
 }
 
 impl Deref for Entry {

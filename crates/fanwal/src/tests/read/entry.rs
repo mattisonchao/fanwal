@@ -23,7 +23,7 @@ fn an_entry_is_its_range_of_the_storage() {
 #[test]
 fn an_entry_carries_its_v1_checksums() {
     let v1 = Entry::new(EntryMeta::new(0, Some((0xbeef, 0xfeed))), chunk(b"x"), 0..1);
-    assert_eq!(v1.checksum(), Some(0xfeed), "a V1 record's CRC");
+    assert_eq!(v1.meta().checksum, Some(0xfeed), "a V1 record's CRC");
     assert_eq!(
         v1.meta().previous_checksum,
         Some(0xbeef),
@@ -31,7 +31,7 @@ fn an_entry_carries_its_v1_checksums() {
     );
     let v2 = Entry::new(EntryMeta::new(0, None), chunk(b"x"), 0..1);
     assert_eq!(
-        (v2.checksum(), v2.meta().previous_checksum),
+        (v2.meta().checksum, v2.meta().previous_checksum),
         (None, None),
         "V2 entries have none"
     );

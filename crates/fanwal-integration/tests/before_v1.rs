@@ -130,7 +130,7 @@ async fn before_v1_the_go_golden_log_reads_and_goes_on() {
             assert_eq!(*read, **bytes, "entry {offset}");
             let crc = (offset == 11).then_some(last.crc);
             if offset <= 11 {
-                assert_eq!(read.checksum(), crc, "Go's CRCs at {offset}");
+                assert_eq!(read.meta().checksum, crc, "Go's CRCs at {offset}");
             }
         }
         log

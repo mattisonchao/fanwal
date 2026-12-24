@@ -71,7 +71,11 @@ async fn read_chain(log: &Log, from: u64, to: u64, mut previous: u32) -> u32 {
         assert_eq!(read.offset(), offset, "in order");
         assert!(*read == *entry(offset), "entry {offset} differs");
         let checksum = v1::checksum(previous, &read);
-        assert_eq!(read.checksum(), Some(checksum), "the chain at {offset}");
+        assert_eq!(
+            read.meta().checksum,
+            Some(checksum),
+            "the chain at {offset}"
+        );
         previous = checksum;
     }
     previous
@@ -545,13 +549,13 @@ async fn v1_reads_the_go_golden_segment() {
             .collect();
         assert_eq!(*read, *expected, "record {record}");
         previous = v1::checksum(previous, &expected);
-        assert_eq!(read.checksum(), Some(previous), "Go's chain");
+        assert_eq!(read.meta().checksum, Some(previous), "Go's chain");
     }
     // The chain continues from Go's last record.
     log.append(b"after go").await.expect("appends");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
-        read.checksum(),
+        read.meta().checksum,
         Some(v1::checksum(previous, b"after go")),
         "chained from Go's last record"
     );
@@ -593,11 +597,11 @@ async fn v1_migrates_to_v2_and_never_back() {
     read_chain(&log, 0, 300, 0).await;
     let mut cursor = log.cursor(298).expect("a cursor in V1");
     let read = cursor.next().await.expect("reads").expect("an entry");
-    assert!(read.checksum().is_some(), "V1 entries have checksums");
+    assert!(read.meta().checksum.is_some(), "V1 entries have checksums");
     cursor.next().await.expect("reads").expect("an entry");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
-        (read.offset(), read.checksum()),
+        (read.offset(), read.meta().checksum),
         (300, None),
         "the cursor crosses into V2"
     );
