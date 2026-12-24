@@ -1196,6 +1196,7 @@ impl Writer {
             state.head = new_head;
             state.next_offset = new_head;
             if let Some(info) = state.segments.get_mut(&base) {
+                info.written = cut;
                 info.index.retain(|point| point.first_offset <= last);
             }
         }
@@ -1403,6 +1404,7 @@ impl Writer {
                 cache.remove_from(base, chunk);
                 if let Some(info) = state.segments.get_mut(&base) {
                     info.active = false;
+                    info.written = cut.position;
                     info.index.retain(|point| point.position < cut.position);
                 }
             }
