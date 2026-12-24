@@ -44,7 +44,7 @@ const DIR: &str = "/wal";
 const MEMORY: usize = 16 * CHUNK;
 
 /// The values of `error.type`.
-const ERROR_TYPES: [&str; 12] = [
+const ERROR_TYPES: [&str; 13] = [
     "trimmed",
     "out_of_range",
     "entry_too_large",
@@ -57,6 +57,7 @@ const ERROR_TYPES: [&str; 12] = [
     "unsupported_format",
     "below_commit",
     "disk_full",
+    "write_failed",
 ];
 
 /// The `ManualReader` the provider collects through, which the tests keep a
@@ -334,6 +335,7 @@ async fn every_series_is_there_once_the_log_opens() {
         "fanwal.trims",
         "fanwal.truncates",
         "fanwal.index.errors",
+        "fanwal.write.recoveries",
     ] {
         assert_eq!(get(&points, metric, &[]), 0, "{metric}");
     }
@@ -429,7 +431,7 @@ async fn failed_appends_are_counted_by_what_went_wrong() {
 }
 
 #[compio_sim::test]
-async fn a_failed_append_is_counted_once() {
+async fn a_failed_append_is_counted_once_and_so_is_the_recovery() {
     let run = Run::new();
     let dir = Path::new(DIR);
     let log = run.builder(dir, &[]).open().await.expect("opens");
@@ -440,16 +442,23 @@ async fn a_failed_append_is_counted_once() {
     );
     let append = log.append(b"lost");
     assert!(
-        matches!(append.await, Err(Error::Failed(_))),
+        matches!(append.await, Err(Error::WriteFailed(_))),
         "the write failed"
     );
-    drop(log);
+    log.append(b"kept").await.expect("the log recovered");
     Disk::current().stop_failing();
 
     let points = run.collect(DIR);
     let errors = |kind| get(&points, "fanwal.append.errors", &[("error.type", kind)]);
-    assert_eq!(errors("failed"), 1, "one append, counted once");
+    assert_eq!(errors("write_failed"), 1, "one append, counted once");
+    assert_eq!(errors("failed"), 0, "the log never stopped");
     assert_eq!(errors("io"), 0, "no I/O error counted against it");
+    assert_eq!(
+        get(&points, "fanwal.write.recoveries", &[]),
+        1,
+        "one recovery"
+    );
+    log.close().await.expect("closes");
 }
 
 #[compio_sim::test]

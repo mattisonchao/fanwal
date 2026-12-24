@@ -199,6 +199,31 @@ async fn sweep(
                 // Still running, the log holds what the disk does.
                 let at = format!(", running, {format:?}, {fault:?} at op {nth}");
                 check(&log, first, head, op, done, Seen::Running, &at).await;
+                // The disk is back: once the longest wait is over, the log
+                // recovers (a trim finishes a failed truncate first) and
+                // takes appends again, and reopening finds just that.
+                compio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                log.trim(log.first_offset())
+                    .await
+                    .unwrap_or_else(|error| panic!("recovers{at}: {error:?}"));
+                let now = log.head();
+                append_all(&log, now..now + 3).await;
+                let kept = (log.first_offset(), log.head());
+                check_range(&log, kept.0, kept.1).await;
+                log.close().await.expect("closes");
+                acked.0.set(kept.1.checked_sub(1));
+                let log = builder(&settings, &dir, format, &acked)
+                    .open()
+                    .await
+                    .unwrap_or_else(|error| panic!("reopening{at}: {error:?}"));
+                assert_eq!(
+                    (log.first_offset(), log.head()),
+                    kept,
+                    "every acknowledged entry, and no other{at}"
+                );
+                check_range(&log, kept.0, kept.1).await;
+                log.close().await.expect("closes");
+                continue;
             }
             drop(log);
             match fault {
@@ -441,17 +466,31 @@ async fn a_truncate_whose_removal_fails_keeps_the_segment_readable() {
     let dir = Path::new("/wal");
     let (log, _acked) = segments(dir, 3).await;
     let (first, head) = (log.first_offset(), log.head());
-    // The truncate's first removal, of the newest segment, fails.
+    // The truncate's first removal, of the newest segment, fails, and so
+    // does the one when it is done again at once.
     let disk = Disk::current();
-    disk.fail_at(
-        1,
-        libc::EIO,
-        OpFilter::any().under(dir).kinds([DiskOp::Unlink]),
+    for nth in 1..=2 {
+        disk.fail_at(
+            nth,
+            libc::EIO,
+            OpFilter::any().under(dir).kinds([DiskOp::Unlink]),
+        );
+    }
+    assert!(
+        matches!(log.truncate(first + 1).await, Err(Error::WriteFailed(_))),
+        "the removal failed"
     );
-    assert!(log.truncate(first + 1).await.is_err(), "the removal failed");
-    assert_eq!(log.head(), head, "the truncate didn't happen");
+    assert_eq!(log.head(), head, "the truncate didn't happen yet");
     // The log holds every segment the disk does: its entries still read.
     check_range(&log, first, head).await;
+    // Once the disk is back, the recovery finishes the truncate.
+    disk.stop_failing();
+    compio::time::sleep(std::time::Duration::from_secs(1)).await;
+    log.truncate(first + 1).await.expect("truncates");
+    assert_eq!(log.head(), first + 1, "the truncate is done");
+    check_range(&log, first, first + 1).await;
+    append_all(&log, first + 1..first + 20).await;
+    check_range(&log, first, first + 20).await;
 }
 
 #[compio_sim::test]

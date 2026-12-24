@@ -1,17 +1,15 @@
 //! The disk runs out of space. Without room for the next segment, the
 //! appends that needed it fail with `DiskFull`, nothing of theirs is
-//! written, and the log goes on: the next batch starts the segment. Without
-//! room inside a segment, the log stops, and every later call says why. A
-//! panic in the writer stops the log the same way.
+//! written, and the log goes on: the next batch starts the segment. (No
+//! room inside a segment is a failed write: see `disk_errors.rs`.) A panic
+//! in the writer stops the log, and every later call says why.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
 
-use std::path::Path;
-use std::sync::Arc;
-
 use compio_sim::fs::{Disk, DiskOp, OpFilter};
 use fanwal::{CommitWatch, Error, Format, Log};
+use std::path::Path;
 
 use common::{Appender, Settings, SimHooks, check_live, check_range, entry, pause};
 
@@ -154,71 +152,6 @@ async fn a_close_with_appends_waiting_for_a_full_disk_closes() {
         .await
         .expect("reopens");
     assert_eq!(log.head(), head, "the appends acknowledged, and no other");
-    check_range(&log, 0, head).await;
-    log.close().await.expect("closes");
-}
-
-#[compio_sim::test]
-async fn no_room_inside_a_segment_stops_the_log_and_every_call_says_why() {
-    let dir = Path::new(DIR);
-    let settings = Settings::draw();
-    // V2: a V1 log also writes index files, whose failure this isn't about.
-    let log = settings.builder(dir).open().await.expect("opens");
-    let appender = Appender::new(&log);
-    let mut cursor = log.cursor(0).expect("a cursor at the start");
-    Disk::current().fail_at(
-        compio_sim::rand::range(1..40),
-        libc::ENOSPC,
-        OpFilter::any().under(dir).kinds([DiskOp::Write]),
-    );
-    let failed = loop {
-        let pending: Vec<_> = (0..compio_sim::rand::range(1..6))
-            .map(|_| appender.append())
-            .collect();
-        let mut failed = None;
-        for append in pending {
-            if let Err(error) = append.await {
-                failed.get_or_insert(error);
-            }
-        }
-        if let Some(error) = failed {
-            break error;
-        }
-        pause(3).await;
-    };
-    let Error::Failed(cause) = &failed else {
-        panic!("no room inside a segment is fatal: {failed:?}");
-    };
-    assert_eq!(
-        cause.raw_os_error(),
-        Some(libc::ENOSPC),
-        "the cause is the full disk: {cause:?}"
-    );
-    let same = |result: Result<(), Error>| matches!(&result, Err(Error::Failed(later)) if Arc::ptr_eq(later, cause));
-    assert!(
-        same(log.append(b"late").await.map(|_| ())),
-        "later appends get the cause"
-    );
-    assert!(same(log.truncate(0).await), "so do truncates");
-    assert!(same(log.trim(1).await), "and trims");
-    let head = log.head();
-    loop {
-        match cursor.next().await {
-            Ok(Some(read)) => assert!(read.offset() < head, "only what was durable"),
-            other => {
-                assert!(
-                    same(other.map(|_| ())),
-                    "a cursor at the head gets the cause"
-                );
-                break;
-            }
-        }
-    }
-    drop(cursor);
-    drop(log);
-    Disk::current().stop_failing();
-    let log = settings.builder(dir).open().await.expect("reopens");
-    assert!(log.head() >= head, "every acknowledged entry is there");
     check_range(&log, 0, head).await;
     log.close().await.expect("closes");
 }

@@ -13,7 +13,7 @@ use crate::{EntryMeta, Hooks, Log, LogBuilder};
 fn lost(offset: u64) -> Vec<u8> {
     let mut bytes = b"LOST-ENTRY-".to_vec();
     bytes.extend_from_slice(&offset.to_be_bytes());
-    bytes.resize(300, 0xA5);
+    bytes.resize(3000, 0xA5);
     bytes
 }
 
@@ -105,8 +105,6 @@ async fn write_then_sync_fail_then_recover(make: fn(&Path) -> LogBuilder) {
         after.previous_checksum, before.checksum,
         "the CRC chain goes on from the last durable entry"
     );
-    append_all(&log, 7..12).await;
-    read_all(&log, 0, 12).await;
     assert_eq!(
         hooks.write_errors.borrow().len(),
         2,
@@ -114,8 +112,14 @@ async fn write_then_sync_fail_then_recover(make: fn(&Path) -> LogBuilder) {
     );
     assert_eq!(hooks.failed.get(), 0, "the log never stopped");
     log.close().await.expect("closes");
+    // The entry written after is shorter than the failed batch: what is
+    // left of it past that entry was zeroed.
     no_trace_of_lost(dir.path(), 6..10);
 
+    let log = make(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 7, "every acknowledged entry, and no other");
+    append_all(&log, 7..12).await;
+    log.close().await.expect("closes");
     let log = make(dir.path()).open().await.expect("reopens");
     assert_eq!(log.head(), 12, "every acknowledged entry, and no other");
     read_all(&log, 0, 12).await;

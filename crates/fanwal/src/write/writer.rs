@@ -1089,7 +1089,10 @@ impl Writer {
             if let Some(index) = index {
                 remove_file_if_exists(index).await?;
             }
-            compio::fs::remove_file(segment).await?;
+            // Gone already when a truncate done again after a failure
+            // removes the segment it was making, whose file never took its
+            // name.
+            remove_file_if_exists(segment).await?;
             // Only once its file is gone: a segment whose removal fails
             // stays in the log, readable.
             if self.active.as_ref().map(Segment::base_offset) == Some(*base) {

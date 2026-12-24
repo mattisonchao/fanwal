@@ -128,13 +128,12 @@ async fn appends_resolve_in_order_when_the_disk_fails() {
         tasks
             .iter()
             .filter_map(|result| result.as_ref().err())
-            .all(|error| matches!(error, Error::Failed(_))),
-        "the failure stopped the log: {tasks:?}"
+            .all(|error| matches!(error, Error::WriteFailed(_))),
+        "the failed write failed the appends not yet durable: {tasks:?}"
     );
-    assert!(
-        matches!(appender.append().await, Err(Error::Failed(_))),
-        "an append after the failure fails at once"
-    );
+    let head = log.head();
+    let next = appender.append().await.expect("the log recovered");
+    assert_eq!(next.offset, head, "the offsets go on with no hole");
     let last = tasks
         .iter()
         .filter_map(|result| result.as_ref().ok())
