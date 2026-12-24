@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "fanwal"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "compio",
  "compio-dst",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "fanwal-bench"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "compio",
  "compio-dst",
@@ -473,11 +473,11 @@ dependencies = [
 
 [[package]]
 name = "fanwal-cache"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "fanwal-codec"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "crc32c",
  "thiserror",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "fanwal-integration"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "compio",
  "compio-dst",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "fanwal-segment"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "compio",
  "compio-dst",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "skill-getting-started"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "compio",
  "compio-dst",
