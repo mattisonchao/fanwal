@@ -91,6 +91,9 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
             };
             shared.metrics.before_trim_failed();
             drop(shared);
+            if stopping(&log) {
+                return;
+            }
             // No spinning: the next seal or move of the applied offset.
             let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
             first_of(applied.reached(past), wake.changed(seen)).await;
@@ -124,12 +127,27 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
             oldest_sealed_last(&state) == Some(last)
         };
         if stuck {
+            if stopping(&log) {
+                return;
+            }
             // The trim removed nothing (a file that can't be removed): it
             // tries again once something changes, never in a loop.
             let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
             first_of(applied.reached(past), wake.changed(seen)).await;
         }
     }
+}
+
+/// Whether the trimmer must stop: the log is closing, failed or gone.
+///
+/// Checked after the generation a wait starts from is read: a close that
+/// came before then is seen here, one that comes after wakes the wait. A
+/// close is the last wake-up the trimmer gets, so a wait that missed it
+/// would never end, and close, which joins the trimmer, with it.
+fn stopping(log: &Weak<Shared>) -> bool {
+    log.upgrade().is_none_or(|shared| {
+        shared.trimmer_stop.get() || shared.state.borrow().status != Status::Open
+    })
 }
 
 /// Waits for `wanted` or `other`, whichever is first: `true` for `wanted`.

@@ -307,3 +307,46 @@ async fn close_during_before_trim_waits_for_it_and_trims_nothing() {
     closing.await.expect("the close task").expect("closes");
     assert_eq!(bases(&log), all, "the trim the hook ran for never ran");
 }
+
+/// Hooks whose `before_trim` always fails.
+struct Failing;
+
+impl crate::Hooks for Failing {
+    async fn before_trim(&self, _offset: u64) -> std::io::Result<()> {
+        Err(std::io::Error::other("the flush failed"))
+    }
+}
+
+/// The log closes while the trimmer is woken by the applied offset but has
+/// not run yet: close's wake-up comes before the trimmer reads where its
+/// next wait starts. Its hook then fails; it must see the close and stop,
+/// not wait for a wake-up that already came.
+#[compio::test]
+async fn a_trimmer_woken_as_the_log_closes_stops_after_a_failed_hook() {
+    let dir = temp_dir();
+    let log = builder(dir.path())
+        .hooks(Failing)
+        .open()
+        .await
+        .expect("opens");
+    roll(&log).await;
+    let shared = shared(&log);
+    let all = bases(&log);
+    let applied = CommitWatch::new(None);
+    let wake = shared.trimmer_wake.clone();
+    let trimmer = compio::runtime::spawn(run(
+        std::rc::Rc::downgrade(&shared),
+        applied.clone(),
+        wake.clone(),
+    ));
+    settle().await;
+    assert!(!trimmer.is_finished(), "it waits for the applied offset");
+    // In one go, as the writer runs close before the trimmer runs again:
+    // the offset is reached, then close stops it and wakes it.
+    applied.set(all[1] - 1);
+    shared.trimmer_stop.set(true);
+    wake.notify();
+    let stopped = compio::time::timeout(Duration::from_secs(5), trimmer).await;
+    assert!(stopped.is_ok(), "the trimmer stopped");
+    assert_eq!(bases(&log), all, "and trimmed nothing");
+}
