@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use fanwal_segment::SegmentError;
 
@@ -20,6 +21,12 @@ pub enum Error {
         /// The offset the next durable entry will get.
         head: u64,
     },
+    /// The call would drop entries a quorum has committed.
+    #[error("the offset is at or below the commit offset {commit}")]
+    BelowCommit {
+        /// The quorum commit offset.
+        commit: u64,
+    },
     /// The entry is larger than `max_entry_size`; nothing was written.
     #[error("an entry of {size} bytes is larger than {max}")]
     EntryTooLarge {
@@ -28,9 +35,18 @@ pub enum Error {
         /// The largest entry the log takes.
         max: usize,
     },
-    /// A write failed earlier; the log accepts no more appends. Reopen it.
-    #[error("an earlier write failed; reopen the log")]
-    Failed,
+    /// The disk had no room for the next segment. The appends that needed
+    /// it fail with this error, and so do the appends made before the
+    /// failure and not yet durable; nothing of theirs was written. The log
+    /// stays open: the next append tries to start the segment again.
+    #[error("the disk has no room for the next segment")]
+    DiskFull,
+    /// The log stopped: a write or sync of its files failed, or its writer
+    /// task panicked. Every call after that fails with this error and the
+    /// same cause; entries already durable can still be read. Reopen the
+    /// log to go on.
+    #[error("the log stopped after a failure; reopen it")]
+    Failed(#[source] Arc<io::Error>),
     /// The log is closed.
     #[error("the log is closed")]
     Closed,
@@ -63,37 +79,31 @@ pub enum Error {
         /// The first such file.
         file: PathBuf,
     },
-    /// The file system failed, or an argument is invalid: an empty entry is
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
-    ///
-    /// Some of these failures also stop the log: then
-    /// [`Log::status`](crate::Log::status) is
-    /// [`LogStatus::Failed`](crate::LogStatus::Failed), every later call
-    /// fails with [`Error::Failed`], and the log must be reopened. They are
-    /// a failed write or sync of the log's files: writing a batch of appends
-    /// (with a segment roll-over and its directory sync),
-    /// [`truncate`](crate::Log::truncate),
-    /// [`reset`](crate::Log::reset), and the last write of
-    /// [`close`](crate::Log::close). A failed [`trim`](crate::Log::trim)
-    /// leaves the log open. Check `status()` after an `Io` error to tell
-    /// which happened. A failed write of a V1 index file stops nothing: it
-    /// is counted in `fanwal.index.errors`, and an open rebuilds the index.
+    /// The file system failed, and the log goes on: opening it, reading,
+    /// or a [`trim`](crate::Log::trim); or an argument is invalid: an
+    /// empty entry is [`InvalidInput`](io::ErrorKind::InvalidInput). A
+    /// failure that stops the log is [`Error::Failed`] instead. A failed
+    /// write of a V1 index file stops nothing: it is counted in
+    /// `fanwal.index.errors`, and an open rebuilds the index.
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
 impl Error {
     /// A copy of the error, for each clone of an [`Append`](crate::Append)
-    /// to resolve to. An I/O error keeps its kind and message.
+    /// to resolve to. An I/O error keeps its kind and message; a failure
+    /// shares its cause.
     pub(crate) fn duplicate(&self) -> Error {
         match self {
             Error::Trimmed { first } => Error::Trimmed { first: *first },
             Error::OutOfRange { head } => Error::OutOfRange { head: *head },
+            Error::BelowCommit { commit } => Error::BelowCommit { commit: *commit },
             Error::EntryTooLarge { size, max } => Error::EntryTooLarge {
                 size: *size,
                 max: *max,
             },
-            Error::Failed => Error::Failed,
+            Error::DiskFull => Error::DiskFull,
+            Error::Failed(cause) => Error::Failed(cause.clone()),
             Error::Closed => Error::Closed,
             Error::NoRuntime => Error::NoRuntime,
             Error::InvalidOption { name, reason } => Error::InvalidOption {
@@ -107,6 +117,22 @@ impl Error {
             Error::UnsupportedFormat { file } => Error::UnsupportedFormat { file: file.clone() },
             Error::Io(error) => Error::Io(io::Error::new(error.kind(), error.to_string())),
         }
+    }
+
+    /// The error as the cause of a failure that stops the log: an I/O
+    /// error as it is, the cause of an earlier failure again, any other
+    /// error wrapped in an I/O error.
+    pub(crate) fn into_cause(self) -> Arc<io::Error> {
+        match self {
+            Error::Io(error) => Arc::new(error),
+            Error::Failed(cause) => cause,
+            other => Arc::new(io::Error::other(other)),
+        }
+    }
+
+    /// Whether the error is the file system running out of space.
+    pub(crate) fn is_storage_full(&self) -> bool {
+        matches!(self, Error::Io(error) if error.kind() == io::ErrorKind::StorageFull)
     }
 }
 

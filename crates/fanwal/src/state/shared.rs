@@ -1,8 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use compio::runtime::JoinHandle;
 use fanwal_cache::{Chunk, ChunkKey};
@@ -45,6 +47,11 @@ pub(crate) enum Status {
 
 pub(crate) struct State {
     pub(crate) status: Status,
+    /// Why the log stopped, once its status is [`Status::Failed`].
+    pub(crate) failure: Option<Arc<io::Error>>,
+    /// The writer task ended without closing the log (it panicked): no one
+    /// runs commands any more.
+    pub(crate) writer_stopped: bool,
     pub(crate) first_offset: u64,
     /// The offset the next durable entry gets.
     pub(crate) head: u64,
@@ -68,6 +75,9 @@ pub(crate) struct State {
     /// For each ended generation, the head when it ended: every offset below
     /// it was durable.
     pub(crate) ended_heads: Vec<u64>,
+    /// The generations that ended because the disk had no room for the next
+    /// segment: their appends not durable fail with [`Error::DiskFull`].
+    pub(crate) disk_full_generations: Vec<u64>,
     /// A truncate is in progress; cursors wait for it.
     pub(crate) truncating: bool,
     /// Truncates and resets called and not finished: appends made meanwhile
@@ -87,6 +97,37 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Stops the log with `cause`, unless it stopped already (the first
+    /// cause is kept): no more appends, and the appends not yet durable
+    /// fail.
+    pub(crate) fn fail(&mut self, cause: Arc<io::Error>) {
+        if self.status != Status::Failed {
+            self.status = Status::Failed;
+            self.failure = Some(cause);
+        }
+        self.open_batch = None;
+        self.open_checksums = None;
+    }
+
+    /// The error every call on the stopped log gets.
+    pub(crate) fn failed(&self) -> Error {
+        Error::Failed(
+            self.failure
+                .clone()
+                .expect("a failed log keeps the cause it failed with"),
+        )
+    }
+
+    /// Why an entry of `generation`, which ended before the entry was
+    /// durable, never will be: the disk was full, or a truncate dropped it.
+    pub(crate) fn dropped(&self, generation: u64) -> Error {
+        if self.disk_full_generations.contains(&generation) {
+            Error::DiskFull
+        } else {
+            Error::OutOfRange { head: self.head }
+        }
+    }
+
     /// The base offset of the segment after `base`.
     pub(crate) fn next_segment(&self, base: u64) -> Option<u64> {
         self.segments
@@ -245,6 +286,23 @@ pub(crate) enum Command {
         delete: bool,
         reply: Rc<Reply<Result<(), Error>>>,
     },
+    /// Makes the writer panic, to test what a panic in it does.
+    #[cfg(any(test, compio_sim))]
+    Panic,
+}
+
+impl Command {
+    /// Where the command's caller waits for its result, if it waits.
+    pub(crate) fn reply(&self) -> Option<&Rc<Reply<Result<(), Error>>>> {
+        match self {
+            Command::Truncate { reply, .. }
+            | Command::Trim(_, reply)
+            | Command::Close { reply, .. } => Some(reply),
+            Command::AutoTrim { .. } => None,
+            #[cfg(any(test, compio_sim))]
+            Command::Panic => None,
+        }
+    }
 }
 
 /// A record a cursor joined from its fragments, which the cursors after it

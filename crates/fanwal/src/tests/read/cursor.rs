@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::testing::{
-    CHUNK, WakeCount, append_all, builder, entry, read_all, shared, temp_dir, v1_builder,
+    CHUNK, WakeCount, append_all, builder, entry, fail, is_test_failure, read_all, shared,
+    temp_dir, v1_builder,
 };
 use crate::{Log, LogBuilder};
 
@@ -597,13 +598,16 @@ async fn a_cursor_at_the_head_of_a_failed_log_fails() {
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..3).await;
     let mut cursor = log.cursor(0).expect("a cursor at the start");
-    shared(&log).state.borrow_mut().status = Status::Failed;
+    fail(&shared(&log));
     for offset in 0..3 {
         let read = cursor.next().await.expect("reads").expect("an entry");
         assert_eq!(read.offset(), offset, "what was durable is still read");
     }
     assert!(
-        matches!(cursor.next().await, Err(Error::Failed)),
+        cursor
+            .next()
+            .await
+            .is_err_and(|error| is_test_failure(&error)),
         "at the head, the failure instead of a wait"
     );
 }

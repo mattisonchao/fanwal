@@ -12,6 +12,8 @@ fn point(first_offset: u64, position: u64) -> IndexPoint {
 fn state_with(bases: &[u64]) -> State {
     State {
         status: Status::Open,
+        failure: None,
+        writer_stopped: false,
         first_offset: bases.first().copied().unwrap_or(0),
         head: 0,
         next_offset: 0,
@@ -26,6 +28,7 @@ fn state_with(bases: &[u64]) -> State {
         commands: VecDeque::new(),
         generation: 0,
         ended_heads: Vec::new(),
+        disk_full_generations: Vec::new(),
         truncating: false,
         rewinds: 0,
         auto_trim: false,
@@ -180,5 +183,35 @@ fn trim_point_is_the_first_segment_a_trim_keeps() {
         state.trim_point(u64::MAX),
         Some(300),
         "everything but the segment being written"
+    );
+}
+
+#[test]
+fn failing_keeps_the_first_cause_and_drops_the_open_batch() {
+    let mut state = state_with(&[0]);
+    state.open_batch = Some(BatchBuilder::new(0));
+    let first = Arc::new(io::Error::other("first"));
+    state.fail(first.clone());
+    assert_eq!(state.status, Status::Failed, "the log stopped");
+    assert!(state.open_batch.is_none(), "what wasn't written is dropped");
+    state.fail(Arc::new(io::Error::other("second")));
+    let Error::Failed(cause) = state.failed() else {
+        panic!("a failed log fails calls with Failed");
+    };
+    assert!(Arc::ptr_eq(&cause, &first), "the first cause stays");
+}
+
+#[test]
+fn an_ended_generation_tells_why_its_entries_were_dropped() {
+    let mut state = state_with(&[0]);
+    state.head = 5;
+    state.disk_full_generations.push(1);
+    assert!(
+        matches!(state.dropped(0), Error::OutOfRange { head: 5 }),
+        "a truncate dropped them"
+    );
+    assert!(
+        matches!(state.dropped(1), Error::DiskFull),
+        "the disk had no room for them"
     );
 }

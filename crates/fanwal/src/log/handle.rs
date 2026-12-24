@@ -51,7 +51,9 @@ impl Log {
     /// (nothing written: a V1 record of size 0 reads as the end of a segment),
     /// [`Error::EntryTooLarge`] (nothing written),
     /// [`Error::OutOfRange`] when a truncate or reset called before it drops
-    /// it, [`Error::Failed`] after a failed write, or [`Error::Closed`].
+    /// it, [`Error::DiskFull`] when the disk had no room for the next segment
+    /// (nothing written; the log goes on), [`Error::Failed`] once the log
+    /// stopped, or [`Error::Closed`].
     pub fn append(&self, entry: &[u8]) -> Append {
         if entry.is_empty() {
             return self.failed(Error::Io(std::io::Error::new(
@@ -70,7 +72,11 @@ impl Log {
         let mut state = self.shared.state.borrow_mut();
         match state.status {
             Status::Open => {}
-            Status::Failed => return self.failed(Error::Failed),
+            Status::Failed => {
+                let error = state.failed();
+                drop(state);
+                return self.failed(error);
+            }
             Status::Closed => return self.failed(Error::Closed),
         }
         if state.rewinds > 0 {
@@ -139,9 +145,9 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] when `head` is past the head; [`Error::Failed`],
-    /// [`Error::Closed`]; [`Error::Io`] when the file system fails, which
-    /// also stops the log.
+    /// [`Error::OutOfRange`] when `head` is past the head; [`Error::Failed`]
+    /// when the log stopped, or when the file system fails, which stops it;
+    /// [`Error::Closed`].
     pub async fn truncate(&self, head: u64) -> Result<(), Error> {
         self.command(|reply| Command::Truncate {
             head,
@@ -161,8 +167,8 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// [`Error::Failed`], [`Error::Closed`]; [`Error::Io`] when the file
-    /// system fails, which also stops the log.
+    /// [`Error::Failed`] when the log stopped, or when the file system
+    /// fails, which stops it; [`Error::Closed`].
     pub async fn reset(&self, head: u64, checksum: u32) -> Result<(), Error> {
         self.command(|reply| Command::Truncate {
             head,
@@ -252,11 +258,11 @@ impl Log {
                         first: state.first_offset,
                     })
                 } else {
-                    Err(Error::OutOfRange { head: state.head })
+                    Err(state.dropped(generation))
                 }
             } else {
                 match state.status {
-                    Status::Failed => Err(Error::Failed),
+                    Status::Failed => Err(state.failed()),
                     Status::Closed => Err(Error::Closed),
                     Status::Open => {
                         shared.head.register(cx.waker());
@@ -287,7 +293,8 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// When the last write fails.
+    /// When the last write fails, which stops the log; [`Error::Failed`]
+    /// when its writer task panicked: the log stays failed.
     pub async fn close(self) -> Result<(), Error> {
         self.command(|reply| Command::Close {
             delete: false,
@@ -314,7 +321,9 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// When the directory can't be renamed, synced or removed.
+    /// When the directory can't be renamed, synced or removed;
+    /// [`Error::Failed`] when the log's writer task panicked: nothing is
+    /// removed (use [`remove`](crate::remove)).
     pub async fn delete(self) -> Result<(), Error> {
         let dir = self.shared.dir.clone();
         let result = self
@@ -329,6 +338,14 @@ impl Log {
             }
             result => result,
         }
+    }
+
+    /// Makes the log's writer task panic, for tests of what a panic in it
+    /// does. Only under `--cfg compio_sim` (and in unit tests).
+    #[cfg(any(test, compio_sim))]
+    #[doc(hidden)]
+    pub fn inject_writer_panic(&self) {
+        let _ = self.send(Command::Panic);
     }
 
     async fn command(
@@ -346,6 +363,10 @@ impl Log {
             let mut state = self.shared.state.borrow_mut();
             if state.status == Status::Closed {
                 return Err(Error::Closed);
+            }
+            if state.writer_stopped {
+                // No one would run the command: the writer panicked.
+                return Err(state.failed());
             }
             let closing = matches!(command, Command::Close { .. });
             if matches!(command, Command::Truncate { .. }) {

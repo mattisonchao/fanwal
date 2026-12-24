@@ -2,7 +2,7 @@ use super::*;
 use std::pin::pin;
 use std::task::Context;
 
-use crate::testing::{WakeCount, append_all, builder, shared, temp_dir};
+use crate::testing::{WakeCount, append_all, builder, fail, is_test_failure, shared, temp_dir};
 
 #[compio::test]
 async fn append_hands_out_offsets_in_call_order_into_one_batch() {
@@ -78,9 +78,11 @@ async fn an_empty_entry_is_refused_without_an_offset() {
 async fn appends_after_a_failure_or_close_are_refused() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    shared(&log).state.borrow_mut().status = Status::Failed;
+    fail(&shared(&log));
     assert!(
-        matches!(log.append(b"x").await, Err(Error::Failed)),
+        log.append(b"x")
+            .await
+            .is_err_and(|error| is_test_failure(&error)),
         "a failed log takes no appends"
     );
     shared(&log).state.borrow_mut().status = Status::Closed;
@@ -245,7 +247,7 @@ async fn status_follows_the_log() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     assert_eq!(log.status(), LogStatus::Open, "open");
-    shared(&log).state.borrow_mut().status = Status::Failed;
+    fail(&shared(&log));
     assert_eq!(log.status(), LogStatus::Failed, "failed");
     shared(&log).state.borrow_mut().status = Status::Open;
     log.clone().close().await.expect("closes");
@@ -304,11 +306,11 @@ async fn wait_durable_fails_with_the_log() {
     let (waker, _) = WakeCount::waker();
     let mut failed = pin!(log.wait_durable(0));
     let mut closed = pin!(log.wait_durable(1));
-    shared.state.borrow_mut().status = Status::Failed;
+    fail(&shared);
     assert!(
         matches!(
             poll_once(failed.as_mut(), &waker),
-            Poll::Ready(Err(Error::Failed))
+            Poll::Ready(Err(ref error)) if is_test_failure(error)
         ),
         "a failed log fails it"
     );

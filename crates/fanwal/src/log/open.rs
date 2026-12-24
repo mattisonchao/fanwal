@@ -20,7 +20,7 @@ use crate::log::{Format, Options, remove_leftovers};
 use crate::metrics::{LogCache, LogMetrics, Meter};
 use crate::state::Signal;
 use crate::state::{SegmentInfo, Shared, State, Status};
-use crate::write::Writer;
+use crate::write::{Writer, supervise};
 
 /// The segment files found in a log's directory, by base offset.
 #[derive(Default)]
@@ -265,6 +265,8 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
         direct,
         state: RefCell::new(State {
             status: Status::Open,
+            failure: None,
+            writer_stopped: false,
             first_offset,
             head,
             next_offset: head,
@@ -276,6 +278,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
             commands: VecDeque::new(),
             generation: 0,
             ended_heads: Vec::new(),
+            disk_full_generations: Vec::new(),
             truncating: false,
             rewinds: 0,
             auto_trim: false,
@@ -292,7 +295,7 @@ pub(crate) async fn open(dir: PathBuf, options: Options) -> Result<Log, Error> {
     });
     shared.files_changed();
     let writer = Writer::new(&shared, segment, resume, tail_chunk);
-    let task = compio::runtime::spawn(writer.run());
+    let task = compio::runtime::spawn(supervise(writer));
     *shared.task.borrow_mut() = Some(task);
     shared.metrics.recovery_duration.finish(started);
     Ok(Log::new(shared))

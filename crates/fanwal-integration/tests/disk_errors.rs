@@ -46,13 +46,18 @@ async fn a_failed_write_stops_the_log_and_reopening_recovers() {
         }
         pause(3).await;
     };
-    assert!(
-        matches!(failed, Error::Failed | Error::Io(_)),
-        "a failed write fails the appends after it: {failed:?}"
+    let Error::Failed(cause) = &failed else {
+        panic!("a failed write fails the appends after it: {failed:?}");
+    };
+    assert_eq!(
+        cause.raw_os_error(),
+        Some(libc::EIO),
+        "the cause is the failed write: {cause:?}"
     );
+    let late = log.append(b"late").await;
     assert!(
-        matches!(log.append(b"late").await, Err(Error::Failed)),
-        "a failed log takes no more appends"
+        matches!(&late, Err(Error::Failed(later)) if std::sync::Arc::ptr_eq(later, cause)),
+        "a failed log takes no more appends, and says why: {late:?}"
     );
     drop(log);
     Disk::current().stop_failing();

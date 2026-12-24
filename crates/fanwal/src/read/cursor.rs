@@ -198,7 +198,7 @@ impl Cursor {
                 } else {
                     self.budget = 0;
                     if state.status == Status::Failed {
-                        return Poll::Ready(Err(Error::Failed));
+                        return Poll::Ready(Err(state.failed()));
                     }
                     self.shared.head.register(cx.waker());
                     return Poll::Pending;

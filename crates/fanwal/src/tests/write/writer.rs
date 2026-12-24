@@ -1030,25 +1030,24 @@ async fn a_roll_over_that_cant_make_its_segment_fails_the_log() {
         }
         assert!(offset < 10_000, "a roll-over came");
     };
-    assert!(
-        matches!(failed, Error::Io(_) | Error::Failed),
-        "the append fails: {failed:?}"
+    let Error::Failed(cause) = failed else {
+        panic!("the append fails with the log: {failed:?}");
+    };
+    assert_eq!(
+        cause.kind(),
+        io::ErrorKind::PermissionDenied,
+        "the cause is the failed write: {cause:?}"
     );
+    let same = |error: Error| matches!(error, Error::Failed(later) if Arc::ptr_eq(&later, &cause));
     let head = log.head();
     assert!(head >= offset, "what was acknowledged is in the log");
     assert!(
-        matches!(log.append(b"late").await, Err(Error::Failed)),
+        log.append(b"late").await.is_err_and(same),
         "a failed log takes no appends"
     );
-    assert!(
-        matches!(log.truncate(1).await, Err(Error::Failed)),
-        "nor truncates"
-    );
-    assert!(
-        matches!(log.reset(1, 0).await, Err(Error::Failed)),
-        "nor resets"
-    );
-    assert!(matches!(log.trim(1).await, Err(Error::Failed)), "nor trims");
+    assert!(log.truncate(1).await.is_err_and(same), "nor truncates");
+    assert!(log.reset(1, 0).await.is_err_and(same), "nor resets");
+    assert!(log.trim(1).await.is_err_and(same), "nor trims");
     read_all(&log, 0, head).await;
     log.close().await.expect("a failed log closes");
     writable(dir.path());
@@ -1133,5 +1132,126 @@ async fn a_truncate_into_a_damaged_v1_record_fails() {
     assert!(
         matches!(truncated, Err(Error::Corrupt { segment: 0, .. })),
         "the truncate finds the damage: {truncated:?}"
+    );
+}
+
+/// Whether `error` is the failure a writer panic leaves.
+fn panicked(error: &Error) -> bool {
+    matches!(error, Error::Failed(cause) if cause.to_string().contains("panicked"))
+}
+
+#[compio::test]
+async fn a_writer_panic_stops_the_log_with_its_cause() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let shared = shared(&log);
+    let pending = log.append(b"not written");
+    log.inject_writer_panic();
+    // A command queued behind the panic, which no one will run.
+    let queued = Rc::new(Reply::new());
+    {
+        let mut state = shared.state.borrow_mut();
+        state.rewinds += 1;
+        state.commands.push_back(Command::Truncate {
+            head: 1,
+            reset: None,
+            reply: queued.clone(),
+        });
+    }
+    let pending = pending.await;
+    assert!(
+        pending.as_ref().is_err_and(panicked),
+        "the append not yet written fails with the panic: {pending:?}"
+    );
+    let queued = queued.wait().await;
+    assert!(
+        queued.as_ref().is_err_and(panicked),
+        "the command waiting for the writer fails: {queued:?}"
+    );
+    assert!(shared.state.borrow().writer_stopped, "the writer is gone");
+    let late = log.append(b"late").await;
+    assert!(
+        late.as_ref().is_err_and(panicked),
+        "later appends: {late:?}"
+    );
+    let truncate = log.truncate(1).await;
+    assert!(
+        truncate.as_ref().is_err_and(panicked),
+        "truncates: {truncate:?}"
+    );
+    let trim = log.trim(1).await;
+    assert!(trim.as_ref().is_err_and(panicked), "trims: {trim:?}");
+    for offset in 0..3 {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(read.offset(), offset, "what was durable is still read");
+    }
+    let at_head = cursor.next().await;
+    assert!(
+        at_head.as_ref().is_err_and(panicked),
+        "a cursor at the head fails"
+    );
+    let closed = log.clone().close().await;
+    assert!(closed.as_ref().is_err_and(panicked), "close: {closed:?}");
+    drop(cursor);
+    drop(log);
+    let log = builder(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 3, "every durable entry is there");
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn a_writer_panic_fails_the_command_it_was_running() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    // The panic happens while the writer runs a command whose caller
+    // waits: the writer answers it as it is dropped.
+    let reply = Rc::new(Reply::new());
+    let writer = Writer {
+        shared: Rc::downgrade(&shared),
+        work: shared.work.clone(),
+        active: None,
+        format: Format::V2,
+        record: RecordWriter::new(0),
+        chain: 0,
+        positions: Vec::new(),
+        tail: None,
+        framed: Vec::new(),
+        next: None,
+        dir_sync: None,
+        index_write: None,
+        in_flight: Some(reply.clone()),
+        finished: false,
+    };
+    drop(writer);
+    let result = reply.wait().await;
+    assert!(
+        result.as_ref().is_err_and(panicked),
+        "the caller learns of it: {result:?}"
+    );
+    let finished = Writer {
+        shared: Rc::downgrade(&shared),
+        work: shared.work.clone(),
+        active: None,
+        format: Format::V2,
+        record: RecordWriter::new(0),
+        chain: 0,
+        positions: Vec::new(),
+        tail: None,
+        framed: Vec::new(),
+        next: None,
+        dir_sync: None,
+        index_write: None,
+        in_flight: None,
+        finished: true,
+    };
+    let status = shared.state.borrow().status;
+    drop(finished);
+    assert_eq!(
+        shared.state.borrow().status,
+        status,
+        "a writer that returned changes nothing when dropped"
     );
 }

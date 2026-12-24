@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::*;
 
@@ -9,7 +10,7 @@ fn every_kind() -> Vec<(Error, &'static str)> {
         (Error::Trimmed { first: 1 }, "trimmed"),
         (Error::OutOfRange { head: 1 }, "out_of_range"),
         (Error::EntryTooLarge { size: 2, max: 1 }, "entry_too_large"),
-        (Error::Failed, "failed"),
+        (Error::Failed(Arc::new(io::Error::other("disk"))), "failed"),
         (Error::Closed, "closed"),
         (Error::NoRuntime, "no_runtime"),
         (
@@ -33,6 +34,8 @@ fn every_kind() -> Vec<(Error, &'static str)> {
             },
             "unsupported_format",
         ),
+        (Error::BelowCommit { commit: 1 }, "below_commit"),
+        (Error::DiskFull, "disk_full"),
     ]
 }
 

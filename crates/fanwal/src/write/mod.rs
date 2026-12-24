@@ -7,4 +7,4 @@ mod next;
 mod trimmer;
 mod writer;
 
-pub(crate) use writer::{Resume, Writer};
+pub(crate) use writer::{Resume, Writer, supervise};

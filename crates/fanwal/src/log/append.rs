@@ -93,11 +93,12 @@ impl Waiting {
                 self.checksums.as_ref().and_then(|crcs| crcs.get(offset)),
             ))
         } else if self.generation != state.generation {
-            // A truncate dropped the entry before it was written.
-            Err(Error::OutOfRange { head: state.head })
+            // A truncate, or a full disk, dropped the entry before it was
+            // written.
+            Err(state.dropped(self.generation))
         } else {
             match state.status {
-                Status::Failed => Err(Error::Failed),
+                Status::Failed => Err(state.failed()),
                 Status::Closed => Err(Error::Closed),
                 Status::Open => {
                     self.shared.head.register(cx.waker());

@@ -1,5 +1,7 @@
 use super::*;
-use crate::testing::{WakeCount, builder, entry, shared, temp_dir, v1_builder};
+use crate::testing::{
+    WakeCount, builder, entry, fail, is_test_failure, shared, temp_dir, v1_builder,
+};
 
 /// Polls `append` once with a waker that counts its wakes.
 fn poll_once(append: &mut Append, waker: &std::task::Waker) -> Poll<Result<EntryMeta, Error>> {
@@ -60,11 +62,11 @@ async fn an_append_that_isnt_durable_fails_with_the_log() {
     let (waker, _) = WakeCount::waker();
     let mut failed = Append::waiting(shared.clone(), 0, 0, None, None);
     let mut durable = Append::waiting(shared.clone(), 0, 0, None, None);
-    shared.state.borrow_mut().status = Status::Failed;
+    fail(&shared);
     assert!(
         matches!(
             poll_once(&mut failed, &waker),
-            Poll::Ready(Err(Error::Failed))
+            Poll::Ready(Err(ref error)) if is_test_failure(error)
         ),
         "a failed log fails the appends not yet durable"
     );
@@ -208,7 +210,7 @@ async fn clones_resolve_to_one_result() {
         "the clone sees it durable"
     );
     // The log fails after: the result is already decided.
-    shared.state.borrow_mut().status = Status::Failed;
+    fail(&shared);
     let third = first.clone();
     assert!(
         matches!(poll_once(&mut first, &waker), Poll::Ready(Ok(meta)) if meta.offset == 2),
@@ -228,11 +230,11 @@ async fn clones_of_a_failed_append_share_its_error() {
     let (waker, _) = WakeCount::waker();
     let mut first = Append::waiting(shared.clone(), 0, 0, None, None);
     let mut second = first.clone();
-    shared.state.borrow_mut().status = Status::Failed;
+    fail(&shared);
     assert!(
         matches!(
             poll_once(&mut first, &waker),
-            Poll::Ready(Err(Error::Failed))
+            Poll::Ready(Err(ref error)) if is_test_failure(error)
         ),
         "the log failed first"
     );
@@ -240,7 +242,7 @@ async fn clones_of_a_failed_append_share_its_error() {
     assert!(
         matches!(
             poll_once(&mut second, &waker),
-            Poll::Ready(Err(Error::Failed))
+            Poll::Ready(Err(ref error)) if is_test_failure(error)
         ),
         "a clone keeps the first result, not the later close"
     );
@@ -266,5 +268,29 @@ async fn clones_of_a_failed_append_share_its_error() {
             Poll::Ready(Err(Error::Closed))
         ),
         "polled again, the same"
+    );
+}
+
+#[compio::test]
+async fn an_append_dropped_for_a_full_disk_fails_with_disk_full() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    let shared = shared(&log);
+    let (waker, _) = WakeCount::waker();
+    let mut dropped = Append::waiting(shared.clone(), 3, 0, None, None);
+    {
+        // Generation 0 ended at head 3 when the next segment didn't fit.
+        let mut state = shared.state.borrow_mut();
+        state.ended_heads.push(3);
+        state.disk_full_generations.push(0);
+        state.generation = 1;
+        state.head = 3;
+    }
+    assert!(
+        matches!(
+            poll_once(&mut dropped, &waker),
+            Poll::Ready(Err(Error::DiskFull))
+        ),
+        "the disk was full: nothing of it was written"
     );
 }

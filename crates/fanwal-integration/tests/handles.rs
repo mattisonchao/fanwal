@@ -34,7 +34,7 @@ fn outcome<T>(result: &Result<T, Error>) -> Outcome {
     match result {
         Ok(_) => Outcome::Durable,
         Err(Error::OutOfRange { .. } | Error::Trimmed { .. }) => Outcome::Dropped,
-        Err(Error::Failed | Error::Closed) => Outcome::Ended,
+        Err(Error::Failed(_) | Error::Closed) => Outcome::Ended,
         Err(other) => panic!("an unexpected error: {other:?}"),
     }
 }
@@ -173,13 +173,13 @@ async fn wait_durable_fails_with_a_failed_disk() {
             assert!(result.is_ok(), "{offset} was durable: {result:?}");
         } else {
             assert!(
-                matches!(result, Err(Error::Failed)),
+                matches!(result, Err(Error::Failed(_))),
                 "{offset} never will be: {result:?}"
             );
         }
     }
     assert!(
-        matches!(log.wait_durable(head).await, Err(Error::Failed)),
+        matches!(log.wait_durable(head).await, Err(Error::Failed(_))),
         "a waiter made after the failure fails at once"
     );
     drop(log);

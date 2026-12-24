@@ -443,13 +443,13 @@ async fn a_cloned_append_is_counted_once() {
         })
         .collect();
     assert!(
-        matches!(append.await, Err(Error::Failed)),
+        matches!(append.await, Err(Error::Failed(_))),
         "the write failed"
     );
     for task in tasks {
         let result = task.await.expect("the task finishes");
         assert!(
-            matches!(result, Err(Error::Failed)),
+            matches!(result, Err(Error::Failed(_))),
             "each clone: {result:?}"
         );
     }

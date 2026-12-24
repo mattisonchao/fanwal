@@ -251,3 +251,16 @@ impl Commit for TestCommit {
         Ok(())
     }
 }
+
+/// Stops `log` as a failed write would, with a cause that says "a test".
+pub(crate) fn fail(log_shared: &Shared) {
+    log_shared
+        .state
+        .borrow_mut()
+        .fail(Arc::new(io::Error::other("a test stopped the log")));
+}
+
+/// Whether `error` is [`crate::Error::Failed`] with the cause [`fail`] gives.
+pub(crate) fn is_test_failure(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Failed(cause) if cause.to_string() == "a test stopped the log")
+}

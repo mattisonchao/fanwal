@@ -1,5 +1,7 @@
+use std::io;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 use compio::runtime::JoinHandle;
@@ -17,8 +19,8 @@ use crate::error::Error;
 use crate::log::Format;
 use crate::metrics::Trigger;
 use crate::read::{Scanner, V1Scan, V1Scanner};
-use crate::state::Signal;
 use crate::state::{Checksums, Command, IndexPoint, SegmentInfo, Shared, Status};
+use crate::state::{Reply, Signal};
 use crate::write::next::{self, Preparing};
 use crate::write::trimmer;
 
@@ -49,6 +51,12 @@ pub(crate) struct Writer {
     dir_sync: Option<JoinHandle<std::io::Result<()>>>,
     /// V1: writes the index of the segment sealed last.
     index_write: Option<JoinHandle<std::io::Result<()>>>,
+    /// Where the caller of the command being run waits, answered when the
+    /// writer is dropped before it answers.
+    in_flight: Option<Rc<Reply<Result<(), Error>>>>,
+    /// The log was closed and the writer returned: dropping it is no
+    /// failure.
+    finished: bool,
 }
 
 /// Where the segment being written stands when the writer takes it over.
@@ -79,19 +87,29 @@ impl Writer {
             next: None,
             dir_sync: None,
             index_write: None,
+            in_flight: None,
+            finished: false,
         }
     }
 
     /// Runs until the log is closed or every handle is dropped.
+    ///
+    /// The writer is dropped without returning when it panics (the runtime
+    /// catches the panic and drops the task): its `Drop` then stops the log.
     pub(crate) async fn run(mut self) {
         loop {
             let seen = self.work.generation();
             let Some(shared) = self.shared.upgrade() else {
+                self.finished = true;
                 return;
             };
             let command = shared.state.borrow_mut().commands.pop_front();
             if let Some(command) = command {
-                if self.handle(&shared, command).await {
+                self.in_flight = command.reply().cloned();
+                let closed = self.handle(&shared, command).await;
+                self.in_flight = None;
+                if closed {
+                    self.finished = true;
                     return;
                 }
                 continue;
@@ -102,7 +120,7 @@ impl Writer {
             };
             if writable {
                 if let Err(error) = self.write_next(&shared).await {
-                    self.fail(&shared, &error);
+                    let _ = self.fail(&shared, error);
                 }
                 continue;
             }
@@ -120,10 +138,10 @@ impl Writer {
         // trimmed or cut, or the log closes.
         self.index_written(shared).await;
         let settled = self.dir_synced().await;
-        if let Err(error) = &settled {
-            self.fail(shared, error);
-        }
+        let settled = settled.map_err(|error| self.fail(shared, error));
         match command {
+            #[cfg(any(test, compio_sim))]
+            Command::Panic => panic!("a writer panic, injected by a test"),
             Command::Close { delete, reply } => {
                 // `close` let go of the `Commit` (`Log::send`), so no
                 // automatic trim starts now, not even at a roll-over while
@@ -164,6 +182,8 @@ impl Writer {
                             }
                             Command::Close { reply, .. } => reply.send(Err(Error::Closed)),
                             Command::AutoTrim { .. } => {}
+                            #[cfg(any(test, compio_sim))]
+                            Command::Panic => {}
                         }
                     }
                 }
@@ -181,7 +201,7 @@ impl Writer {
             Command::Truncate { head, reset, reply } => {
                 let result = match shared.state.borrow().status {
                     Status::Open => None,
-                    Status::Failed => Some(Err(Error::Failed)),
+                    Status::Failed => Some(Err(shared.state.borrow().failed())),
                     Status::Closed => Some(Err(Error::Closed)),
                 };
                 let result = match result {
@@ -190,11 +210,10 @@ impl Writer {
                         shared.state.borrow_mut().truncating = true;
                         let result = self.truncate(shared, head, reset).await;
                         shared.state.borrow_mut().truncating = false;
-                        if let Err(error) = &result
-                            && !matches!(error, Error::OutOfRange { .. })
-                        {
-                            self.fail(shared, error);
-                        }
+                        let result = result.map_err(|error| match error {
+                            Error::OutOfRange { .. } | Error::BelowCommit { .. } => error,
+                            error => self.fail(shared, error),
+                        });
                         shared.head.notify();
                         shared.files_changed();
                         if result.is_ok() {
@@ -210,7 +229,7 @@ impl Writer {
             Command::Trim(before, reply) => {
                 let result = match shared.state.borrow().status {
                     Status::Open => None,
-                    Status::Failed => Some(Err(Error::Failed)),
+                    Status::Failed => Some(Err(shared.state.borrow().failed())),
                     Status::Closed => Some(Err(Error::Closed)),
                 };
                 let result = match result {
@@ -246,23 +265,46 @@ impl Writer {
         }
     }
 
-    /// Stops the log after a failed write: no more appends, and appends not
-    /// yet durable fail.
-    fn fail(&mut self, shared: &Rc<Shared>, _error: &Error) {
+    /// Stops the log after a failed write with `error` as its cause (unless
+    /// it stopped already): no more appends, and appends not yet durable
+    /// fail. Returns the error the caller gets: a failure of the file
+    /// system as [`Error::Failed`] with the log's cause, any other error
+    /// (a segment found [`Error::Corrupt`]) as it is.
+    fn fail(&mut self, shared: &Rc<Shared>, error: Error) -> Error {
+        let (cause, returned) = match error {
+            Error::Io(_) | Error::Failed(_) => (error.into_cause(), None),
+            other => (other.duplicate().into_cause(), Some(other)),
+        };
         let mut state = shared.state.borrow_mut();
-        state.status = Status::Failed;
-        state.open_batch = None;
-        state.open_checksums = None;
+        state.fail(cause);
+        let failed = state.failed();
         drop(state);
         shared.head.notify();
+        returned.unwrap_or(failed)
     }
 
-    /// Writes every open batch.
+    /// The disk had no room for the next segment, and nothing of the open
+    /// batch was written: its appends, and every append after them not yet
+    /// durable, fail with [`Error::DiskFull`]. The log goes on at its head,
+    /// and the next append tries the roll-over again.
+    fn disk_full(&mut self, shared: &Rc<Shared>) {
+        let head = {
+            let mut state = shared.state.borrow_mut();
+            let generation = state.generation;
+            state.disk_full_generations.push(generation);
+            state.head
+        };
+        end_generation(shared, head, head);
+        shared.head.notify();
+        // The `on_disk_full` hook fires here.
+    }
+
+    /// Writes every open batch. Appends that fail for a full disk are
+    /// dropped (see [`Writer::disk_full`]); that is no error here.
     async fn flush(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
         while shared.state.borrow().open_batch.is_some() {
             if let Err(error) = self.write_next(shared).await {
-                self.fail(shared, &error);
-                return Err(error);
+                return Err(self.fail(shared, error));
             }
         }
         Ok(())
@@ -332,8 +374,10 @@ impl Writer {
             written + record.encoded_len(batch.payload_len(count)) as u64 <= size
         };
         let written = self.active().written();
-        if !fits(&self.record, written, &batch, 1) {
-            self.roll_over(shared, batch.first_offset()).await?;
+        if !fits(&self.record, written, &batch, 1)
+            && !self.roll_over_for(shared, batch.first_offset()).await?
+        {
+            return Ok(());
         }
         let written = self.active().written();
         let total = batch.len();
@@ -375,7 +419,9 @@ impl Writer {
         };
         let mut count = self.v1_fitting(shared, &batch);
         if count == 0 {
-            self.roll_over(shared, batch.first_offset()).await?;
+            if !self.roll_over_for(shared, batch.first_offset()).await? {
+                return Ok(());
+            }
             count = self.v1_fitting(shared, &batch);
         }
         if count < batch.len() {
@@ -600,6 +646,14 @@ impl Writer {
     /// beside the writer (once the one before is done): readers and recovery
     /// don't need it, and commands wait for it.
     async fn seal_active(&mut self, shared: &Rc<Shared>) -> Result<(), Error> {
+        self.start_index(shared).await;
+        self.mark_sealed(shared);
+        Ok(())
+    }
+
+    /// Starts writing the index of the V1 segment being written, beside the
+    /// writer, once the index before it is on disk.
+    async fn start_index(&mut self, shared: &Rc<Shared>) {
         self.index_written(shared).await;
         if self.format == Format::V1
             && !self.positions.is_empty()
@@ -609,6 +663,25 @@ impl Writer {
             let path = v1_index_path(&shared.dir, base);
             self.index_write = Some(compio::runtime::spawn(write_v1_index(path, file)));
         }
+    }
+
+    /// Takes back the index [`start_index`](Writer::start_index) wrote for
+    /// the segment being written, which goes on: the segment being written
+    /// has no index.
+    async fn take_back_index(&mut self, shared: &Rc<Shared>) {
+        let Some(write) = self.index_write.take() else {
+            return;
+        };
+        let _ = write.await;
+        if let Some(base) = self.active.as_ref().map(Segment::base_offset) {
+            // One left behind is removed on the next open, which finds it
+            // beside the last segment.
+            let _ = remove_file_if_exists(&v1_index_path(&shared.dir, base)).await;
+        }
+    }
+
+    /// Marks the segment being written sealed, its index started.
+    fn mark_sealed(&mut self, shared: &Rc<Shared>) {
         let mut old = self.active.take().expect("a segment being written");
         old.seal();
         if let Some(info) = shared
@@ -624,28 +697,66 @@ impl Writer {
         drop(old);
         self.positions.clear();
         self.tail = None;
-        Ok(())
     }
 
-    /// Seals the segment being written and starts a new one at `base`; the
-    /// sealed segment may start an automatic trim.
+    /// Rolls over to a new segment at `base` for the batch being written.
+    /// `false` when the disk had no room for the segment: the
+    /// appends not durable are dropped, and the log goes on in the segment
+    /// it was writing.
+    async fn roll_over_for(&mut self, shared: &Rc<Shared>, base: u64) -> Result<bool, Error> {
+        match self.roll_over(shared, base).await {
+            Ok(()) => Ok(true),
+            Err(Error::DiskFull) => {
+                self.disk_full(shared);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Makes the file of a new segment at `base` ready, then seals the
+    /// segment being written and starts the new one; the sealed segment may
+    /// start an automatic trim.
+    ///
+    /// When the disk has no room for the new file, it fails with
+    /// [`Error::DiskFull`] before anything changed: the segment being
+    /// written stays as it was, and a later roll-over tries again.
     async fn roll_over(&mut self, shared: &Rc<Shared>, base: u64) -> Result<(), Error> {
-        self.seal_active(shared).await?;
+        // A V1 index is written beside the rest of the roll-over.
+        self.start_index(shared).await;
         // A preparation still running is awaited: it has done part of what
         // creating the segment here would do.
         let prepared = match self.next.take() {
             Some(preparing) => next::take(shared, preparing, base).await,
             None => None,
         };
-        let result = match prepared {
-            Some(file) => self.install(shared, base, file).await,
-            None => self.start_segment(shared, base).await,
+        let path = shared.options.format.segment_path(&shared.dir, base);
+        let segment = match prepared {
+            Some(file) => self.install(shared, base, file, &path).await,
+            None => self.create_segment(shared, base, &path).await,
         };
+        let segment = match segment {
+            Ok(segment) => segment,
+            Err(error) if error.is_storage_full() => {
+                // Whatever part of the file was made goes; a crash first
+                // leaves an empty last segment, as one right after a
+                // roll-over would. The segment being written goes on, with
+                // no index.
+                let _ = remove_file_if_exists(&path).await;
+                self.take_back_index(shared).await;
+                shared.files_changed();
+                return Err(Error::DiskFull);
+            }
+            Err(error) => {
+                shared.files_changed();
+                return Err(error);
+            }
+        };
+        self.mark_sealed(shared);
+        self.adopt(shared, base, segment);
         shared.files_changed();
-        if result.is_ok() {
-            trimmer::segment_sealed(shared);
-        }
-        result
+        trimmer::segment_sealed(shared);
+        Ok(())
     }
 
     /// Creates the segment being written at `base`, in the log's format,
@@ -698,22 +809,21 @@ impl Writer {
         .await?)
     }
 
-    /// Starts the segment being written at `base` in the file made ready
-    /// for it: renames it, and syncs the directory beside the first write.
+    /// The segment at `base` in the file made ready for it: renames it to
+    /// `path`, and syncs the directory beside the first write.
     async fn install(
         &mut self,
         shared: &Rc<Shared>,
         base: u64,
         file: fanwal_segment::PreparedFile,
-    ) -> Result<(), Error> {
-        let path = shared.options.format.segment_path(&shared.dir, base);
-        let segment = file.install(&path, base).await?;
+        path: &std::path::Path,
+    ) -> Result<AnySegment, Error> {
+        let segment = file.install(path, base).await?;
         // Runs beside the new segment's first write, which waits for it
         // before anything in the segment is acknowledged.
         let dir = shared.dir.clone();
         self.dir_sync = Some(compio::runtime::spawn(async move { sync_dir(&dir).await }));
-        self.adopt(shared, base, segment);
-        Ok(())
+        Ok(segment)
     }
 
     /// Makes `segment`, new at `base` in the log's format, the one being
@@ -1385,6 +1495,59 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Runs `writer` in a task of its own and waits for it, so that a panic in
+/// it is read here, never left for the runtime to report as unhandled: the
+/// writer's `Drop` has stopped the log by then, and this makes sure of it.
+/// Dropping the returned future (with the log's last handle) cancels the
+/// writer.
+pub(crate) async fn supervise(writer: Writer) {
+    let shared = writer.shared.clone();
+    let task = compio::runtime::spawn(writer.run());
+    if let Err(compio::runtime::JoinError::Panicked(_)) = task.await
+        && let Some(shared) = shared.upgrade()
+    {
+        writer_stopped(&shared, None);
+    }
+}
+
+impl Drop for Writer {
+    /// A writer dropped before it returned panicked: the runtime caught the
+    /// panic and dropped its task (or the runtime shut down with the log
+    /// open). The log stops, and every call after gets [`Error::Failed`].
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(shared) = self.shared.upgrade() {
+            writer_stopped(&shared, self.in_flight.take());
+        }
+    }
+}
+
+/// Stops the log whose writer is gone: the appends not durable, the
+/// command it was running (`in_flight`) and the commands waiting for it
+/// fail, and so does every call after.
+///
+/// It runs while the runtime drops the panicked task, where a panic would
+/// abort the process, so it doesn't panic: a state still borrowed (it
+/// can't be, as unwinding released every borrow) is left as it is.
+fn writer_stopped(shared: &Rc<Shared>, in_flight: Option<Rc<Reply<Result<(), Error>>>>) {
+    let Ok(mut state) = shared.state.try_borrow_mut() else {
+        return;
+    };
+    state.fail(Arc::new(io::Error::other("the log's writer task panicked")));
+    state.writer_stopped = true;
+    state.truncating = false;
+    let commands: Vec<Command> = state.commands.drain(..).collect();
+    let failed = state.failed();
+    drop(state);
+    let waiting = commands.iter().filter_map(Command::reply);
+    for reply in in_flight.iter().chain(waiting) {
+        reply.send(Err(failed.duplicate()));
+    }
+    shared.head.notify();
 }
 
 /// Ends the log's generation, whose head was `ended`, and continues at
