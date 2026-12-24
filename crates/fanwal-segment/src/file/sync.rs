@@ -17,10 +17,7 @@ pub async fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Makes a completed write durable where opening with `O_DSYNC` doesn't: on
 /// macOS that takes `F_FULLFSYNC`, elsewhere outside Linux `fdatasync`.
-pub(crate) async fn sync_after_write(file: &File, sync: bool) -> io::Result<()> {
-    if !sync {
-        return Ok(());
-    }
+pub(crate) async fn sync_after_write(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         full_fsync(file)

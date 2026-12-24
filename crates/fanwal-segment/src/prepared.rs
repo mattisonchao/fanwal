@@ -17,7 +17,6 @@ pub struct PreparedFile {
     path: PathBuf,
     spare: bool,
     direct: bool,
-    sync: bool,
 }
 
 impl PreparedFile {
@@ -34,19 +33,18 @@ impl PreparedFile {
         dir: &Path,
         len: u64,
         direct: bool,
-        sync: bool,
         spare: Option<&Path>,
     ) -> Result<PreparedFile, SegmentError> {
         let (path, file) = match spare {
             Some(spare) => (
                 spare.to_owned(),
-                open_segment_file(spare, false, direct, sync).await?,
+                open_segment_file(spare, false, direct).await?,
             ),
             None => {
                 let path = next_path(dir);
                 // A new file only: one left behind may hold data.
                 remove_file_if_exists(&path).await?;
-                let file = open_segment_file(&path, true, direct, sync).await?;
+                let file = open_segment_file(&path, true, direct).await?;
                 (path, file)
             }
         };
@@ -58,7 +56,6 @@ impl PreparedFile {
             path,
             spare: spare.is_some(),
             direct,
-            sync,
         })
     }
 
@@ -83,12 +80,7 @@ impl PreparedFile {
     /// When the rename fails; the file then keeps its name.
     pub async fn install(self, path: &Path, base: u64) -> Result<AnySegment, SegmentError> {
         compio::fs::rename(&self.path, path).await?;
-        Ok(AnySegment::from_file(
-            self.file,
-            base,
-            self.direct,
-            self.sync,
-        ))
+        Ok(AnySegment::from_file(self.file, base, self.direct))
     }
 
     /// Closes the file; a new one is removed, a spare stays.

@@ -5,28 +5,18 @@ use compio::fs::{File, OpenOptions};
 
 /// Opens a segment file for reading and writing. With `direct`, reads and
 /// writes bypass the page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
-/// With `sync`, each write is durable when it completes (`O_DSYNC` on Linux).
-pub(crate) async fn open_segment_file(
-    path: &Path,
-    create: bool,
-    direct: bool,
-    sync: bool,
-) -> io::Result<File> {
+/// Each write is durable when it completes (`O_DSYNC` on Linux).
+pub(crate) async fn open_segment_file(path: &Path, create: bool, direct: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(create);
     #[cfg(target_os = "linux")]
     {
-        let mut flags = 0;
+        let mut flags = libc::O_DSYNC;
         if direct {
             flags |= libc::O_DIRECT;
         }
-        if sync {
-            flags |= libc::O_DSYNC;
-        }
         options.custom_flags(flags);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = sync;
     let file = options.open(path).await?;
     bypass_cache_after_open(&file, direct)?;
     Ok(file)

@@ -38,19 +38,18 @@ impl AnySegment {
         base: u64,
         len: u64,
         direct: bool,
-        sync: bool,
         spare: Option<&Path>,
     ) -> Result<AnySegment, SegmentError> {
         if let Some(old) = spare {
             compio::fs::rename(old, path).await?;
         }
-        let file = open_segment_file(path, true, direct, sync).await?;
+        let file = open_segment_file(path, true, direct).await?;
         if file.metadata().await?.len() < len {
             file.set_len(len).await?;
             file.sync_all().await?;
         }
         sync_dir(dir).await?;
-        Ok(AnySegment::from_file(file, base, direct, sync))
+        Ok(AnySegment::from_file(file, base, direct))
     }
 
     /// Opens the existing segment file at `path`, whose first entry is
@@ -65,21 +64,20 @@ impl AnySegment {
         base: u64,
         len: u64,
         direct: bool,
-        sync: bool,
     ) -> Result<AnySegment, SegmentError> {
-        let file = open_segment_file(path, false, direct, sync).await?;
+        let file = open_segment_file(path, false, direct).await?;
         if file.metadata().await?.len() < len {
             file.set_len(len).await?;
             file.sync_all().await?;
         }
-        Ok(AnySegment::from_file(file, base, direct, sync))
+        Ok(AnySegment::from_file(file, base, direct))
     }
 
-    pub(crate) fn from_file(file: File, base: u64, direct: bool, sync: bool) -> AnySegment {
+    pub(crate) fn from_file(file: File, base: u64, direct: bool) -> AnySegment {
         if direct {
-            AnySegment::Direct(DirectSegment::new(file, base, sync))
+            AnySegment::Direct(DirectSegment::new(file, base))
         } else {
-            AnySegment::Buffered(BufferedSegment::new(file, base, sync))
+            AnySegment::Buffered(BufferedSegment::new(file, base))
         }
     }
 }

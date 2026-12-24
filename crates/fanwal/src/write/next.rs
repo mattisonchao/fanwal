@@ -31,10 +31,10 @@ pub(crate) fn prepare(shared: &Rc<Shared>) -> Preparing {
     let log = Rc::downgrade(shared);
     let dir = shared.dir.clone();
     let len = format.file_len(options.segment_size);
-    let (direct, sync) = (shared.direct, options.sync);
+    let direct = shared.direct;
     compio::runtime::spawn(async move {
         let path = spare.map(|base| spare_path(&dir, base));
-        match PreparedFile::prepare(&dir, len, direct, sync, path.as_deref()).await {
+        match PreparedFile::prepare(&dir, len, direct, path.as_deref()).await {
             Ok(file) => {
                 // On disk and counted from now until the writer takes it.
                 if let Some(shared) = log.upgrade() {

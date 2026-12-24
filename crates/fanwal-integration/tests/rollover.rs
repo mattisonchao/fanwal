@@ -87,7 +87,6 @@ async fn crash_during_roll_overs(format: Format) {
     let log = settings
         .builder(dir)
         .format(format)
-        .sync(true)
         .open()
         .await
         .expect("opens");
@@ -238,7 +237,6 @@ async fn v1_power_lost_before_a_sealed_index_is_written() {
     let log = settings
         .builder(dir)
         .format(Format::V1)
-        .sync(true)
         .open()
         .await
         .expect("opens");

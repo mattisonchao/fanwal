@@ -43,7 +43,6 @@ fn builder(settings: &Settings, dir: &Path, format: Format, acked: &Acked) -> Lo
     };
     builder
         .format(format)
-        .sync(true)
         .quorum_commit_watch(&CommitWatch::new(acked.0.get()))
 }
 

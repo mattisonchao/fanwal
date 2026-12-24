@@ -10,20 +10,20 @@ use crate::test_support::{SEGMENT_SIZE, direct_io, pattern, temp_dir};
 /// segment writes whole aligned pages either way.
 async fn create(dir: &Path, name: &str, base: u64) -> DirectSegment {
     let direct = direct_io(dir).await;
-    let file = open_segment_file(&dir.join(name), true, direct, true)
+    let file = open_segment_file(&dir.join(name), true, direct)
         .await
         .unwrap();
     file.set_len(SEGMENT_SIZE).await.unwrap();
-    DirectSegment::new(file, base, true)
+    DirectSegment::new(file, base)
 }
 
 /// Reopens the file `name` in `dir` as a direct segment.
 async fn reopen(dir: &Path, name: &str, base: u64) -> DirectSegment {
     let direct = direct_io(dir).await;
-    let file = open_segment_file(&dir.join(name), false, direct, true)
+    let file = open_segment_file(&dir.join(name), false, direct)
         .await
         .unwrap();
-    DirectSegment::new(file, base, true)
+    DirectSegment::new(file, base)
 }
 
 /// The segment's first `len` bytes, read from the file.
@@ -184,7 +184,7 @@ async fn a_failed_write_is_an_error_and_moves_nothing() {
     std::fs::write(&path, vec![0; PAGE_SIZE]).unwrap();
     // Open for reading only: every write fails.
     let file = File::open(&path).await.unwrap();
-    let mut segment = DirectSegment::new(file, 7, true);
+    let mut segment = DirectSegment::new(file, 7);
     assert!(
         matches!(segment.append(b"data", 7).await, Err(SegmentError::Io(_))),
         "a write to a file opened read-only fails"

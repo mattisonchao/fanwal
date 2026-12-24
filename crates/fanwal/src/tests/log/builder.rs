@@ -36,7 +36,6 @@ fn the_defaults_are_valid() {
         (0, None),
         "a new log starts at 0, its chain from 0"
     );
-    assert!(options.sync, "appends are durable by default");
     assert_eq!(options.io_mode, IoMode::Auto, "direct I/O where possible");
     assert!(
         Options {
@@ -63,7 +62,6 @@ fn the_builder_sets_each_option() {
         .segment_size(6)
         .recycle_segments(7)
         .io_mode(IoMode::Buffered)
-        .sync(false)
         .format(Format::V1)
         .initial_offset(9)
         .initial_crc(10)
@@ -85,7 +83,6 @@ fn the_builder_sets_each_option() {
         "each setter sets its own option"
     );
     assert_eq!(options.io_mode, IoMode::Buffered, "the I/O mode");
-    assert!(!options.sync, "sync off");
     assert_eq!(options.format, Format::V1, "the format");
     assert_eq!(options.requested_format, Some(Format::V1), "asked for");
     assert_eq!(

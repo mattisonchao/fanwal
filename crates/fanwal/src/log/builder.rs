@@ -27,7 +27,6 @@ pub(crate) struct Options {
     pub(crate) segment_size: u64,
     pub(crate) recycle_segments: usize,
     pub(crate) io_mode: IoMode,
-    pub(crate) sync: bool,
     /// Where the log's metrics go; none are recorded without it.
     #[cfg(feature = "opentelemetry")]
     pub(crate) meter: Option<nanometer::Meter>,
@@ -64,7 +63,6 @@ impl Default for Options {
             segment_size: 64 << 20,
             recycle_segments: 2,
             io_mode: IoMode::Auto,
-            sync: true,
             #[cfg(feature = "opentelemetry")]
             meter: None,
             #[cfg(feature = "opentelemetry")]
@@ -309,13 +307,6 @@ impl LogBuilder {
     /// Direct or buffered I/O. Default [`IoMode::Auto`].
     pub fn io_mode(mut self, mode: IoMode) -> LogBuilder {
         self.options.io_mode = mode;
-        self
-    }
-
-    /// Whether an append resolves only once its entry is on disk. Default
-    /// `true`; with `false`, once it is written.
-    pub fn sync(mut self, sync: bool) -> LogBuilder {
-        self.options.sync = sync;
         self
     }
 

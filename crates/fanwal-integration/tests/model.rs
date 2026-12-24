@@ -697,7 +697,6 @@ async fn crash_life(
     commits: Rc<Commits>,
     settings: Settings,
     formats: Formats,
-    sync: bool,
 ) {
     let boot = {
         let mut world = world.borrow_mut();
@@ -713,7 +712,6 @@ async fn crash_life(
         commits
             .give(settings.builder(Path::new(DIR)))
             .format(formats.at(boot - 1))
-            .sync(sync)
             .initial_offset(initial)
             .open()
     };
@@ -906,14 +904,13 @@ async fn read_checked(log: &Log, model: &Model, disk: &compio_sim::fs::Disk) -> 
 async fn crash_against_model(fault: Fault) {
     let settings = Settings::draw();
     let formats = Formats::draw();
-    let sync = !matches!(fault, Fault::Kill) || compio_sim::rand::chance(0.5);
     let world = Rc::new(std::cell::RefCell::new(World::default()));
     let commits = Rc::new(Commits::draw(None, None));
     let host = compio_sim::machine::add("log", compio_sim::machine::add_datacenter());
     let process = {
         let (world, commits) = (world.clone(), commits.clone());
         compio_sim::process::spawn_on(host, "log", move || {
-            crash_life(world.clone(), commits.clone(), settings, formats, sync)
+            crash_life(world.clone(), commits.clone(), settings, formats)
         })
     };
     let disk = compio_sim::fs::Disk::from_machine(host);

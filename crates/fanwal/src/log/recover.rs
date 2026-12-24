@@ -228,9 +228,9 @@ pub(crate) async fn recover_v1(
     let len = Format::V1.file_len(size);
     let mut segment = if existing.is_some() {
         remove_file_if_exists(&v1_index_path(dir, base)).await?;
-        AnySegment::open(&path, base, len, direct, options.sync).await?
+        AnySegment::open(&path, base, len, direct).await?
     } else {
-        AnySegment::create(dir, &path, base, len, direct, options.sync, None).await?
+        AnySegment::create(dir, &path, base, len, direct, None).await?
     };
     let mut info = SegmentInfo::sealed(Format::V1);
     info.reader = Some(segment.reader());
@@ -317,9 +317,9 @@ pub(crate) async fn recover_v2(
     let path = Format::V2.segment_path(dir, base);
     let size = options.segment_size;
     let mut segment = if existing.is_some() {
-        AnySegment::open(&path, base, size, direct, options.sync).await?
+        AnySegment::open(&path, base, size, direct).await?
     } else {
-        AnySegment::create(dir, &path, base, size, direct, options.sync, None).await?
+        AnySegment::create(dir, &path, base, size, direct, None).await?
     };
     let mut info = SegmentInfo::sealed(Format::V2);
     info.reader = Some(segment.reader());

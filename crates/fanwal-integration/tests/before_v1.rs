@@ -272,7 +272,6 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format, truncate: bool
     let applied = CommitWatch::new(committed);
     let log = settings
         .builder(dir)
-        .sync(true)
         .format(format)
         .quorum_commit_watch(&quorum)
         .commit_watch(&applied)

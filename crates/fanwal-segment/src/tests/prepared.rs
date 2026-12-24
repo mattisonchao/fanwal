@@ -11,7 +11,7 @@ async fn a_new_file_is_zeros_at_next_and_installs_by_rename() {
     let direct = direct_io(dir.path()).await;
     // A leftover next file with data in it.
     std::fs::write(next_path(dir.path()), vec![9u8; 8192]).unwrap();
-    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, true, None)
+    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, None)
         .await
         .unwrap();
     assert_eq!(prepared.path(), next_path(dir.path()));
@@ -43,7 +43,7 @@ async fn a_spare_is_opened_where_it_is_and_kept_when_discarded() {
     let direct = direct_io(dir.path()).await;
     let spare = spare_path(dir.path(), 3);
     std::fs::write(&spare, vec![5u8; usize::try_from(SEGMENT_SIZE).unwrap()]).unwrap();
-    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, true, Some(&spare))
+    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, Some(&spare))
         .await
         .unwrap();
     assert!(prepared.is_spare());
@@ -59,13 +59,13 @@ async fn a_short_spare_is_extended_and_a_discarded_new_file_removed() {
     let direct = direct_io(dir.path()).await;
     let spare = spare_path(dir.path(), 3);
     std::fs::write(&spare, vec![5u8; 4096]).unwrap();
-    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, true, Some(&spare))
+    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, Some(&spare))
         .await
         .unwrap();
     prepared.discard().await.unwrap();
     assert_eq!(std::fs::metadata(&spare).unwrap().len(), SEGMENT_SIZE);
 
-    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, true, None)
+    let prepared = PreparedFile::prepare(dir.path(), SEGMENT_SIZE, direct, None)
         .await
         .unwrap();
     prepared.discard().await.unwrap();

@@ -19,19 +19,17 @@ pub struct BufferedSegment {
     last_offset: Option<u64>,
     written: u64,
     kind: SegmentKind,
-    sync: bool,
     buffer: Option<Vec<u8>>,
 }
 
 impl BufferedSegment {
-    pub(crate) fn new(file: File, base: u64, sync: bool) -> BufferedSegment {
+    pub(crate) fn new(file: File, base: u64) -> BufferedSegment {
         BufferedSegment {
             file,
             base,
             last_offset: None,
             written: 0,
             kind: SegmentKind::ReadWrite,
-            sync,
             buffer: None,
         }
     }
@@ -46,7 +44,7 @@ impl BufferedSegment {
         let BufResult(result, buffer) = self.file.write_all_at(buffer, self.written).await;
         self.buffer = Some(buffer);
         result?;
-        Ok(sync_after_write(&self.file, self.sync).await?)
+        Ok(sync_after_write(&self.file).await?)
     }
 }
 

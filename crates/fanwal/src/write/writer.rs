@@ -844,7 +844,6 @@ impl Writer {
             base,
             format.file_len(shared.options.segment_size),
             shared.direct,
-            shared.options.sync,
             spare.as_deref(),
         )
         .await?)
@@ -1117,7 +1116,6 @@ impl Writer {
                     base,
                     Format::V1.file_len(options.segment_size),
                     shared.direct,
-                    options.sync,
                 )
                 .await?
             }
@@ -1333,7 +1331,6 @@ impl Writer {
                     base,
                     options.segment_size,
                     shared.direct,
-                    options.sync,
                 )
                 .await?
             }
@@ -1429,7 +1426,6 @@ impl Writer {
                         base,
                         shared.options.segment_size,
                         shared.direct,
-                        shared.options.sync,
                     )
                     .await?
                 }

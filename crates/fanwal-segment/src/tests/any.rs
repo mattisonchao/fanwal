@@ -12,7 +12,6 @@ async fn create(dir: &Path, base: u64, direct: bool) -> AnySegment {
         base,
         SEGMENT_SIZE,
         direct,
-        true,
         None,
     )
     .await
@@ -71,15 +70,9 @@ async fn appends_are_read_back_and_survive_reopening() {
     segment.close().await.unwrap();
 
     // Reopen, restore and keep appending after the partial page.
-    let mut segment = AnySegment::open(
-        &segment_path(dir.path(), base),
-        base,
-        SEGMENT_SIZE,
-        direct,
-        true,
-    )
-    .await
-    .unwrap();
+    let mut segment = AnySegment::open(&segment_path(dir.path(), base), base, SEGMENT_SIZE, direct)
+        .await
+        .unwrap();
     segment.restore(written, Some(base + 49)).await.unwrap();
     let mut resumed = RecordWriter::resume(log_number(base), written, writer.crc());
     append_records(&mut segment, &mut resumed, &[b"after reopening".as_slice()]).await;
@@ -97,15 +90,13 @@ async fn open_extends_a_short_file_and_keeps_a_long_one() {
     let direct = direct_io(dir.path()).await;
     let path = segment_path(dir.path(), 0);
     std::fs::write(&path, vec![0; 4096]).unwrap();
-    let segment = AnySegment::open(&path, 0, SEGMENT_SIZE, direct, true)
+    let segment = AnySegment::open(&path, 0, SEGMENT_SIZE, direct)
         .await
         .unwrap();
     assert_eq!(segment.reader().file_len().await.unwrap(), SEGMENT_SIZE);
     segment.close().await.unwrap();
 
-    let segment = AnySegment::open(&path, 0, 8192, direct, true)
-        .await
-        .unwrap();
+    let segment = AnySegment::open(&path, 0, 8192, direct).await.unwrap();
     assert_eq!(
         segment.reader().file_len().await.unwrap(),
         SEGMENT_SIZE,
@@ -118,8 +109,7 @@ async fn open_extends_a_short_file_and_keeps_a_long_one() {
 async fn opening_a_missing_segment_fails() {
     let dir = temp_dir();
     let direct = direct_io(dir.path()).await;
-    let result =
-        AnySegment::open(&segment_path(dir.path(), 0), 0, SEGMENT_SIZE, direct, true).await;
+    let result = AnySegment::open(&segment_path(dir.path(), 0), 0, SEGMENT_SIZE, direct).await;
     assert!(
         matches!(&result, Err(SegmentError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound),
         "open never creates a file"
@@ -201,7 +191,6 @@ async fn a_spare_is_renamed_and_its_old_data_is_stale() {
         900,
         SEGMENT_SIZE,
         direct,
-        true,
         Some(&spare_path(dir.path(), 5)),
     )
     .await
@@ -228,7 +217,6 @@ async fn a_spare_longer_than_asked_for_keeps_its_length() {
         2,
         SEGMENT_SIZE,
         direct,
-        true,
         Some(&spare),
     )
     .await

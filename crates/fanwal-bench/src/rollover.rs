@@ -159,17 +159,10 @@ pub(crate) fn steps_command(args: &Args) -> Result<(), String> {
                 // A new file, sized but not written.
                 let base = 2 * round + 1;
                 let began = Instant::now();
-                let mut fresh = AnySegment::create(
-                    &dir,
-                    &segment_path(&dir, base),
-                    base,
-                    size,
-                    direct,
-                    true,
-                    None,
-                )
-                .await
-                .map_err(segment_error)?;
+                let mut fresh =
+                    AnySegment::create(&dir, &segment_path(&dir, base), base, size, direct, None)
+                        .await
+                        .map_err(segment_error)?;
                 steps[0].1.push(began.elapsed());
                 let began = Instant::now();
                 fresh.append(&page, base).await.map_err(segment_error)?;
@@ -191,7 +184,6 @@ pub(crate) fn steps_command(args: &Args) -> Result<(), String> {
                     base + 1,
                     size,
                     direct,
-                    true,
                     Some(&spare),
                 )
                 .await

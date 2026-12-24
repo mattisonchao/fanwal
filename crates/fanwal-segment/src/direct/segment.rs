@@ -22,20 +22,18 @@ pub struct DirectSegment {
     last_offset: Option<u64>,
     written: u64,
     kind: SegmentKind,
-    sync: bool,
     tail: AlignedBuf,
     write_buf: Option<AlignedBuf>,
 }
 
 impl DirectSegment {
-    pub(crate) fn new(file: File, base: u64, sync: bool) -> DirectSegment {
+    pub(crate) fn new(file: File, base: u64) -> DirectSegment {
         DirectSegment {
             file,
             base,
             last_offset: None,
             written: 0,
             kind: SegmentKind::ReadWrite,
-            sync,
             tail: AlignedBuf::with_capacity(PAGE_SIZE),
             write_buf: None,
         }
@@ -77,7 +75,7 @@ impl DirectSegment {
         buffer.resize(aligned);
         let BufResult(result, buffer) = self.file.write_all_at(buffer, page_start).await;
         let result = match result {
-            Ok(()) => sync_after_write(&self.file, self.sync).await,
+            Ok(()) => sync_after_write(&self.file).await,
             Err(error) => Err(error),
         };
         if result.is_ok() && advance {

@@ -20,7 +20,7 @@ pub(crate) async fn probe(dir: &Path) -> Result<bool, SegmentError> {
     }
 
     let path = dir.join(".fanwal-probe");
-    let result = match open_segment_file(&path, true, true, false).await {
+    let result = match open_segment_file(&path, true, true).await {
         Err(error) if unsupported(&error) => Ok(false),
         Err(error) => Err(SegmentError::Io(error)),
         Ok(mut file) => {

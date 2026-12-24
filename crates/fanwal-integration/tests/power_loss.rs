@@ -31,7 +31,6 @@ async fn life(seen: Rc<Seen>, settings: Settings, format: Format) {
     let log = settings
         .builder(Path::new("/wal"))
         .quorum_commit_watch(&quorum)
-        .sync(true)
         .format(format)
         .commit_watch(&applied)
         .hooks(SimHooks::new(&applied, 50, 0.2))

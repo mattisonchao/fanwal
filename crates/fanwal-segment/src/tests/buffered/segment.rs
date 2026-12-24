@@ -8,11 +8,11 @@ use crate::test_support::{SEGMENT_SIZE, pattern, temp_dir};
 /// unaligned bytes, so its file is never opened for direct I/O, whatever
 /// `FANWAL_IO_MODE` says.
 async fn create(dir: &Path, base: u64) -> BufferedSegment {
-    let file = open_segment_file(&dir.join("segment"), true, false, true)
+    let file = open_segment_file(&dir.join("segment"), true, false)
         .await
         .unwrap();
     file.set_len(SEGMENT_SIZE).await.unwrap();
-    BufferedSegment::new(file, base, true)
+    BufferedSegment::new(file, base)
 }
 
 async fn contents(segment: &BufferedSegment, len: usize) -> Vec<u8> {

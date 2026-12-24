@@ -16,19 +16,15 @@ async fn a_segment_file_is_created_only_when_asked() {
     let dir = temp_dir();
     let direct = direct_io(dir.path()).await;
     let path = dir.path().join("segment");
-    let error = open_segment_file(&path, false, direct, true)
-        .await
-        .unwrap_err();
+    let error = open_segment_file(&path, false, direct).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    let mut file = open_segment_file(&path, true, direct, true).await.unwrap();
+    let mut file = open_segment_file(&path, true, direct).await.unwrap();
     let BufResult(written, _) = file.write_all_at(page(7), 0).await;
     written.unwrap();
     file.close().await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), vec![7; PAGE_SIZE]);
 
-    let file = open_segment_file(&path, false, direct, false)
-        .await
-        .unwrap();
+    let file = open_segment_file(&path, false, direct).await.unwrap();
     file.close().await.unwrap();
     assert_eq!(
         std::fs::read(&path).unwrap().len(),
@@ -75,7 +71,7 @@ async fn a_direct_file_round_trips_a_page_on_macos() {
         "IoMode::Direct resolves on macOS"
     );
     let path = dir.path().join("segment");
-    let mut file = open_segment_file(&path, true, true, true).await.unwrap();
+    let mut file = open_segment_file(&path, true, true).await.unwrap();
     let BufResult(written, _) = file.write_all_at(page(9), 0).await;
     written.unwrap();
     file.close().await.unwrap();
