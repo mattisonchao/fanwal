@@ -1,6 +1,6 @@
 ---
 name: getting-started
-description: Open a fanwal log, append entries, read them with cursors (and ack and rewind a follower's cursor), trim it (by hand, or up to the applied offset, keeping applied bytes after a segment if asked), react to it with hooks, truncate and delete it. Use when starting with fanwal.
+description: Open a fanwal log, append entries, read them with cursors (and ack and rewind a follower's cursor), trim it (by hand or up to the applied offset), react to it with hooks, truncate and delete it. Use when starting with fanwal.
 ---
 
 # Getting started
@@ -155,48 +155,30 @@ sequenceDiagram
 - Cursors below the new first offset get `Err(Trimmed)` on their next read.
 - Without an applied watch nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one; with one, never past the applied offset.
 
-### Keeping applied bytes after a segment
+### A state machine that flushes lazily
 
-A state machine that makes what it applies durable only later, when its memtables flush, can have the log keep enough applied bytes after a segment that the segment's writes have certainly left the memtables before it goes, instead of flushing in `before_trim`:
-
-```rust
-let log = Log::builder("/data/wal")
-    .commit_watch(&applied)
-    // What the state machine can hold unflushed: memtable size × count, plus a margin.
-    .retain_size(4 * (64 << 20) + (32 << 20))
-    .open()
-    .await?;
-```
-
-```
-… [ k ][ k+1 ][ k+2 ][ being written ]
-           ◀── applied bytes after k ──▶▲ applied
-k goes once these bytes reach retain_size
-```
-
-- The bytes are the entries after the segment's last one, up to and including the applied offset. Entries appended but not applied don't count.
-- They are segment bytes on disk, record framing included, counted from what the log knows without reading: at the record starts it indexes, about one per 32 KiB block. The count is never more than the real bytes, and at most about a block plus a record less. A segment sealed before the log was opened counts only what the log has indexed of it (a V2 one nothing until read), so after a reopen the log keeps more for a while.
-- Default 0: a sealed segment goes as soon as it is all applied. Segments still go whole and oldest first, and the trimmer still sleeps on the applied watch: it sets the watch to the offset where the oldest sealed segment is due, and looks again after each seal, trim and truncate.
-- Only the automatic trimmer keeps these bytes. `log.trim(before)` stops at the applied offset only.
-
-With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards a damaged tail of the last segment that starts past the quorum offset (a write a crash cut short) and zeroes it; damage at or below it, or any damage without a quorum watch, fails the open with `Corrupt`. This is the same in V1 and V2. `truncate` refuses a head at or below the quorum offset with `BelowCommit`, and with an applied watch (`LogBuilder::commit_watch`) `trim` goes no further than the applied offset.
-
-## Hooks
-
-`LogBuilder::hooks` takes your `Hooks`: async methods, each a no-op by default.
+Applied isn't always durable: a state machine that keeps what it applies in memtables and flushes them later would lose those writes if the log trimmed their entries and the process then crashed. Make them durable in `Hooks::before_trim` (see [Hooks](#hooks)), which runs before every automatic trim. On an `Err` the trim is skipped, and the trimmer tries again at the next change:
 
 ```rust
 struct Flush(Rc<Db>);
 
 impl fanwal::Hooks for Flush {
-    /// Runs before the entries up to `offset` leave the log.
     async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
-        self.0.flush().await   // make what they did durable first
+        // Everything applied up to `offset` must survive a crash once the log lets go of it.
+        self.0.flush().await   // an Err keeps the segments
     }
 }
 
 let log = Log::builder("/data/wal").commit_watch(&applied).hooks(Flush(db)).open().await?;
 ```
+
+Log bytes are no stand-in for a flush: a write the state machine rejects (a failed version check, say) takes its whole value in the log and almost nothing in a memtable.
+
+With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards a damaged tail of the last segment that starts past the quorum offset (a write a crash cut short) and zeroes it; damage at or below it, or any damage without a quorum watch, fails the open with `Corrupt`. This is the same in V1 and V2. `truncate` refuses a head at or below the quorum offset with `BelowCommit`, and with an applied watch (`LogBuilder::commit_watch`) `trim` goes no further than the applied offset.
+
+## Hooks
+
+`LogBuilder::hooks` takes your `Hooks`: async methods, each a no-op by default. [A state machine that flushes lazily](#a-state-machine-that-flushes-lazily) shows one.
 
 - `before_trim(offset)` runs in the trimmer, beside the writer, before the sealed segments up to `offset` (at most the applied offset) go. An error skips that trim, is counted in `fanwal.trim.errors`, and the trimmer waits for the next seal or move of the applied offset.
 - The others run in order from one queue on the log's thread, never on the writer's path: `on_recover(Recovery)` first, then `on_seal(SealedSegment)`, `after_trim(first_offset)`, `on_disk_full()` when the next segment found no room, `on_write_error(cause)` for each failed write or sync the log recovers from (and each failed try to recover), and `on_failed(cause)` once when the log stops for good.

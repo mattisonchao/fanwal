@@ -1,7 +1,31 @@
 ---
 name: migrating
-description: Move code from fanwal 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5 or 0.6.
+description: Move code from fanwal 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6 or 0.7.
 ---
+
+# Migrating from 0.7 to 0.8
+
+## `LogBuilder::retain_size` is removed
+
+`retain_size` kept a number of applied log bytes after a segment before the automatic trimmer removed it. Log bytes don't measure what a state machine has made durable: a write it rejects (a failed version check, say) takes its whole value in the log and almost nothing in its memtable, so a trim after `retain_size` bytes could still lose an acknowledged write in a crash. Flush in `Hooks::before_trim` instead; an `Err` skips the trim:
+
+```rust
+struct Flush(Rc<Db>);
+
+impl fanwal::Hooks for Flush {
+    async fn before_trim(&self, offset: u64) -> std::io::Result<()> {
+        self.0.flush().await   // an Err keeps the segments
+    }
+}
+
+let log = Log::builder("/data/wal")
+    .commit_watch(&applied)
+    .hooks(Flush(db))          // was .retain_size(bytes)
+    .open()
+    .await?;
+```
+
+Without `retain_size` a sealed segment is trimmed as soon as its entries are all at or below the applied offset, as with the default of 0 in 0.7.
 
 # Migrating from 0.6 to 0.7
 
