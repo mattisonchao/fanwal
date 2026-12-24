@@ -84,8 +84,63 @@ fn parse_record(bytes: &[u8], v0: bool) -> v1::Step<'_> {
 ///
 /// [`next`](Cursor::next) returns one entry at a time and waits at the head.
 /// The cursor is also a [`Stream`](futures_core::Stream) of entries.
+///
+/// A cursor also keeps a cumulative ack and can [`rewind`](Cursor::rewind)
+/// to just after it: see [Replication](#replication).
+///
+/// # Replication
+///
+/// A replication leader keeps one cursor per follower, streams what
+/// [`next`](Cursor::next) returns to it, and passes each offset the
+/// follower made durable to [`ack`](Cursor::ack). The read position moves
+/// back in two cases:
+///
+/// - **The stream breaks** (a network error, or the follower restarts and
+///   loses what it hadn't made durable): [`rewind`](Cursor::rewind), and
+///   send again from the entry after the last ack.
+/// - **The follower installs a snapshot**, after `next` failed with
+///   [`Error::Trimmed`]: `ack(snapshot_offset)`, then `rewind`, and stream
+///   on from the entry after the snapshot.
+///
+/// ```no_run
+/// # async fn follower(log: fanwal::Log) -> Result<(), fanwal::Error> {
+/// # let send = |_: &[u8]| -> Result<(), ()> { Ok(()) };
+/// # let durable_on_follower = || -> Option<u64> { None };
+/// # let install_snapshot = || -> u64 { 0 };
+/// let mut cursor = log.cursor(log.first_offset())?;
+/// loop {
+///     if let Some(durable) = durable_on_follower() {
+///         cursor.ack(durable);
+///     }
+///     match cursor.next().await {
+///         Ok(Some(entry)) => {
+///             if send(&entry).is_err() {
+///                 // The stream broke: send again after the last ack.
+///                 cursor.rewind();
+///             }
+///         }
+///         Ok(None) => return Ok(()),
+///         Err(fanwal::Error::Trimmed { .. }) => {
+///             // The follower fell behind the trimmed log: a snapshot.
+///             let snapshot = install_snapshot();
+///             cursor.ack(snapshot);
+///             cursor.rewind();
+///         }
+///         Err(error) => return Err(error),
+///     }
+/// }
+/// # }
+/// ```
+///
+/// Acks never hold back trimming nor keep chunks in memory: trimming
+/// follows the [applied watch](crate::LogBuilder::commit_watch) alone, and a
+/// follower that falls behind it gets [`Error::Trimmed`].
 pub struct Cursor {
     shared: Rc<Shared>,
+    /// The offset the cursor was opened at: where a rewind goes before the
+    /// first ack.
+    start: u64,
+    acked: Option<u64>,
     next_offset: u64,
     place: Option<Place>,
     slot: Rc<CursorSlot<Pending>>,
@@ -127,6 +182,8 @@ impl Cursor {
     ) -> Cursor {
         Cursor {
             shared,
+            start: from,
+            acked: None,
             next_offset: from,
             place: None,
             slot,
@@ -143,6 +200,58 @@ impl Cursor {
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.next_offset
+    }
+
+    /// Acks every entry up to and including `offset`. Acks are cumulative
+    /// and only move forward: an ack at or below the last one does nothing.
+    ///
+    /// An ack is only a mark for [`rewind`](Cursor::rewind): it doesn't move
+    /// the read position, hold back trimming, or keep anything in memory.
+    /// It may be past what the cursor has read (the offset of a snapshot
+    /// the follower installed) or before the offset the cursor was opened
+    /// at (a follower that has less than the leader assumed): the next
+    /// rewind goes to just after it either way.
+    pub fn ack(&mut self, offset: u64) {
+        if self.acked.is_none_or(|acked| offset > acked) {
+            self.acked = Some(offset);
+        }
+    }
+
+    /// The last ack, `None` before the first.
+    #[must_use]
+    pub fn acked(&self) -> Option<u64> {
+        self.acked
+    }
+
+    /// Moves the read position to just after the last ack, or to the offset
+    /// the cursor was opened at if nothing was acked: that is the offset
+    /// the next [`next`](Cursor::next) returns. The cursor drops the chunk
+    /// and decoded record it holds, and any load it waits for, and finds
+    /// its place again from the log's index, so nothing it read before is
+    /// returned again from memory.
+    ///
+    /// `next` then behaves as on a new cursor
+    /// ([`Log::cursor`](crate::Log::cursor)) at that offset, except that
+    /// `next` returns the errors that opening would:
+    ///
+    /// - below the log's first offset, [`Error::Trimmed`];
+    /// - at the head, it waits for appends;
+    /// - past the head (an ack past the head, or a truncate that dropped
+    ///   acked entries), [`Error::OutOfRange`], until the head passes it.
+    ///
+    /// These errors leave the cursor where it is, so it can be acked and
+    /// rewound again. A rewind works the same on a cursor that already
+    /// returned an error, on one read as a [`Stream`](futures_core::Stream)
+    /// (between two polls), and on one whose refs
+    /// [`cursor_ttl`](crate::LogBuilder::cursor_ttl) released. During a
+    /// [`truncate`](crate::Log::truncate), `next` waits for it to finish, as
+    /// always, and then reads what is in the log after it.
+    pub fn rewind(&mut self) {
+        self.next_offset = self
+            .acked
+            .map_or(self.start, |acked| acked.saturating_add(1));
+        self.budget = 0;
+        self.forget_position();
     }
 
     /// The next entry, waiting at the head. `Ok(None)` once the log is

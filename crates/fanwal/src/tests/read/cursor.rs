@@ -6,7 +6,7 @@ use crate::testing::{
     CHUNK, WakeCount, append_all, builder, entry, fail, is_test_failure, read_all, shared,
     temp_dir, v1_builder,
 };
-use crate::{Log, LogBuilder};
+use crate::{IoMode, Log, LogBuilder};
 
 /// Payload sizes that put V1 record boundaries on and around chunk
 /// boundaries: a header that straddles the end of chunk 0, a header that
@@ -907,4 +907,325 @@ async fn a_v1_record_across_three_chunks_reads_back() {
     read_sizes(&log, &sizes, 0).await;
     shared(&log).cache.borrow_mut().clear();
     read_sizes(&log, &sizes, 0).await;
+}
+
+/// Reads `[from, to)` with `cursor`, checking each entry against `entry`.
+async fn read_on(cursor: &mut Cursor, from: u64, to: u64) {
+    for offset in from..to {
+        let read = cursor
+            .next()
+            .await
+            .expect("reading succeeds")
+            .expect("the log is open");
+        assert_eq!(read.offset(), offset, "entries come in offset order");
+        assert!(*read == *entry(offset), "entry {offset} has its bytes");
+    }
+}
+
+#[compio::test]
+async fn an_ack_only_moves_forward() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    let mut cursor = log.cursor(2).expect("a cursor inside the log");
+    assert_eq!(cursor.acked(), None, "nothing acked yet");
+    cursor.ack(5);
+    assert_eq!(cursor.acked(), Some(5), "the first ack");
+    cursor.ack(3);
+    assert_eq!(cursor.acked(), Some(5), "a lower ack does nothing");
+    cursor.ack(5);
+    assert_eq!(cursor.acked(), Some(5), "a repeated ack does nothing");
+    cursor.ack(7);
+    assert_eq!(cursor.acked(), Some(7), "a higher ack moves it");
+    assert_eq!(cursor.offset(), 2, "an ack doesn't move the read position");
+    read_on(&mut cursor, 2, 10).await;
+}
+
+#[compio::test]
+async fn a_rewind_before_any_ack_goes_back_to_where_the_cursor_started() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..300).await;
+    let mut cursor = log.cursor(3).expect("a cursor inside the log");
+    read_on(&mut cursor, 3, 250).await;
+    cursor.rewind();
+    assert_eq!(cursor.offset(), 3, "back at the start");
+    read_on(&mut cursor, 3, 300).await;
+}
+
+#[compio::test]
+async fn an_ack_below_the_start_rewinds_below_it() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    let mut cursor = log.cursor(10).expect("a cursor inside the log");
+    read_on(&mut cursor, 10, 15).await;
+    cursor.ack(4);
+    cursor.rewind();
+    assert_eq!(cursor.offset(), 5, "just after the ack");
+    read_on(&mut cursor, 5, 20).await;
+}
+
+/// Reads ahead, acks behind and rewinds, a few times, from the cache and
+/// from disk.
+async fn rewinds_read_back(builder: LogBuilder) {
+    let log = builder.open().await.expect("opens");
+    append_all(&log, 0..1000).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 600).await;
+    cursor.ack(99);
+    cursor.rewind();
+    assert_eq!(cursor.offset(), 100, "just after the ack");
+    read_on(&mut cursor, 100, 700).await;
+    cursor.ack(449);
+    shared(&log).cache.borrow_mut().clear();
+    cursor.rewind();
+    read_on(&mut cursor, 450, 1000).await;
+    cursor.rewind();
+    read_on(&mut cursor, 450, 460).await;
+    assert_eq!(cursor.acked(), Some(449), "a rewind keeps the ack");
+}
+
+#[compio::test]
+async fn a_rewind_goes_to_just_after_the_last_ack() {
+    let dir = temp_dir();
+    rewinds_read_back(builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_v1_rewind_goes_to_just_after_the_last_ack() {
+    let dir = temp_dir();
+    rewinds_read_back(v1_builder(dir.path())).await;
+}
+
+#[compio::test]
+async fn a_rewind_reads_back_with_buffered_io() {
+    let dir = temp_dir();
+    rewinds_read_back(builder(dir.path()).io_mode(IoMode::Buffered)).await;
+    let dir = temp_dir();
+    rewinds_read_back(v1_builder(dir.path()).io_mode(IoMode::Buffered)).await;
+}
+
+#[compio::test]
+async fn a_rewind_reads_back_with_direct_io_where_there_is_some() {
+    let dir = temp_dir();
+    let Ok(probe) = builder(dir.path()).io_mode(IoMode::Direct).open().await else {
+        // This file system has no direct I/O.
+        return;
+    };
+    probe.close().await.expect("closes");
+    rewinds_read_back(builder(dir.path()).io_mode(IoMode::Direct)).await;
+}
+
+#[compio::test]
+async fn a_rewind_drops_the_cursors_refs() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..20).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 5).await;
+    assert!(cursor.slot.chunk().is_some(), "reading holds a chunk");
+    cursor.rewind();
+    assert!(cursor.slot.chunk().is_none(), "a rewind drops the chunk");
+    assert!(cursor.slot.pending().is_none(), "and the decoded record");
+    assert!(cursor.place.is_none(), "and where it was");
+    read_on(&mut cursor, 0, 20).await;
+}
+
+#[compio::test]
+async fn a_rewind_while_a_chunk_loads_reads_on() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..400).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 300).await;
+    cursor.ack(9);
+    cursor.slot.release();
+    shared(&log).cache.borrow_mut().clear();
+    let (waker, _wakes) = WakeCount::waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        cursor.poll_entry(&mut cx).is_pending(),
+        "the chunk is loaded from disk"
+    );
+    assert!(cursor.waiting.is_some(), "the cursor waits for a load");
+    cursor.rewind();
+    assert!(
+        cursor.waiting.is_none(),
+        "a rewind drops the load it waited for"
+    );
+    read_on(&mut cursor, 10, 400).await;
+}
+
+#[compio::test]
+async fn a_rewind_after_the_refs_were_released_reads_on() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..100).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 50).await;
+    cursor.ack(19);
+    // What the cache does to a cursor idle past its TTL.
+    cursor.slot.release();
+    cursor.rewind();
+    read_on(&mut cursor, 20, 100).await;
+}
+
+#[compio::test]
+async fn a_rewind_into_a_trimmed_range_is_trimmed_until_acked_past_it() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..1000).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 100).await;
+    cursor.ack(49);
+    log.trim(600).await.expect("trims");
+    let first = log.first_offset();
+    assert!(first > 50, "the acked entries' segment is gone");
+    cursor.rewind();
+    assert!(
+        matches!(cursor.next().await, Err(Error::Trimmed { first: got }) if got == first),
+        "the entry after the ack was trimmed"
+    );
+    assert!(
+        matches!(cursor.next().await, Err(Error::Trimmed { .. })),
+        "and stays so"
+    );
+    // A snapshot up to the first offset is installed.
+    cursor.ack(first - 1);
+    cursor.rewind();
+    read_on(&mut cursor, first, 1000).await;
+}
+
+#[compio::test]
+async fn an_ack_past_the_read_position_skips_ahead_on_rewind() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..500).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 10).await;
+    cursor.ack(299);
+    assert_eq!(cursor.offset(), 10, "the ack alone doesn't move it");
+    cursor.rewind();
+    read_on(&mut cursor, 300, 500).await;
+}
+
+#[compio::test]
+async fn a_rewind_to_the_head_waits_and_past_it_is_out_of_range() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let (waker, _wakes) = WakeCount::waker();
+    let mut cx = Context::from_waker(&waker);
+
+    cursor.ack(9);
+    cursor.rewind();
+    assert!(
+        cursor.poll_entry(&mut cx).is_pending(),
+        "at the head it waits, like a new cursor there"
+    );
+    cursor.ack(14);
+    cursor.rewind();
+    assert!(
+        matches!(cursor.next().await, Err(Error::OutOfRange { head: 10 })),
+        "past the head, where opening a cursor fails too"
+    );
+    assert!(
+        matches!(log.cursor(15), Err(Error::OutOfRange { head: 10 })),
+        "the same error as opening there"
+    );
+    append_all(&log, 10..20).await;
+    read_on(&mut cursor, 15, 20).await;
+}
+
+#[compio::test]
+async fn an_ack_at_the_last_offset_rewinds_past_the_head() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    cursor.ack(u64::MAX);
+    cursor.rewind();
+    assert_eq!(cursor.offset(), u64::MAX, "no overflow");
+    assert!(
+        matches!(cursor.next().await, Err(Error::OutOfRange { head: 3 })),
+        "out of range"
+    );
+}
+
+#[compio::test]
+async fn a_rewind_after_a_truncate_reads_the_new_entries() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 40).await;
+    cursor.ack(9);
+    log.truncate(20).await.expect("truncates");
+    for offset in 20..40 {
+        let appended = log.append(format!("new {offset}").as_bytes());
+        assert_eq!(appended.await.expect("appends").offset, offset, "in order");
+    }
+    cursor.rewind();
+    read_on(&mut cursor, 10, 20).await;
+    for offset in 20..40 {
+        let read = cursor.next().await.expect("reads").expect("an entry");
+        assert_eq!(
+            &*read,
+            format!("new {offset}").as_bytes(),
+            "the entry written after the truncate, not the one before"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_truncate_below_the_ack_puts_the_rewind_out_of_range() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    read_on(&mut cursor, 0, 35).await;
+    cursor.ack(29);
+    log.truncate(20).await.expect("truncates");
+    cursor.rewind();
+    assert_eq!(cursor.acked(), Some(29), "a truncate doesn't move the ack");
+    assert!(
+        matches!(cursor.next().await, Err(Error::OutOfRange { head: 20 })),
+        "the acked entries are gone"
+    );
+    for offset in 20..40 {
+        let appended = log.append(format!("new {offset}").as_bytes());
+        assert_eq!(appended.await.expect("appends").offset, offset, "in order");
+    }
+    let read = cursor.next().await.expect("reads").expect("an entry");
+    assert_eq!(
+        (read.offset(), &*read),
+        (30, &b"new 30"[..]),
+        "it reads on once the head passes it"
+    );
+}
+
+#[compio::test]
+async fn a_rewound_stream_reads_again() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..50).await;
+    let mut cursor = log.cursor(0).expect("a cursor at the start");
+    let poll = async |cursor: &mut Cursor| {
+        poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *cursor), cx))
+            .await
+            .expect("a stream item")
+            .expect("reading succeeds")
+    };
+    for offset in 0..30 {
+        assert_eq!(poll(&mut cursor).await.offset(), offset, "in order");
+    }
+    cursor.ack(19);
+    cursor.rewind();
+    for offset in 20..50 {
+        let read = poll(&mut cursor).await;
+        assert_eq!(read.offset(), offset, "again from after the ack");
+        assert!(*read == *entry(offset), "entry {offset} has its bytes");
+    }
 }
