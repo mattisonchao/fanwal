@@ -181,11 +181,13 @@ jobs:
           FIRST: ${{ matrix.first }}
           COUNT: ${{ matrix.count }}
           COMPIO_SIM_JOBS: "0"
-          COMPIO_SIM_REPORT: sim-report
+          # Absolute: nextest runs each test in its crate's directory.
+          COMPIO_SIM_REPORT: ${{ github.workspace }}/sim-report
       - uses: actions/upload-artifact@v7
         with:
           name: sim-report-${{ matrix.first }}
           path: sim-report
+          if-no-files-found: error
           retention-days: 3
 
   sim-seeds:
