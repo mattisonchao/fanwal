@@ -258,6 +258,10 @@ async fn the_trimmer_of_a_dropped_log_stops() {
     drop(log);
     until("the log's state is gone", || weak.upgrade().is_none()).await;
     assert!(applied.hold().is_some(), "and the watch is free");
+    until("the trimmer's wait comes off with it", || {
+        applied.waiting() == 0
+    })
+    .await;
 }
 
 #[compio::test]
@@ -336,7 +340,7 @@ async fn a_trimmer_woken_as_the_log_closes_stops_after_a_failed_hook() {
     let wake = shared.trimmer_wake.clone();
     let trimmer = compio::runtime::spawn(run(
         std::rc::Rc::downgrade(&shared),
-        applied.clone(),
+        applied.subscribe(),
         wake.clone(),
     ));
     settle().await;
@@ -349,4 +353,54 @@ async fn a_trimmer_woken_as_the_log_closes_stops_after_a_failed_hook() {
     let stopped = compio::time::timeout(Duration::from_secs(5), trimmer).await;
     assert!(stopped.is_ok(), "the trimmer stopped");
     assert_eq!(bases(&log), all, "and trimmed nothing");
+}
+
+#[compio::test]
+async fn the_application_subscribes_to_the_applied_watch_beside_the_trimmer() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let dir = temp_dir();
+    let (log, applied) = watched(dir.path()).await;
+    roll(&log).await;
+    roll(&log).await;
+    let all = bases(&log);
+    settle().await;
+    assert_eq!(applied.waiting(), 1, "the trimmer waits");
+    // Waiters below, at and past the trimmer's target.
+    let targets = [all[1] - 2, all[1] - 1, all[2] + 5];
+    let done: Rc<Vec<Cell<bool>>> = Rc::new(targets.iter().map(|_| Cell::new(false)).collect());
+    let tasks: Vec<_> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, &target)| {
+            let mut subscription = applied.subscribe();
+            let done = done.clone();
+            compio::runtime::spawn(async move {
+                subscription.wait(target).await;
+                done[i].set(true);
+            })
+        })
+        .collect();
+    settle().await;
+    assert_eq!(applied.waiting(), 4, "the trimmer and three more");
+    applied.set(all[1] - 1);
+    until("the first segment goes", || bases(&log) == all[1..]).await;
+    until("the two reached waiters resolve", || {
+        done[0].get() && done[1].get()
+    })
+    .await;
+    assert!(!done[2].get(), "the one past it still waits");
+    applied.set(all[2] + 5);
+    until("the second segment goes", || bases(&log) == all[2..]).await;
+    for task in tasks {
+        task.await.expect("each waiter resolves");
+    }
+    log.close().await.expect("closes");
+    assert_eq!(
+        applied.waiting(),
+        0,
+        "closed: the trimmer's wait is off too"
+    );
+    assert_eq!(applied.subscriptions(), 0, "and its subscription is gone");
 }

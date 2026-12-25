@@ -29,5 +29,5 @@ pub use permits::Permits;
 pub use recovery::Recovery;
 pub use remove::remove;
 pub(crate) use remove::remove_leftovers;
-pub use watch::CommitWatch;
 pub(crate) use watch::Watches;
+pub use watch::{CommitSubscription, CommitWatch};

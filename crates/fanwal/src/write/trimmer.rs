@@ -3,7 +3,7 @@ use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::task::Poll;
 
-use crate::log::CommitWatch;
+use crate::log::{CommitSubscription, CommitWatch};
 use crate::state::{Command, Shared, Signal, State, Status};
 
 /// Starts the log's trimmer: one task for the log's life, which trims the
@@ -11,7 +11,7 @@ use crate::state::{Command, Shared, Signal, State, Status};
 pub(crate) fn start(shared: &Rc<Shared>, applied: CommitWatch) {
     let task = compio::runtime::spawn(run(
         Rc::downgrade(shared),
-        applied,
+        applied.subscribe(),
         shared.trimmer_wake.clone(),
     ));
     *shared.trimmer.borrow_mut() = Some(task);
@@ -51,7 +51,7 @@ fn trimmable_last(state: &State, applied: u64) -> Option<u64> {
 /// failed `before_trim` skips the trim until the next change. A seal, a
 /// truncate, a trim or the log closing wakes it to look again. It holds
 /// the log only between awaits, and stops when the log closes or is gone.
-async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
+async fn run(log: Weak<Shared>, mut applied: CommitSubscription, wake: Rc<Signal>) {
     loop {
         let seen = wake.generation();
         let target = {
@@ -68,7 +68,7 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
             wake.changed(seen).await;
             continue;
         };
-        if !first_of(applied.reached(last), wake.changed(seen)).await {
+        if !first_of(applied.wait(last), wake.changed(seen)).await {
             continue;
         }
         let (upto, hooks) = {
@@ -96,7 +96,7 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
             }
             // No spinning: the next seal or move of the applied offset.
             let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
-            first_of(applied.reached(past), wake.changed(seen)).await;
+            first_of(applied.wait(past), wake.changed(seen)).await;
             continue;
         }
         let seen = {
@@ -133,7 +133,7 @@ async fn run(log: Weak<Shared>, applied: CommitWatch, wake: Rc<Signal>) {
             // The trim removed nothing (a file that can't be removed): it
             // tries again once something changes, never in a loop.
             let past = applied.get().map_or(0, |applied| applied.saturating_add(1));
-            first_of(applied.reached(past), wake.changed(seen)).await;
+            first_of(applied.wait(past), wake.changed(seen)).await;
         }
     }
 }

@@ -1,8 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::future::poll_fn;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 use crate::error::Error;
 use crate::log::Options;
@@ -14,8 +15,11 @@ use crate::log::recover::Barrier;
 ///
 /// A watch lives on the log's thread (`!Send`); clones share one offset.
 /// It only moves forward: [`set`](CommitWatch::set) ignores an offset at or
-/// below the one it holds. Setting it costs a comparison, plus a wake-up
-/// only when the log waits for the offset to reach a point it now reaches.
+/// below the one it holds. To wait for it to reach an offset, take a
+/// [`CommitSubscription`] with [`subscribe`](CommitWatch::subscribe): any
+/// number of them, beside the log's own trimmer. Setting the watch costs a
+/// comparison with the lowest offset a subscription waits for, plus waking
+/// the subscriptions it reaches.
 ///
 /// A watch belongs to one log at a time: opening a second log with a watch
 /// an open log holds fails with
@@ -51,11 +55,101 @@ pub struct CommitWatch {
 #[derive(Default)]
 struct Inner {
     offset: Cell<Option<u64>>,
-    /// The offset the one waiter waits for the watch to reach.
-    target: Cell<Option<u64>>,
-    waker: RefCell<Option<Waker>>,
+    /// At or below the lowest target a subscription waits for; `None`
+    /// when none waits. A `set` below it wakes nobody.
+    lowest: Cell<Option<u64>>,
+    /// The subscriptions waiting now.
+    waiting: Cell<usize>,
+    /// One slot per subscription, made when it subscribes and reused by
+    /// each of its waits.
+    slots: RefCell<Slots>,
     /// An open log holds the watch.
     held: Cell<bool>,
+}
+
+#[derive(Default)]
+struct Slots {
+    slots: Vec<Slot>,
+    /// Slots of dropped subscriptions, for the next ones.
+    free: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Slot {
+    /// The offset the subscription waits for, while it waits.
+    target: Option<u64>,
+    waker: Option<Waker>,
+}
+
+impl Inner {
+    fn reached(&self, target: u64) -> bool {
+        self.offset.get().is_some_and(|offset| offset >= target)
+    }
+
+    /// Wakes the waiting subscriptions whose target is at or below
+    /// `offset`, and finds the lowest target left.
+    fn wake_reached(&self, offset: u64) {
+        let mut lowest = None;
+        let count = self.slots.borrow().slots.len();
+        for index in 0..count {
+            let waker = {
+                let mut slots = self.slots.borrow_mut();
+                let slot = &mut slots.slots[index];
+                match slot.target {
+                    Some(target) if target <= offset => {
+                        slot.target = None;
+                        self.waiting.set(self.waiting.get() - 1);
+                        slot.waker.take()
+                    }
+                    Some(target) => {
+                        lowest = Some(lowest.map_or(target, |low: u64| low.min(target)));
+                        None
+                    }
+                    None => None,
+                }
+            };
+            // No borrow held: a waker may come back to the watch.
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        self.lowest.set(lowest);
+    }
+
+    /// Makes the slot at `index` wait for `target` with `waker`.
+    fn wait_in(&self, index: usize, target: u64, waker: &Waker) {
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots.slots[index];
+        if slot.target.is_none() {
+            self.waiting.set(self.waiting.get() + 1);
+        }
+        slot.target = Some(target);
+        match &mut slot.waker {
+            Some(known) => {
+                if !known.will_wake(waker) {
+                    known.clone_from(waker);
+                }
+            }
+            empty => *empty = Some(waker.clone()),
+        }
+        if self.lowest.get().is_none_or(|lowest| target < lowest) {
+            self.lowest.set(Some(target));
+        }
+    }
+
+    /// Stops the slot at `index` waiting. `lowest` may stay below what
+    /// is left: the next `set` that reaches it puts it right.
+    fn stop_waiting(&self, index: usize) {
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots.slots[index];
+        slot.waker = None;
+        if slot.target.take().is_some() {
+            self.waiting.set(self.waiting.get() - 1);
+            if self.waiting.get() == 0 {
+                self.lowest.set(None);
+            }
+        }
+    }
 }
 
 impl CommitWatch {
@@ -68,19 +162,15 @@ impl CommitWatch {
     }
 
     /// Moves the watch to `offset`; an offset at or below the one it holds
-    /// is ignored.
+    /// is ignored. Wakes the subscriptions waiting for `offset` or below.
     pub fn set(&self, offset: u64) {
         let inner = &self.inner;
         if inner.offset.get().is_some_and(|old| offset <= old) {
             return;
         }
         inner.offset.set(Some(offset));
-        if inner.target.get().is_some_and(|target| offset >= target) {
-            inner.target.set(None);
-            let waker = inner.waker.borrow_mut().take();
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+        if inner.lowest.get().is_some_and(|lowest| offset >= lowest) {
+            inner.wake_reached(offset);
         }
     }
 
@@ -90,6 +180,38 @@ impl CommitWatch {
         self.inner.offset.get()
     }
 
+    /// A subscription to the watch: it reads the offset and waits for it,
+    /// but can't set it. Its one waiting slot is made here, so its waits
+    /// allocate nothing.
+    #[must_use]
+    pub fn subscribe(&self) -> CommitSubscription {
+        let mut slots = self.inner.slots.borrow_mut();
+        let index = match slots.free.pop() {
+            Some(index) => index,
+            None => {
+                slots.slots.push(Slot::default());
+                slots.slots.len() - 1
+            }
+        };
+        CommitSubscription {
+            inner: self.inner.clone(),
+            index,
+        }
+    }
+
+    /// The subscriptions waiting now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.inner.waiting.get()
+    }
+
+    /// The subscriptions alive.
+    #[cfg(test)]
+    pub(crate) fn subscriptions(&self) -> usize {
+        let slots = self.inner.slots.borrow();
+        slots.slots.len() - slots.free.len()
+    }
+
     /// Takes the watch for a log: `None` when an open log holds it already.
     pub(crate) fn hold(&self) -> Option<HeldWatch> {
         if self.inner.held.replace(true) {
@@ -97,27 +219,115 @@ impl CommitWatch {
         }
         Some(HeldWatch(self.clone()))
     }
+}
 
-    /// Waits until the watch is at `target` or past it. One waiter at a
-    /// time: a later call replaces an earlier one's waker.
-    pub(crate) async fn reached(&self, target: u64) {
-        poll_fn(|cx| {
-            let inner = &self.inner;
-            if inner.offset.get().is_some_and(|offset| offset >= target) {
-                inner.target.set(None);
-                return Poll::Ready(());
+/// Reads a [`CommitWatch`]'s offset and waits for it; can't set it.
+///
+/// Made by [`CommitWatch::subscribe`]. Any number of subscriptions may
+/// wait at once, at any offsets; one subscription waits for one offset at
+/// a time. Like the watch it is `!Send`: use it on the watch's thread.
+/// Dropping it forgets it.
+///
+/// An applier that follows the quorum watch, applying each offset once:
+///
+/// ```no_run
+/// # async fn example(quorum: fanwal::CommitWatch) {
+/// let mut committed = quorum.subscribe();
+/// let mut next = 0;
+/// loop {
+///     committed.wait(next).await;
+///     let upto = committed.get().expect("reached, so set");
+///     for offset in next..=upto {
+///         // Apply the entry at `offset`.
+/// #       let _ = offset;
+///     }
+///     next = upto + 1;
+/// }
+/// # }
+/// ```
+pub struct CommitSubscription {
+    inner: Rc<Inner>,
+    /// Its slot in the watch.
+    index: usize,
+}
+
+impl CommitSubscription {
+    /// The offset the watch holds; `None` when nothing is committed yet.
+    #[must_use]
+    pub fn get(&self) -> Option<u64> {
+        self.inner.offset.get()
+    }
+
+    /// Waits until the watch is at `offset` or past it.
+    ///
+    /// It looks at the offset first, so it resolves at once when the watch
+    /// is already there, however long ago it got there. While the watch is
+    /// `None` nothing is reached, so it waits, for offset 0 too.
+    ///
+    /// The future is cancellation-safe: dropping it, in a `select!` say,
+    /// stops the wait. It allocates nothing: it waits in the slot the
+    /// subscription got from [`CommitWatch::subscribe`]. The subscription
+    /// holds the watch, so if every [`CommitWatch`] clone is dropped,
+    /// nobody can set it any more and the wait stays pending.
+    pub fn wait(&mut self, offset: u64) -> impl Future<Output = ()> + use<'_> {
+        Wait {
+            subscription: self,
+            target: offset,
+            waiting: false,
+        }
+    }
+}
+
+impl Drop for CommitSubscription {
+    fn drop(&mut self) {
+        let mut slots = self.inner.slots.borrow_mut();
+        slots.slots[self.index] = Slot::default();
+        slots.free.push(self.index);
+    }
+}
+
+impl fmt::Debug for CommitSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CommitSubscription")
+            .field(&self.inner.offset.get())
+            .finish()
+    }
+}
+
+/// The future of [`CommitSubscription::wait`].
+struct Wait<'a> {
+    subscription: &'a mut CommitSubscription,
+    target: u64,
+    /// Its slot waits for `target`.
+    waiting: bool,
+}
+
+impl Future for Wait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let wait = self.get_mut();
+        let inner = &wait.subscription.inner;
+        if inner.reached(wait.target) {
+            if wait.waiting {
+                inner.stop_waiting(wait.subscription.index);
+                wait.waiting = false;
             }
-            inner.target.set(Some(target));
-            let mut waker = inner.waker.borrow_mut();
-            if !waker
-                .as_ref()
-                .is_some_and(|known| known.will_wake(cx.waker()))
-            {
-                *waker = Some(cx.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await;
+            return Poll::Ready(());
+        }
+        inner.wait_in(wait.subscription.index, wait.target, cx.waker());
+        wait.waiting = true;
+        Poll::Pending
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.subscription
+                .inner
+                .stop_waiting(self.subscription.index);
+        }
     }
 }
 
@@ -141,10 +351,8 @@ impl HeldWatch {
 
 impl Drop for HeldWatch {
     fn drop(&mut self) {
-        let inner = &self.0.inner;
-        inner.held.set(false);
-        inner.target.set(None);
-        inner.waker.borrow_mut().take();
+        // The trimmer's wait goes with its task, not with the hold.
+        self.0.inner.held.set(false);
     }
 }
 
