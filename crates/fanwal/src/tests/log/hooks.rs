@@ -325,3 +325,58 @@ async fn the_queue_runs_each_kind_of_event_and_stops_without_hooks() {
     HookQueue::run(queue).await;
     assert_eq!(hooks.seen().len(), 2, "nothing more ran");
 }
+
+/// A reset seals none of the segments it removes and runs no trim hook;
+/// the trimmer goes on with the new log's segments, against the applied
+/// offset as it stands.
+#[compio::test]
+async fn a_reset_runs_no_hook_and_the_trimmer_goes_on() {
+    let dir = temp_dir();
+    let hooks = Recorder::default();
+    let applied = CommitWatch::new(None);
+    let log = builder(dir.path())
+        .commit_watch(&applied)
+        .hooks(hooks.clone())
+        .open()
+        .await
+        .expect("opens");
+    roll(&log).await;
+    roll(&log).await;
+    let all = bases(&log);
+    // Not even the first segment is all applied.
+    applied.set(all[1] - 2);
+    compio::time::sleep(Duration::from_millis(20)).await;
+    let before = hooks.seen();
+    log.reset(50_000, 0)
+        .await
+        .expect("resets past the applied offset");
+    assert_eq!(bases(&log), [50_000], "one new segment");
+    roll(&log).await;
+    compio::time::sleep(Duration::from_millis(20)).await;
+    let seen = hooks.seen();
+    assert!(
+        matches!(
+            seen[before.len()..],
+            [Seen::Seal(SealedSegment { first_offset: 50_000, last_offset, .. })]
+                if last_offset == bases(&log)[1] - 1
+        ),
+        "only the new log's seal: no seal, trim or other hook for the reset"
+    );
+    assert_eq!(bases(&log).len(), 2, "not applied: nothing trimmed");
+    applied.set(u64::MAX - 1);
+    until("the new log's sealed segment goes", || {
+        bases(&log).len() == 1
+    })
+    .await;
+
+    // A reset below the applied offset: the new log's segments count as
+    // applied once sealed.
+    log.reset(0, 0)
+        .await
+        .expect("resets below the applied offset");
+    assert_eq!(bases(&log), [0], "one new segment");
+    roll(&log).await;
+    until("sealed and trimmed at once", || bases(&log).len() == 1).await;
+    assert!(log.first_offset() > 0, "trimmed");
+    log.close().await.expect("closes");
+}

@@ -147,7 +147,7 @@ pub(crate) const TRIM_ERRORS: Def = Def {
 pub(crate) const TRUNCATES: Def = Def {
     name: "fanwal.truncates",
     unit: "{truncate}",
-    description: "Truncates that succeeded",
+    description: "Truncates and resets that succeeded",
 };
 pub(crate) const WRITE_RECOVERIES: Def = Def {
     name: "fanwal.write.recoveries",

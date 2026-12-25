@@ -1182,6 +1182,7 @@ async fn a_writer_panic_stops_the_log_with_its_cause() {
         state.rewinds += 1;
         state.commands.push_back(Command::Truncate {
             head: 1,
+            reset: None,
             reply: queued.clone(),
         });
     }
@@ -1445,4 +1446,65 @@ async fn an_index_taken_back_is_removed() {
     writer.take_back_index(&shared).await;
     assert!(!index.exists(), "the segment being written has no index");
     assert!(writer.index_write.is_none(), "the write was awaited");
+}
+
+/// A reset while a V2 log keeps spares and has its next file made ready:
+/// the new segment takes a spare unless its log number matches the new
+/// base's (that one is removed), the file made ready serves the next
+/// roll-over, and the new log reads back after reopening. A V1 log made
+/// ready a new file, which serves it too.
+#[compio::test]
+async fn a_reset_keeps_spares_and_the_next_file_sensibly() {
+    for v1 in [false, true] {
+        let dir = temp_dir();
+        let open = || {
+            if v1 {
+                v1_builder(dir.path())
+            } else {
+                builder(dir.path()).recycle_segments(3)
+            }
+        };
+        let log = open().open().await.expect("opens");
+        let mut next = roll_over(&log, 0).await;
+        next = roll_over(&log, next).await;
+        next = roll_over(&log, next).await;
+        let all = bases(&log);
+        log.trim(all[2]).await.expect("trims");
+        fill_to_half(&log, next).await;
+        let spares = shared(&log).state.borrow().spares.clone();
+        assert!(
+            shared(&log).state.borrow().next_file,
+            "v1 {v1}: the next file is ready"
+        );
+        // A base whose log number is a spare's left.
+        let offset = if v1 {
+            90_000
+        } else {
+            assert_eq!(spares.len(), 1, "one spare left, one made ready");
+            spares[0] + (1 << 32)
+        };
+        log.reset(offset, 1).await.expect("resets");
+        assert_eq!(bases(&log), [offset], "one new segment");
+        let names = file_names(dir.path());
+        for spare in &spares {
+            assert!(
+                !names.contains(&format!("free-{spare:020}.seg")),
+                "the spare with the new base's log number went: {names:?}"
+            );
+        }
+        let no_spare = shared(&log).state.borrow().spares.is_empty();
+        assert!(no_spare, "v1 {v1}: no spare kept");
+        assert!(
+            shared(&log).state.borrow().next_file,
+            "v1 {v1}: the next file is still ready"
+        );
+        let mut next = roll_over(&log, offset).await;
+        next = roll_over(&log, next).await;
+        read_all(&log, offset, next).await;
+        log.close().await.expect("closes");
+        let log = open().open().await.expect("reopens");
+        assert_eq!((log.first_offset(), log.head()), (offset, next), "kept");
+        read_all(&log, offset, next).await;
+        log.close().await.expect("closes");
+    }
 }

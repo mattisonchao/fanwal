@@ -1,11 +1,12 @@
 use super::*;
 use std::future::Future;
+use std::path::Path;
 use std::pin::pin;
 use std::task::Context;
 
 use crate::testing::{
-    WakeCount, append_all, builder, entry, fail, is_test_failure, read_all, shared, temp_dir,
-    v1_builder,
+    WakeCount, append_all, builder, entry, fail, file_names, is_test_failure, read_all, shared,
+    temp_dir, v1_builder,
 };
 
 #[compio::test]
@@ -445,4 +446,289 @@ async fn v2_a_truncate_refuses_stale_offsets() {
 #[compio::test]
 async fn v1_a_truncate_refuses_stale_offsets() {
     a_truncate_refuses_stale_offsets(v1_builder).await;
+}
+
+/// The first entry `log` holds from `offset` on, read with a new cursor.
+async fn first_entry(log: &Log, offset: u64) -> crate::Entry {
+    log.cursor(offset)
+        .expect("a cursor at the offset")
+        .next()
+        .await
+        .expect("reads")
+        .expect("the log is open")
+}
+
+/// Resets a log of `format` holding several segments to `offset`, appends
+/// and reads, through a handle cloned before the reset, then reopens it.
+async fn a_reset_empties_the_log_at_any_offset(make: fn(&Path) -> LogBuilder, format: Format) {
+    const CRC: u32 = 0xDEAD_BEEF;
+    // Below the first offset, inside the log, at its head, past it.
+    for offset in [0, 2000, 3000, 9000] {
+        let dir = temp_dir();
+        let log = make(dir.path()).open().await.expect("opens");
+        let other = log.clone();
+        append_all(&log, 0..3000).await;
+        log.trim(1500).await.expect("trims");
+        let first = log.first_offset();
+        assert!((1..2000).contains(&first), "a segment was trimmed: {first}");
+        log.reset(offset, CRC).await.expect("resets");
+        assert_eq!(
+            (other.first_offset(), other.head()),
+            (offset, offset),
+            "to {offset}: an empty log there, seen by every handle"
+        );
+        assert_eq!(other.next_offset(), offset, "the next append goes there");
+        let segments: Vec<u64> = shared(&log)
+            .state
+            .borrow()
+            .segments
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(segments, [offset], "to {offset}: one new segment");
+        assert!(
+            matches!(other.cursor(offset + 1), Err(Error::OutOfRange { head }) if head == offset),
+            "nothing past it"
+        );
+        let appended = other.append(offset, &entry(offset)).await.expect("appends");
+        assert_eq!(appended.offset, offset, "the next entry gets the offset");
+        let expected = (format == Format::V1).then_some(CRC);
+        assert_eq!(
+            appended.previous_checksum, expected,
+            "chained from the seed"
+        );
+        append_all(&other, offset + 1..offset + 400).await;
+        read_all(&log, offset, offset + 400).await;
+        let read = first_entry(&log, offset).await;
+        assert_eq!(read.meta(), appended, "read as appended");
+        other.close().await.expect("closes");
+
+        let log = make(dir.path()).open().await.expect("reopens");
+        assert_eq!(
+            (log.first_offset(), log.head()),
+            (offset, offset + 400),
+            "to {offset}: the new log, whole"
+        );
+        read_all(&log, offset, offset + 400).await;
+        assert_eq!(
+            first_entry(&log, offset).await.meta().previous_checksum,
+            expected,
+            "the chain from the seed is on disk"
+        );
+        log.close().await.expect("closes");
+        assert!(
+            file_names(dir.path())
+                .iter()
+                .all(|name| !name.starts_with("reset-")),
+            "no temporary file is left"
+        );
+    }
+}
+
+#[compio::test]
+async fn v2_a_reset_empties_the_log_at_any_offset() {
+    a_reset_empties_the_log_at_any_offset(builder, Format::V2).await;
+}
+
+#[compio::test]
+async fn v1_a_reset_empties_the_log_at_any_offset() {
+    a_reset_empties_the_log_at_any_offset(v1_builder, Format::V1).await;
+}
+
+/// A reset of a log that holds no entry, at its head and elsewhere, and a
+/// reset to the head of a log that holds entries.
+async fn a_reset_of_an_empty_log_or_to_the_head(make: fn(&Path) -> LogBuilder, format: Format) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    for (offset, crc) in [(0, 7), (0, 8), (50, 9), (20, 10)] {
+        log.reset(offset, crc).await.expect("resets");
+        assert_eq!((log.first_offset(), log.head()), (offset, offset), "empty");
+        assert_eq!(log.next_offset(), offset, "the next append goes there");
+    }
+    let appended = log.append(20, &entry(20)).await.expect("appends");
+    assert_eq!(appended.offset, 20, "at the last reset's offset");
+    let expected = (format == Format::V1).then_some(10);
+    assert_eq!(appended.previous_checksum, expected, "the last seed counts");
+    append_all(&log, 21..40).await;
+    log.reset(40, 11).await.expect("resets to the head");
+    assert_eq!((log.first_offset(), log.head()), (40, 40), "emptied");
+    assert!(
+        matches!(log.cursor(39), Err(Error::Trimmed { first: 40 })),
+        "the old entries are gone"
+    );
+    let appended = log.append(40, &entry(40)).await.expect("appends");
+    assert_eq!(appended.offset, 40, "at the head");
+    let expected = (format == Format::V1).then_some(11);
+    assert_eq!(
+        appended.previous_checksum, expected,
+        "chained from the seed"
+    );
+    log.close().await.expect("closes");
+    let log = make(dir.path()).open().await.expect("reopens");
+    assert_eq!((log.first_offset(), log.head()), (40, 41), "the new log");
+    read_all(&log, 40, 41).await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn v2_a_reset_of_an_empty_log_or_to_the_head() {
+    a_reset_of_an_empty_log_or_to_the_head(builder, Format::V2).await;
+}
+
+#[compio::test]
+async fn v1_a_reset_of_an_empty_log_or_to_the_head() {
+    a_reset_of_an_empty_log_or_to_the_head(v1_builder, Format::V1).await;
+}
+
+/// A V1 log reopened empty after a reset chains from 0, unless
+/// `initial_crc` seeds it again.
+#[compio::test]
+async fn a_v1_log_reopened_empty_after_a_reset_takes_its_initial_crc() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..30).await;
+    log.reset(100, 0xABCD).await.expect("resets");
+    log.close().await.expect("closes");
+    let log = v1_builder(dir.path())
+        .initial_crc(0xABCD)
+        .open()
+        .await
+        .expect("reopens");
+    assert_eq!((log.first_offset(), log.head()), (100, 100), "empty at 100");
+    let appended = log.append(100, &entry(100)).await.expect("appends");
+    assert_eq!(appended.previous_checksum, Some(0xABCD), "seeded again");
+    log.close().await.expect("closes");
+}
+
+/// Appends made before a reset are written and resolve; an append made
+/// while it is queued fails with `OutOfRange`. Cursors below the offset get
+/// `Trimmed`, past it `OutOfRange`, and at it read the new entries; one
+/// waiting at the head when the reset runs wakes.
+async fn appends_and_cursors_around_a_reset(make: fn(&Path) -> LogBuilder) {
+    // (reset to, a cursor's offset, what it gets: `None` reads on)
+    let cases: [(u64, u64, Option<Error>); 4] = [
+        (10, 5, Some(Error::Trimmed { first: 10 })),
+        (10, 25, Some(Error::OutOfRange { head: 10 })),
+        (31, 31, None),
+        (500, 31, Some(Error::Trimmed { first: 500 })),
+    ];
+    for (offset, from, expected) in cases {
+        let dir = temp_dir();
+        let log = make(dir.path()).open().await.expect("opens");
+        append_all(&log, 0..30).await;
+        let before = log.append(30, &entry(30));
+        let mut cursor = log.cursor(from.min(30)).expect("a cursor");
+        while cursor.offset() < from {
+            cursor.next().await.expect("reads").expect("open");
+        }
+        let mut reset = Box::pin(log.reset(offset, 1));
+        let mut read = Box::pin(cursor.next());
+        std::future::poll_fn(|cx| {
+            assert!(reset.as_mut().poll(cx).is_pending(), "queued");
+            if from == 31 {
+                assert!(read.as_mut().poll(cx).is_pending(), "waits at the head");
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let late = log.append(log.next_offset(), b"late").await;
+        assert!(
+            matches!(late, Err(Error::OutOfRange { .. })),
+            "to {offset}: the reset would drop it: {late:?}"
+        );
+        reset.await.expect("resets");
+        let before = before.await.expect("written before the reset");
+        assert_eq!(before.offset, 30, "the append before it");
+        match expected {
+            Some(expected) => {
+                let got = read.await;
+                assert_eq!(
+                    got.as_ref().map_err(ToString::to_string).err(),
+                    Some(expected.to_string()),
+                    "to {offset}, a cursor at {from}: {got:?}"
+                );
+            }
+            None => {
+                let appended = log.append(offset, &entry(offset)).await.expect("appends");
+                assert_eq!(appended.offset, offset, "at the offset");
+                let got = read.await.expect("reads").expect("open");
+                assert_eq!(got.offset(), offset, "the waiting cursor reads it");
+                assert!(*got == *entry(offset), "the new entry's bytes");
+            }
+        }
+        log.close().await.expect("closes");
+    }
+}
+
+#[compio::test]
+async fn v2_appends_and_cursors_around_a_reset() {
+    appends_and_cursors_around_a_reset(builder).await;
+}
+
+#[compio::test]
+async fn v1_appends_and_cursors_around_a_reset() {
+    appends_and_cursors_around_a_reset(v1_builder).await;
+}
+
+#[compio::test]
+async fn a_reset_never_drops_a_committed_entry() {
+    let dir = temp_dir();
+    let quorum = crate::CommitWatch::new(None);
+    let log = builder(dir.path())
+        .quorum_commit_watch(&quorum)
+        .open()
+        .await
+        .expect("opens");
+    append_all(&log, 0..10).await;
+    quorum.set(5);
+    for offset in [0, 3, 5] {
+        let reset = log.reset(offset, 0).await;
+        assert!(
+            matches!(reset, Err(Error::BelowCommit { commit: 5 })),
+            "{offset} is at or below the quorum offset: {reset:?}"
+        );
+    }
+    assert_eq!((log.first_offset(), log.head()), (0, 10), "nothing changed");
+    log.reset(6, 0).await.expect("past the quorum offset");
+    assert_eq!((log.first_offset(), log.head()), (6, 6), "emptied");
+
+    // The quorum moves while the reset waits for the writer.
+    let mut reset = Box::pin(log.reset(100, 0));
+    let (waker, _) = WakeCount::waker();
+    assert!(
+        reset
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "queued"
+    );
+    quorum.set(100);
+    assert!(
+        matches!(reset.await, Err(Error::BelowCommit { commit: 100 })),
+        "the writer checks again"
+    );
+    assert_eq!(log.head(), 6, "nothing changed");
+    log.reset(101, 0)
+        .await
+        .expect("forward past the quorum offset");
+    assert_eq!((log.first_offset(), log.head()), (101, 101), "emptied");
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn a_reset_of_a_closed_or_failed_log_is_refused() {
+    let dir = temp_dir();
+    let log = builder(dir.path()).open().await.expect("opens");
+    fail(&shared(&log));
+    let reset = log.reset(5, 0).await;
+    assert!(
+        reset.as_ref().is_err_and(is_test_failure),
+        "a failed log: {reset:?}"
+    );
+    let handle = log.clone();
+    let _ = log.close().await;
+    assert!(
+        matches!(handle.reset(5, 0).await, Err(Error::Closed)),
+        "a closed log"
+    );
 }

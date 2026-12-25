@@ -76,8 +76,9 @@ pub(crate) struct Plan {
 /// Where a truncate cuts the log.
 #[derive(Clone, Debug)]
 enum Cut {
-    /// Empties the log at the new head.
-    Clear,
+    /// Empties the log at the new head, its V1 chain starting from
+    /// `chain`.
+    Clear { chain: u32 },
     /// Cuts the segment with `base`, of the format before V1, at `cut`,
     /// after the record of the entry before the new head; its data ended at
     /// `old_end`, and `positions` is its index up to the cut.
@@ -277,7 +278,7 @@ impl Writer {
                 reply.send(result);
                 true
             }
-            Command::Truncate { head, reply } => {
+            Command::Truncate { head, reset, reply } => {
                 let result = match shared.state.borrow().status {
                     Status::Open => None,
                     Status::Failed => Some(Err(shared.state.borrow().failed())),
@@ -287,7 +288,7 @@ impl Writer {
                     Some(result) => result,
                     None => {
                         shared.state.borrow_mut().truncating = true;
-                        let result = self.truncate(shared, head).await;
+                        let result = self.truncate(shared, head, reset).await;
                         shared.state.borrow_mut().truncating = false;
                         let result = result.map_err(|error| match error {
                             // A failed read changed nothing; a failed write
@@ -1153,7 +1154,15 @@ impl Writer {
     /// making the same changes again; when that fails too, the truncate
     /// fails with [`Error::WriteFailed`], and the recovery finishes it
     /// later.
-    async fn truncate(&mut self, shared: &Rc<Shared>, new_head: u64) -> Result<(), Error> {
+    ///
+    /// With `reset`, the V1 chain seed, it empties the log at `new_head`
+    /// instead, wherever the head is: below it, at it or past it.
+    async fn truncate(
+        &mut self,
+        shared: &Rc<Shared>,
+        new_head: u64,
+        reset: Option<u32>,
+    ) -> Result<(), Error> {
         if !self.recover(shared, Retry::AfterBackoff).await? {
             return Err(self.recovering());
         }
@@ -1167,13 +1176,20 @@ impl Writer {
             return Err(Error::BelowCommit { commit });
         }
         let head = shared.state.borrow().head;
-        if new_head > head {
-            return Err(Error::OutOfRange { head });
-        }
-        if new_head == head {
-            return Ok(());
-        }
-        let plan = self.plan(shared, new_head).await?;
+        let plan = if let Some(chain) = reset {
+            Plan {
+                new_head,
+                cut: Cut::Clear { chain },
+            }
+        } else {
+            if new_head > head {
+                return Err(Error::OutOfRange { head });
+            }
+            if new_head == head {
+                return Ok(());
+            }
+            self.plan(shared, new_head).await?
+        };
         let bases: Vec<u64> = shared.state.borrow().segments.keys().copied().collect();
         let Err(error) = self.apply(shared, &plan).await else {
             end_generation(shared, head, new_head);
@@ -1213,7 +1229,7 @@ impl Writer {
                 .is_some_and(|(_, info)| info.v0)
         };
         let cut = if new_head <= first {
-            Cut::Clear
+            Cut::Clear { chain: 0 }
         } else if before_v1 {
             self.plan_v0(shared, new_head).await?
         } else {
@@ -1247,7 +1263,7 @@ impl Writer {
         }
         let new_head = plan.new_head;
         match &plan.cut {
-            Cut::Clear => self.clear(shared, new_head).await,
+            Cut::Clear { chain } => self.clear(shared, new_head, *chain).await,
             Cut::V0 {
                 base,
                 cut,
@@ -1285,7 +1301,7 @@ impl Writer {
     }
 
     /// Removes every segment and starts the log at `head`, a V1 chain from
-    /// 0.
+    /// `chain`.
     ///
     /// The new segment is made first, under its reset name, durable: from
     /// then on emptying the log is decided, and opening the log after a crash
@@ -1293,14 +1309,14 @@ impl Writer {
     /// one takes its name last. A crash before that leaves the old
     /// entries, or fewer of them; never an empty directory, which would
     /// reopen as a new log at 0.
-    async fn clear(&mut self, shared: &Rc<Shared>, head: u64) -> Result<(), Error> {
+    async fn clear(&mut self, shared: &Rc<Shared>, head: u64, chain: u32) -> Result<(), Error> {
         let format = shared.options.format;
         let pending = format.reset_path(&shared.dir, head);
         let segment = self.create_segment(shared, head, &pending).await?;
         self.remove_segments(shared, 0, true).await?;
         compio::fs::rename(&pending, format.segment_path(&shared.dir, head)).await?;
         self.sync_dir(shared).await?;
-        self.chain = 0;
+        self.chain = chain;
         self.adopt(shared, head, segment);
         shared.state.borrow_mut().first_offset = head;
         Ok(())

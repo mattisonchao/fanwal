@@ -287,9 +287,11 @@ impl IndexPoint {
 
 /// A request to the writer coroutine.
 pub(crate) enum Command {
-    /// Makes `head` the next offset.
+    /// Makes `head` the next offset. With `reset`, the V1 chain seed: a
+    /// reset, which empties the log at `head` wherever the head is.
     Truncate {
         head: u64,
+        reset: Option<u32>,
         reply: Rc<Reply<Result<(), Error>>>,
     },
     Trim(u64, Rc<Reply<Result<(), Error>>>),

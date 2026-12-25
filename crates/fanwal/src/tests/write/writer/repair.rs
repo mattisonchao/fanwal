@@ -270,6 +270,78 @@ async fn v1_a_failed_truncate_is_finished_by_the_recovery() {
     a_failed_truncate_is_finished(v1_builder).await;
 }
 
+/// A reset whose changes fail, and whose recovery fails too, returns the
+/// failure; the next append finishes it first, with the chain seed it was
+/// given.
+async fn a_failed_reset_is_finished(make: fn(&Path) -> LogBuilder, v1: bool) {
+    for offset in [10, 500] {
+        let dir = temp_dir();
+        let log = make(dir.path()).open().await.expect("opens");
+        append_all(&log, 0..40).await;
+        inject(&[Fault::Truncate, Fault::Repair]);
+        let reset = log.reset(offset, 0x5EED).await;
+        assert!(
+            matches!(&reset, Err(Error::WriteFailed(_))),
+            "the reset failed: {reset:?}"
+        );
+        compio::time::sleep(FIRST_BACKOFF + Duration::from_millis(5)).await;
+        // Made while the reset wasn't finished: the reset drops it.
+        let dropped = log.append(log.next_offset(), &entry(40)).await;
+        assert!(
+            matches!(dropped, Err(Error::OutOfRange { head }) if head == offset),
+            "the recovery finished the reset, which dropped the append: {dropped:?}"
+        );
+        let next = log
+            .append(offset, &entry(offset))
+            .await
+            .expect("appends again");
+        assert_eq!(next.offset, offset, "at the reset's offset");
+        assert_eq!(
+            next.previous_checksum,
+            v1.then_some(0x5EED),
+            "chained from the seed"
+        );
+        assert_eq!(
+            (log.first_offset(), log.head()),
+            (offset, offset + 1),
+            "done"
+        );
+        log.close().await.expect("closes");
+        let log = make(dir.path()).open().await.expect("reopens");
+        assert_eq!(
+            (log.first_offset(), log.head()),
+            (offset, offset + 1),
+            "kept"
+        );
+        read_all(&log, offset, offset + 1).await;
+        log.close().await.expect("closes");
+    }
+}
+
+#[compio::test]
+async fn v2_a_failed_reset_is_finished_by_the_recovery() {
+    a_failed_reset_is_finished(builder, false).await;
+}
+
+#[compio::test]
+async fn v1_a_failed_reset_is_finished_by_the_recovery() {
+    a_failed_reset_is_finished(v1_builder, true).await;
+}
+
+/// A reset whose changes fail once is done again at once, and succeeds.
+#[compio::test]
+async fn a_reset_that_fails_once_succeeds() {
+    let dir = temp_dir();
+    let log = v1_builder(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..40).await;
+    inject(&[Fault::Truncate]);
+    log.reset(12, 3).await.expect("done again at once");
+    assert_eq!((log.first_offset(), log.head()), (12, 12), "reset");
+    let next = log.append(12, &entry(12)).await.expect("appends");
+    assert_eq!(next.previous_checksum, Some(3), "chained from the seed");
+    log.close().await.expect("closes");
+}
+
 /// A truncate whose changes fail once is done again at once, and succeeds.
 #[compio::test]
 async fn a_truncate_that_fails_once_succeeds() {

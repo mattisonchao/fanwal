@@ -153,7 +153,8 @@ impl Log {
 
     /// Makes `head` the next offset: drops the entries at and after it.
     /// At or below the first offset it empties the log, which continues at
-    /// `head` (for example after a snapshot is installed). Appends made
+    /// `head`, its V1 chain from 0 ([`reset`](Log::reset) empties it at any
+    /// offset, with a chain seed). Appends made
     /// before the call are written first; cursors past the new head get
     /// [`Error::OutOfRange`]. Appends made after the call fail with
     /// [`Error::OutOfRange`] until the truncate is done: it would drop them.
@@ -177,8 +178,67 @@ impl Log {
         if let Some(commit) = self.shared.quorum().filter(|commit| head <= *commit) {
             return Err(Error::BelowCommit { commit });
         }
-        self.command(|reply| Command::Truncate { head, reply })
-            .await
+        self.command(|reply| Command::Truncate {
+            head,
+            reset: None,
+            reply,
+        })
+        .await
+    }
+
+    /// Empties the log, which goes on at `offset`, its V1 CRC chain seeded
+    /// with `previous_crc` (ignored for V2): the first entry appended after
+    /// it gets `offset`, and in V1 its record's previous CRC is
+    /// `previous_crc`. Every handle stays valid. For a follower that
+    /// installed a snapshot: `offset` is the snapshot's offset plus one, and
+    /// `previous_crc` the CRC of the entry at the snapshot's offset.
+    ///
+    /// `offset` may be below the head, at it, or past it; the log is
+    /// emptied in every case, an empty log too. It works as a truncate to
+    /// empty does: appends made before the call are written first (they
+    /// resolve, then go with the rest); appends made after the call fail
+    /// with [`Error::OutOfRange`] until the reset is done; a cursor below
+    /// `offset` gets [`Error::Trimmed`], one past it
+    /// [`Error::OutOfRange`], and one at it waits for the new entries. No
+    /// segment is sealed and no [`after_trim`](crate::Hooks::after_trim)
+    /// runs for the segments it removes.
+    ///
+    /// A crash leaves the old log or the new empty one at `offset`, never a
+    /// mix of the two and never neither. The new log's first segment is
+    /// made under a temporary name first, the old segments are removed
+    /// newest first, and the new one is renamed last; opening the log
+    /// finishes a reset a crash cut short. `previous_crc` is not on disk
+    /// until an entry is: to reopen a V1 log that holds no entry since a
+    /// reset, pass the same CRC to
+    /// [`initial_crc`](LogBuilder::initial_crc), or the chain starts from 0.
+    ///
+    /// With a [quorum commit watch](LogBuilder::quorum_commit_watch),
+    /// `offset` must be past the quorum commit offset, as for
+    /// [`truncate`](Log::truncate). An [applied watch](LogBuilder::commit_watch)
+    /// isn't checked: it only moves forward, so after a reset below it, the
+    /// segments of the new log whose entries are all at or below it count as
+    /// applied and are trimmed (after [`before_trim`](crate::Hooks::before_trim))
+    /// once sealed. A reset past it holds no segment the trimmer could take
+    /// until the application sets it to the new entries.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BelowCommit`] when `offset` is at or below the quorum
+    /// commit offset; nothing changes. [`Error::WriteFailed`] when a write
+    /// fails and the log couldn't redo it at once: the reset is finished by
+    /// the log's recovery, on the next call that writes (appends made
+    /// meanwhile get [`Error::OutOfRange`]); [`Error::Failed`] once the log
+    /// stopped; [`Error::Closed`].
+    pub async fn reset(&self, offset: u64, previous_crc: u32) -> Result<(), Error> {
+        if let Some(commit) = self.shared.quorum().filter(|commit| offset <= *commit) {
+            return Err(Error::BelowCommit { commit });
+        }
+        self.command(|reply| Command::Truncate {
+            head: offset,
+            reset: Some(previous_crc),
+            reply,
+        })
+        .await
     }
 
     /// Deletes whole segments below `before`; the segment being written is
