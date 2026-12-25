@@ -14,7 +14,9 @@
 //
 // The WAL lives in <root>/default/shard-0. A plan is one operation per line:
 // "append <hex>", "truncate <head>" (keep the offsets below head), "trim
-// <before>", "reopen" and "close".
+// <before>", "reset <offset> <crc in hex>" (clear the WAL, which goes on at
+// offset, the next entry chaining from crc, as a follower does after a
+// snapshot), "reopen" and "close".
 package main
 
 import (
@@ -166,6 +168,8 @@ func write(root string, size int32, plan string) error {
 		return err
 	}
 	pending := false
+	// After a reset: the CRC the next entry chains from.
+	var previous *uint32
 	sync := func() error {
 		if !pending {
 			return nil
@@ -190,7 +194,12 @@ func write(root string, size int32, plan string) error {
 			if err := e.UnmarshalVT(b); err != nil {
 				return err
 			}
-			if err := w.AppendAsync(e); err != nil {
+			if previous != nil {
+				if _, err := w.AppendAsyncWithPreviousCrc(e, previous); err != nil {
+					return err
+				}
+				previous = nil
+			} else if err := w.AppendAsync(e); err != nil {
 				return err
 			}
 			pending = true
@@ -199,6 +208,17 @@ func write(root string, size int32, plan string) error {
 			if _, err := w.TruncateLog(head - 1); err != nil {
 				return err
 			}
+		case "reset":
+			_, crcText, _ := strings.Cut(arg, " ")
+			crc, err := strconv.ParseUint(crcText, 16, 32)
+			if err != nil {
+				return err
+			}
+			if err := w.Clear(); err != nil {
+				return err
+			}
+			seed := uint32(crc)
+			previous = &seed
 		case "trim":
 			before, _ := strconv.ParseInt(arg, 10, 64)
 			c.offset = before

@@ -11,7 +11,7 @@ use crate::args::Args;
 
 /// `interop-write --dir D --plan P --segment-size S [--mode M]`: runs the
 /// plan's lines (`append <hex>`, `truncate <head>`, `trim <before>`,
-/// `reopen`, `close`) on a V1 log in D.
+/// `reset <offset> <crc in hex>`, `reopen`, `close`) on a V1 log in D.
 pub(crate) fn write_command(args: &Args) -> Result<(), String> {
     let dir = args.dir()?;
     let mode = args.mode()?;
@@ -41,6 +41,19 @@ pub(crate) fn write_command(args: &Args) -> Result<(), String> {
                         .truncate(number()?)
                         .await
                         .map_err(|error| error.to_string())?,
+                    "reset" => {
+                        let (offset, crc) = arg
+                            .split_once(' ')
+                            .ok_or_else(|| format!("reset: can't parse {arg:?}"))?;
+                        let offset = offset
+                            .parse::<u64>()
+                            .map_err(|_| format!("reset: can't parse {offset:?}"))?;
+                        let crc = u32::from_str_radix(crc, 16)
+                            .map_err(|_| format!("reset: can't parse {crc:?}"))?;
+                        log.reset(offset, crc)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
                     "trim" => log
                         .trim(number()?)
                         .await

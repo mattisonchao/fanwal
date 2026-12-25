@@ -232,10 +232,11 @@ jobs:
       - run: just coverage --fail-under-lines 98
 
   # V1 against the Go WAL, byte for byte, on real files (scripts/interop):
-  # the same plan run by both, a directory handed back and forth, and a
-  # directory that still holds the format before V1. Each segment size with
-  # direct I/O and the buffered fallback; an empty size is each script's
-  # default. The Go WAL's source is its public repository at a pinned commit.
+  # the same plan run by both, a directory handed back and forth, a
+  # directory that still holds the format before V1, and resets in place.
+  # Each segment size with direct I/O and the buffered fallback; an empty
+  # size is each script's default. The Go WAL's source is its public
+  # repository at a pinned commit.
   interop:
     name: Go WAL interop (${{ matrix.size || 'default' }}, ${{ matrix.mode }})
     if: inputs.code
@@ -275,4 +276,7 @@ jobs:
         env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
       - name: an emptying truncate cut short
         run: scripts/interop/reset.sh go-wal "$SIZE" "$MODE"
+        env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
+      - name: resets in place, against the Go WAL's clear
+        run: scripts/interop/snapshot.sh go-wal "$SIZE" "$MODE"
         env: { SIZE: "${{ matrix.size }}", MODE: "${{ matrix.mode }}" }
