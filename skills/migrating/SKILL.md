@@ -1,6 +1,6 @@
 ---
 name: migrating
-description: Move code from fanwal 0.8 to 0.9 (Log::append takes the offset; Log::next_offset; Error::OutOfOrder; additive: CommitWatch::subscribe and CommitSubscription), from 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6, 0.7 or 0.8.
+description: Move code from fanwal 0.8 to 0.9 (Log::append takes the offset; Log::next_offset; Error::OutOfOrder; Log::reset is back, for a snapshot install in place; additive: CommitWatch::subscribe and CommitSubscription), from 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6, 0.7 or 0.8.
 ---
 
 # Migrating from 0.8 to 0.9
@@ -49,6 +49,32 @@ committed.wait(next).await;
 ```
 
 A subscription is `!Send` like the watch; its `wait` allocates nothing and is cancellation-safe. The log's trimmer is now a subscription to the applied watch, beside yours; trimming behaves as in 0.8.
+
+## `Log::reset` is back
+
+`log.reset(offset, previous_crc)` empties the log in place: it goes on at `offset`, and in V1 its next record chains from `previous_crc` (V2 ignores it). Every handle, cursor, watch and hook stays valid. A snapshot install no longer needs to delete the log and open it again:
+
+```rust
+// 0.6 to 0.8: delete, then open at the first entry after the snapshot
+log.delete().await?;
+let log = Log::builder(dir)
+    .format(Format::V1)
+    .initial_offset(snapshot + 1)
+    .initial_crc(crc)
+    .open()
+    .await?;
+
+// 0.9: in place, once the first entry after the snapshot says what it chains from
+log.reset(snapshot + 1, crc).await?;
+```
+
+- It works as a truncate to empty does, at any offset: below the head, at it or past it. `log.next_offset()` is `offset` once it returns. Appends made after the call fail with `Err(OutOfRange)` until it is done; cursors below `offset` get `Err(Trimmed)`, past it `Err(OutOfRange)`.
+- With a quorum watch, `offset` must be past the quorum offset (`Err(BelowCommit)`).
+- A crash leaves the old log or the new empty one. Until an entry is written the CRC isn't on disk: reopening a V1 log left empty by a reset takes `.initial_crc(crc)` again.
+- Delete and `initial_offset` still work, and still close every handle.
+- `fanwal.truncates` counts resets too.
+
+It is 0.5's `reset`, with the same arguments and meaning, plus the quorum barrier 0.6 brought to `truncate`. Code moving from 0.5 straight to 0.9 keeps its `reset` calls.
 
 # Migrating from 0.7 to 0.8
 

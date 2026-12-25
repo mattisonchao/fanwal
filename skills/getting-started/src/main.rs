@@ -1,7 +1,7 @@
 //! fanwal's getting-started example: one writer, two cursors, a truncate and
-//! a reopen, a follower's cursor that acks and rewinds, then a log that
-//! trims itself up to its applied offset. Run it
-//! with `cargo run -p skill-getting-started`.
+//! a reopen, a follower's cursor that acks and rewinds, a reset in place
+//! after a snapshot, then a log that trims itself up to its applied offset.
+//! Run it with `cargo run -p skill-getting-started`.
 
 use std::time::Duration;
 
@@ -71,6 +71,17 @@ async fn main() -> Result<(), Error> {
     follower.rewind();
     let again = follower.next().await?.expect("an entry");
     println!("rewound: entry {} again", again.offset());
+
+    // A snapshot up to 99 installed: the log goes on at 100, empty, every
+    // handle still valid; in V1 the next entry chains from the CRC given.
+    let handle = log.clone();
+    handle.reset(100, 0).await?;
+    let next = log.append(log.next_offset(), b"after the snapshot").await?;
+    println!(
+        "reset: first {}, the next entry at {}",
+        log.first_offset(),
+        next.offset
+    );
 
     log.delete().await?;
 

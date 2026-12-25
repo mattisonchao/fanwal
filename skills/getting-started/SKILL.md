@@ -1,6 +1,6 @@
 ---
 name: getting-started
-description: Open a fanwal log, append entries, read them with cursors (and ack and rewind a follower's cursor), trim it (by hand or up to the applied offset), react to it with hooks, truncate and delete it. Use when starting with fanwal.
+description: Open a fanwal log, append entries, read them with cursors (and ack and rewind a follower's cursor), trim it (by hand or up to the applied offset), react to it with hooks, truncate, reset it in place after a snapshot, and delete it. Use when starting with fanwal.
 ---
 
 # Getting started
@@ -211,7 +211,39 @@ With a quorum commit watch (`LogBuilder::quorum_commit_watch`), opening discards
 ## Rewind and delete
 
 - `log.truncate(head)` drops the entries at and after `head`. At or below the first offset it empties the log, which continues at `head`. Appends made after `truncate` is called fail with `Err(OutOfRange)` until it is done: it would drop them.
-- To install a snapshot, delete the log when the snapshot starts, and open it again when the first entry after it arrives, with `.initial_offset(offset)`, and in V1 `.initial_crc(crc)` for the chain. Both are used only when `open` creates the log; an existing log ignores them (a V1 log with no entry yet takes `initial_crc` again).
+- `log.reset(offset, previous_crc)` empties the log, which goes on at `offset`; see [Snapshot install](#snapshot-install).
 - `log.close()` writes what is pending; `log.delete()` also removes the directory. It renames it to `<dir>.deleting-<n>` and syncs the parent first, so a crash leaves the whole log or none of it, then removes the files off the thread. If that fails, `fanwal::remove(dir)` (or opening `dir` again) finishes it; `remove` also deletes a log that isn't open.
+
+## Snapshot install
+
+A follower that installed a snapshot up to `snapshot` goes on at `snapshot + 1`. In V1 its next record chains from the CRC of the leader's entry at `snapshot`, which the follower learns only from the first entry the leader sends after the snapshot (`previous_entry_crc`). Reset the log in place then:
+
+```rust
+// The first entry after the snapshot arrived, with the CRC it chains from.
+log.reset(snapshot + 1, previous_crc).await?;   // V2 ignores the CRC
+let meta = log.append(snapshot + 1, &entry).await?;   // the next offset is snapshot + 1
+```
+
+```mermaid
+flowchart LR
+    S[make reset-offset durable] --> R[remove the old segments, newest first]
+    R --> N[rename it to the offset's segment, sync the directory]
+    N --> A[take appends at offset]
+```
+
+- The log is emptied whatever `offset` is: below the head, at it, past it, or a log that is already empty.
+- Every `Log` handle, and the cursors, watches and hooks, stay valid. A cursor below `offset` gets `Err(Trimmed)`, one past it `Err(OutOfRange)`, one at it waits for the new entries. `log.next_offset()` is `offset` once it returns. Appends made before the call are written first; appends made after it fail with `Err(OutOfRange)` until it is done.
+- With a quorum watch, `offset` must be past the quorum offset (`Err(BelowCommit)` otherwise), as for `truncate`. The applied watch only moves forward: after a reset below it, the new log's sealed segments at or below it count as applied and are trimmed.
+- A crash leaves the old log or the new empty one, never a mix and never neither: opening finishes a reset whose new segment is on disk.
+- `previous_crc` is on disk only once an entry is. To reopen a V1 log that holds no entry since a reset, pass the CRC again with `.initial_crc(crc)`, or its chain starts from 0.
+- No segment is sealed and no `after_trim` runs for the segments a reset removes.
+
+Deleting the log and opening it again with `.initial_offset(offset)` and `.initial_crc(crc)` does the same, but the old `Log` is closed: every handle other parts of the program hold gets `Err(Closed)`, and its cursors end. Do that only when the log is held in one place.
+
+| | `reset(offset, crc)` | `delete`, then `open` with `initial_offset` |
+|---|---|---|
+| handles, cursors, watches, hooks | stay valid | closed; open them again |
+| a crash part way | the old log or the new empty one | the whole log, or none, then a new one at `initial_offset` |
+| when | when the CRC is known (the first entry after the snapshot) | the log can be gone while the snapshot installs |
 
 [compio]: https://github.com/compio-rs/compio

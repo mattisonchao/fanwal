@@ -143,7 +143,7 @@ Logs that share a `Buffer` (`LogBuilder::buffer`) report per log: `fanwal.cache.
 |---|---|---|---|
 | `fanwal.trims` | counter | `{trim}` | Trims that succeeded, by `fanwal.trim.trigger` |
 | `fanwal.trim.errors` | counter | `{error}` | Automatic trims that failed, by `error.type`: `before_trim` when the hook failed and the trim was skipped, or the error removing files (`io`). A manual trim returns its error instead |
-| `fanwal.truncates` | counter | `{truncate}` | Truncates that succeeded |
+| `fanwal.truncates` | counter | `{truncate}` | Truncates and resets that succeeded |
 | `fanwal.index.errors` | counter | `{error}` | V1 index files (`.idxx`) that failed to write. Not fatal: the log goes on, and the next open rebuilds the index from its segment |
 | `fanwal.write.recoveries` | counter | `{recovery}` | Times the log recovered from a failed write or sync: it cut its segment back to the last durable entry and took appends again. The appends the failure dropped are `fanwal.append.errors` with `error.type` `write_failed` |
 | `fanwal.recovery.duration` | histogram | s | Time `open` takes, the scan of the last segment included |
