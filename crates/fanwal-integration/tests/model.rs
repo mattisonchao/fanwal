@@ -1,8 +1,8 @@
 //! A long random sequence of operations on one log, checked step by step
 //! against a simple model: a first offset, a head, and the bytes of every
-//! entry between them. Appends, reads, cursors and entries held across
-//! steps (acked and rewound, too), trims (by hand and automatic, from a
-//! commit offset), truncates,
+//! entry between them. Appends (some at a wrong offset, refused), reads,
+//! cursors and entries held across steps (acked and rewound, too), trims
+//! (by hand and automatic, from a commit offset), truncates,
 //! deleting the log and making it again at an offset, and closing and
 //! reopening, in V1, V2, or V1 then V2.
 #![cfg(all(compio_sim, target_os = "linux"))]
@@ -15,7 +15,7 @@ use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::pin::pin;
 use std::rc::Rc;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 
 use fanwal::{CommitWatch, Cursor, Entry, Error, Format, Log, LogBuilder};
 
@@ -127,6 +127,35 @@ async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
         })
     })
     .await
+}
+
+/// Appends at an offset other than the model's next one, too low or too
+/// high: refused at once with `OutOfOrder`, taking no offset. Whatever it
+/// wrote would show in the checks against the model.
+fn append_out_of_order(log: &Log, model: &Model) {
+    let offset = if model.head > 0 && compio_sim::rand::chance(0.5) {
+        compio_sim::rand::range(model.head.saturating_sub(20)..model.head)
+    } else {
+        model.head + compio_sim::rand::range(1..20)
+    };
+    let mut append = pin!(log.append(offset, &entry_bytes(offset, model.generation)));
+    let polled = append
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        matches!(
+            &polled,
+            Poll::Ready(Err(Error::OutOfOrder { offset: got, expected }))
+                if *got == offset && *expected == model.head
+        ),
+        "an append at {offset} with the next offset {}: {polled:?}",
+        model.head
+    );
+    assert_eq!(
+        log.next_offset(),
+        model.head,
+        "a refused append takes no offset"
+    );
 }
 
 /// Cursors kept across steps, and entries they returned, kept with the
@@ -473,9 +502,13 @@ async fn random_operations_match_a_model() {
                 let mut appends = Vec::new();
                 let mut bytes_appended = 0;
                 let append = |model: &mut Model, appends: &mut Vec<_>| {
+                    if compio_sim::rand::chance(0.05) {
+                        append_out_of_order(&log, model);
+                    }
                     let bytes = model.next_entry();
                     let len = bytes.len() as u64;
-                    appends.push((model.head, log.append(log.next_offset(), &bytes)));
+                    assert_eq!(log.next_offset(), model.head, "the next offset");
+                    appends.push((model.head, log.append(model.head, &bytes)));
                     model.push(bytes);
                     len
                 };
@@ -504,8 +537,12 @@ async fn random_operations_match_a_model() {
                 let count = compio_sim::rand::range(1..12);
                 let mut appends = Vec::new();
                 for _ in 0..count {
+                    if compio_sim::rand::chance(0.1) {
+                        append_out_of_order(&log, &model);
+                    }
                     let bytes = model.next_entry();
-                    appends.push((model.head, log.append(log.next_offset(), &bytes)));
+                    assert_eq!(log.next_offset(), model.head, "the next offset");
+                    appends.push((model.head, log.append(model.head, &bytes)));
                     model.push(bytes);
                 }
                 for (offset, append) in appends {
@@ -932,9 +969,9 @@ async fn crash_life(
                         acked: 0,
                     },
                 );
-                let appends: Vec<_> = bytes
-                    .iter()
-                    .map(|bytes| log.append(log.next_offset(), bytes))
+                let appends: Vec<_> = (model.head..)
+                    .zip(&bytes)
+                    .map(|(offset, bytes)| log.append(offset, bytes))
                     .collect();
                 for (acked, append) in appends.into_iter().enumerate() {
                     let got = settle!(append.await);
