@@ -1,7 +1,25 @@
 ---
 name: migrating
-description: Move code from fanwal 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6 or 0.7.
+description: Move code from fanwal 0.8 to 0.9 (additive: CommitWatch::subscribe and CommitSubscription), from 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6, 0.7 or 0.8.
 ---
+
+# Migrating from 0.8 to 0.9
+
+## `CommitWatch::subscribe` (additive)
+
+Nothing to change. `CommitWatch::subscribe()` is new: it returns a `CommitSubscription`, which reads the watch and waits for it (`wait(offset)` resolves once the watch is at `offset` or past it) but can't set it. Any number of subscriptions may wait at once. If you kept a second copy of a commit offset only to wait on it, subscribe to the watch instead:
+
+```rust
+// 0.8: your own offset and notifier beside the watch.
+quorum.set(offset);
+my_notify.set(offset);
+
+// 0.9: subscribe to the watch itself.
+let mut committed = quorum.subscribe();
+committed.wait(next).await;
+```
+
+A subscription is `!Send` like the watch; its `wait` allocates nothing and is cancellation-safe. The log's trimmer is now a subscription to the applied watch, beside yours; trimming behaves as in 0.8.
 
 # Migrating from 0.7 to 0.8
 

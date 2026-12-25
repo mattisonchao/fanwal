@@ -149,11 +149,35 @@ sequenceDiagram
 ```
 
 - One trimmer task per log waits for the applied offset to reach the last entry of the oldest sealed segment (with nothing sealed, for a seal). There is no timer. A segment holding entries not applied yet stays, so expect up to about one segment more on disk than the applied offset needs.
-- Setting the watch costs a comparison; it wakes the trimmer only when it reaches what the trimmer waits for.
+- Setting the watch costs a comparison with the lowest offset a subscription waits for; it wakes only the subscriptions it reaches (see [Waiting on a watch](#waiting-on-a-watch)).
 - Set it to what is applied, never to the quorum offset: the log never lets go of an entry the application doesn't hold yet. A watch belongs to one open log.
 - `close` and `delete` stop the trimmer and let go of the watches before they return.
 - Cursors below the new first offset get `Err(Trimmed)` on their next read.
 - Without an applied watch nothing is trimmed on its own. `log.trim(before)` deletes the whole segments below `before` by hand, with or without one; with one, never past the applied offset.
+
+### Waiting on a watch
+
+`watch.subscribe()` gives a `CommitSubscription`: it reads the watch and waits for it, but can't set it. Hand one to each task that follows the watch: an applier on the quorum watch, a sender per follower. `subscription.wait(offset)` resolves once the watch is at `offset` or past it. Any number of subscriptions may wait at once, beside the log's trimmer (itself a subscription to the applied watch); each waits for one offset at a time.
+
+```rust
+// An applier: apply each committed offset once.
+let mut committed = quorum.subscribe();
+let mut next = 0;
+loop {
+    committed.wait(next).await;
+    let upto = committed.get().expect("reached, so set");
+    for offset in next..=upto {
+        apply(offset);
+    }
+    next = upto + 1;
+}
+```
+
+- `wait` looks at the offset first: it resolves at once when the watch is already there, so a late subscriber misses nothing. While the watch is `None` (nothing committed) it waits, for offset 0 too.
+- `set` wakes the subscriptions it reaches and only those; a `set` that reaches none costs one comparison, however many wait.
+- A wait allocates nothing: it waits in the subscription's one slot, made by `subscribe`.
+- Dropping a `wait` future (in a `select!` with a timer, say) stops the wait: it is cancellation-safe. Dropping a subscription forgets it.
+- A watch and its subscriptions are `!Send`: use them on the watch's thread. A subscription holds the watch, so if every `CommitWatch` clone is dropped, nobody can set it and a wait stays pending.
 
 ### A state machine that flushes lazily
 
