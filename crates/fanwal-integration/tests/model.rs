@@ -28,6 +28,9 @@ struct Model {
     first: u64,
     head: u64,
     entries: BTreeMap<u64, Vec<u8>>,
+    /// The entries trimmed since the log was last checked after a crash:
+    /// an automatic trim the crash cut short may leave them on disk.
+    trimmed: BTreeMap<u64, Vec<u8>>,
     /// Bumped by every truncate and new log, so that an offset written again
     /// gets different bytes.
     generation: u64,
@@ -39,6 +42,7 @@ impl Model {
             first: self.first,
             head: self.head,
             entries: self.entries.clone(),
+            trimmed: self.trimmed.clone(),
             generation: self.generation,
         }
     }
@@ -49,6 +53,7 @@ impl Model {
             first: log.head(),
             head: log.head(),
             entries: BTreeMap::new(),
+            trimmed: BTreeMap::new(),
             generation: 0,
         }
     }
@@ -75,7 +80,9 @@ impl Model {
             "the first offset {first} stays at or below the head {}",
             self.head
         );
-        self.entries = self.entries.split_off(&first);
+        let kept = self.entries.split_off(&first);
+        self.trimmed.append(&mut self.entries);
+        self.entries = kept;
         self.first = first;
     }
 
@@ -94,6 +101,7 @@ impl Model {
     fn reset(&mut self, head: u64) {
         self.generation += 1;
         self.entries.clear();
+        self.trimmed.clear();
         self.first = head;
         self.head = head;
     }
@@ -794,7 +802,10 @@ fn reconcile(
         model.first, model.head
     );
     // The bytes each offset may hold, and how far the first offset may move.
-    let mut expected: BTreeMap<u64, Vec<u8>> = model.entries.clone();
+    // Entries trimmed since the last check may be back: an automatic trim
+    // records nothing in flight.
+    let mut expected: BTreeMap<u64, Vec<u8>> = model.trimmed.clone();
+    expected.extend(model.entries.clone());
     let mut first_limit = committed
         .map_or(model.first, |committed| committed + 1)
         .max(model.first);
@@ -837,11 +848,7 @@ fn reconcile(
         }
     }
     assert!(first <= head, "{what}: first offset past the head");
-    let low = if expected.is_empty() {
-        first
-    } else {
-        model.first
-    };
+    let low = expected.keys().next().copied().unwrap_or(first);
     assert!(
         first >= low.min(first_limit) && first <= first_limit.max(low),
         "{what}: the first offset"
@@ -857,6 +864,7 @@ fn reconcile(
     model.first = first;
     model.head = head;
     model.entries = kept.iter().cloned().collect();
+    model.trimmed.clear();
     kept
 }
 
@@ -952,6 +960,7 @@ async fn crash_life(
         saved.first = model.first;
         saved.head = model.head;
         saved.entries.clone_from(&model.entries);
+        saved.trimmed.clone_from(&model.trimmed);
         saved.generation = model.generation;
     };
     loop {
