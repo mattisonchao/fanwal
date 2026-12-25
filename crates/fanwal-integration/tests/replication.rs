@@ -16,7 +16,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use compio_sim::{machine, process};
-use fanwal::{CommitWatch, Error, Format, Log};
+use fanwal::{CommitSubscription, CommitWatch, Error, Format, Log};
 
 use common::{Appender, Settings, check_live, pause};
 
@@ -182,6 +182,42 @@ async fn leader(log: Log, link: Rc<Link>, done: Rc<Cell<bool>>) {
     }
 }
 
+/// An applier subscribed to the leader's applied watch, beside its trimmer:
+/// waits for the offset after the last it saw, at times racing a timer
+/// that drops the wait. Each wake-up finds the watch moved past what it
+/// waited for; `seen` is the last offset it saw.
+async fn applier(mut applied: CommitSubscription, seen: Rc<Cell<Option<u64>>>) {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    loop {
+        let next = seen.get().map_or(0, |seen| seen + 1);
+        let reached = {
+            let mut wait = pin!(applied.wait(next));
+            if compio_sim::rand::chance(0.5) {
+                let mut timer = pin!(pause(20));
+                poll_fn(|cx| {
+                    if wait.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(true);
+                    }
+                    timer.as_mut().poll(cx).map(|()| false)
+                })
+                .await
+            } else {
+                wait.await;
+                true
+            }
+        };
+        if !reached {
+            continue;
+        }
+        let now = applied.get().expect("a reached watch is set");
+        assert!(now >= next, "woken for {next} with the watch at {now}");
+        seen.set(Some(now));
+    }
+}
+
 #[compio_sim::test]
 async fn a_follower_that_loses_power_catches_up_by_rewinding() {
     replicate(Format::V2).await;
@@ -216,6 +252,14 @@ async fn replicate(format: Format) {
     let stop = Rc::new(Cell::new(false));
     let done = Rc::new(Cell::new(false));
     let streaming = compio::runtime::spawn(leader(log.clone(), link.clone(), done.clone()));
+    let appliers: Vec<_> = (0..compio_sim::rand::range(1..4))
+        .map(|_| {
+            let seen = Rc::new(Cell::new(None));
+            let task = compio::runtime::spawn(applier(applied.subscribe(), seen.clone()));
+            (task, seen)
+        })
+        .collect();
+    let watched = applied.clone();
     let appending = {
         let appender = Appender::new(&log);
         let stop = stop.clone();
@@ -238,6 +282,13 @@ async fn replicate(format: Format) {
     pause(400).await;
     stop.set(true);
     appending.await.expect("the appender stops");
+    for (task, seen) in appliers {
+        while seen.get() != watched.get() {
+            pause(10).await;
+        }
+        // Waiting past the last offset set: dropping the task drops the wait.
+        drop(task);
+    }
     done.set(true);
     streaming.await.expect("the leader streams to the end");
     // A last boot checks what the follower holds.
