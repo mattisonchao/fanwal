@@ -133,8 +133,12 @@ async fn an_append_from_before_a_truncate_checks_the_head_its_generation_ended_a
 async fn a_dropped_append_is_still_written() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    drop(log.append(b"dropped"));
-    let offset = log.append(b"kept").await.expect("appends").offset;
+    drop(log.append(log.next_offset(), b"dropped"));
+    let offset = log
+        .append(log.next_offset(), b"kept")
+        .await
+        .expect("appends")
+        .offset;
     assert_eq!(offset, 1, "the dropped append kept its offset");
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     let first = cursor.next().await.expect("reads").expect("an entry");
@@ -152,7 +156,7 @@ async fn a_v1_append_resolves_to_its_records_crc() {
     let mut appended = Vec::new();
     for round in 0..20 {
         let pending: Vec<Append> = (round * 50..(round + 1) * 50)
-            .map(|offset| log.append(&entry(offset)))
+            .map(|offset| log.append(offset, &entry(offset)))
             .collect();
         for append in pending {
             appended.push(append.await.expect("appends"));
@@ -179,7 +183,10 @@ async fn a_v1_append_resolves_to_its_records_crc() {
 async fn a_v2_append_has_no_crc() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    let appended = log.append(b"entry").await.expect("appends");
+    let appended = log
+        .append(log.next_offset(), b"entry")
+        .await
+        .expect("appends");
     assert_eq!(
         appended,
         EntryMeta::new(0, None),

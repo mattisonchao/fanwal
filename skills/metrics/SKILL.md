@@ -63,7 +63,7 @@ passing `fanwal.log` names the log yourself.
 | Attribute | On | Values |
 |---|---|---|
 | `fanwal.log` | everything | the log's directory, or the name you gave it |
-| `error.type` | `fanwal.append.errors`, `fanwal.trim.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format`, `below_commit`, `disk_full`, `write_failed`; on `fanwal.trim.errors` also `before_trim` |
+| `error.type` | `fanwal.append.errors`, `fanwal.trim.errors` | `trimmed`, `out_of_range`, `entry_too_large`, `failed`, `closed`, `no_runtime`, `invalid_option`, `corrupt`, `io`, `unsupported_format`, `below_commit`, `disk_full`, `write_failed`, `out_of_order`; on `fanwal.trim.errors` also `before_trim` |
 | `fanwal.trim.trigger` | `fanwal.trims` | `manual` (`Log::trim`), `auto` (the trimmer, with an applied watch) |
 | `disk.io.direction` | `fanwal.disk.io`, `fanwal.disk.operations` | `read`, `write` |
 | `fanwal.cache.result` | `fanwal.cache.lookups` | `hit`, `miss` |

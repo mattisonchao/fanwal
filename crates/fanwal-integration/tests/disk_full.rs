@@ -129,7 +129,7 @@ async fn a_close_with_appends_waiting_for_a_full_disk_closes() {
     let mut pending = Vec::new();
     let mut queued = 0;
     while queued < settings.segment_size() + 4096 {
-        queued += entry(log.next_offset_for_tests()).len() as u64;
+        queued += entry(log.next_offset()).len() as u64;
         pending.push(appender.append());
     }
     log.clone().close().await.expect("closes");
@@ -199,7 +199,7 @@ async fn a_writer_panic_stops_the_log() {
         panicked(&failed),
         "the appends fail with the panic: {failed:?}"
     );
-    let late = log.append(b"late").await;
+    let late = log.append(log.next_offset(), b"late").await;
     assert!(
         late.as_ref().is_err_and(panicked),
         "later appends: {late:?}"

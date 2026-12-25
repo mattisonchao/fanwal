@@ -190,7 +190,9 @@ fn buffers_on_two_threads_share_one_permits() {
                             .expect("opens");
                         let entry = vec![7_u8; 4000];
                         for _ in 0..4 {
-                            let appends: Vec<_> = (0..500).map(|_| log.append(&entry)).collect();
+                            let appends: Vec<_> = (0..500)
+                                .map(|_| log.append(log.next_offset(), &entry))
+                                .collect();
                             for append in appends {
                                 append.await.expect("appends");
                             }

@@ -160,20 +160,12 @@ async fn truncates_racing_appends_and_cursors() {
     let mut next = log.head();
     let mut acked = 0;
     for _ in 0..rounds {
-        assert_eq!(
-            log.next_offset_for_tests(),
-            next,
-            "the offset the next append gets"
-        );
+        assert_eq!(log.next_offset(), next, "the offset the next append gets");
         let append = |next: &mut u64| {
             let offset = *next;
-            assert_eq!(
-                log.next_offset_for_tests(),
-                offset,
-                "next_offset follows each append"
-            );
+            assert_eq!(log.next_offset(), offset, "next_offset follows each append");
             *next += 1;
-            (offset, log.append(&entry(offset)))
+            (offset, log.append(offset, &entry(offset)))
         };
         let pending: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
             .map(|_| append(&mut next))
@@ -185,7 +177,7 @@ async fn truncates_racing_appends_and_cursors() {
             let mut truncate = Box::pin(log.truncate(head));
             start(&mut truncate).await;
             for _ in 0..compio_sim::rand::range(0..10) {
-                let late = log.append(&entry(next)).await;
+                let late = log.append(log.next_offset(), &entry(next)).await;
                 assert!(
                     matches!(late, Err(Error::OutOfRange { .. })),
                     "an append after the truncate is called: {late:?}"
@@ -279,7 +271,10 @@ async fn end_while_busy(log: &Log, delete: bool) -> Option<u64> {
         assert!(at <= log.head(), "a reader stopped inside the log");
     }
     assert!(
-        matches!(log.append(b"late").await, Err(Error::Closed)),
+        matches!(
+            log.append(log.next_offset(), b"late").await,
+            Err(Error::Closed)
+        ),
         "no append after the end"
     );
     assert!(matches!(log.cursor(0), Err(Error::Closed)), "nor a cursor");
@@ -332,13 +327,13 @@ async fn appends_after_a_truncate_is_called_never_succeed_and_vanish() {
         let to = if compio_sim::rand::chance(0.3) {
             compio_sim::rand::range(0..log.first_offset() + 1)
         } else {
-            compio_sim::rand::range(log.first_offset()..log.next_offset_for_tests() + 1)
+            compio_sim::rand::range(log.first_offset()..log.next_offset() + 1)
         };
         let mut rewind: Pin<Box<dyn Future<Output = Result<(), Error>>>> =
             Box::pin(log.truncate(to));
         start(&mut rewind).await;
         let late: Vec<(u64, Append)> = (0..compio_sim::rand::range(1..20))
-            .map(|_| (log.next_offset_for_tests(), appender.append()))
+            .map(|_| (log.next_offset(), appender.append()))
             .collect();
         if compio_sim::rand::chance(0.5) {
             pause(3).await;
@@ -410,7 +405,9 @@ async fn load_held_across_truncate(format: Format, cut: u64) {
     let builder = || settings.builder(dir).format(format).prefetch(0);
     let log = builder().open().await.expect("opens");
     for offset in 0..ENTRIES {
-        log.append(&replaced(offset, true)).await.expect("appends");
+        log.append(log.next_offset(), &replaced(offset, true))
+            .await
+            .expect("appends");
     }
     log.close().await.expect("closes");
     // Reopened, nothing of the sealed segment 0 is cached: the cursor's
@@ -426,7 +423,9 @@ async fn load_held_across_truncate(format: Format, cut: u64) {
     log.truncate(cut).await.expect("truncates");
     truncated.set(true);
     for offset in cut..ENTRIES {
-        log.append(&replaced(offset, false)).await.expect("appends");
+        log.append(log.next_offset(), &replaced(offset, false))
+            .await
+            .expect("appends");
     }
     let joined = compio::runtime::spawn(read_entries(cursor(), ENTRIES - cut, truncated.clone()));
     compio::time::sleep(hold * 2).await;

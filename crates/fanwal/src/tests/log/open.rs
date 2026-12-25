@@ -314,7 +314,10 @@ async fn the_go_wal_golden_log_reads_and_goes_on() {
                 assert_eq!(read.meta().checksum, None, "no CRC before V1");
             }
         }
-        let appended = log.append(b"fanwal").await.expect("appends");
+        let appended = log
+            .append(log.next_offset(), b"fanwal")
+            .await
+            .expect("appends");
         assert_eq!(
             appended.previous_checksum,
             Some(tail_crc),
@@ -877,9 +880,13 @@ async fn a_tail_chunk_not_kept_by_recovery_is_read_into_the_cache() {
     let dir = temp_dir();
     let log = v1_builder(dir.path()).open().await.expect("opens");
     for _ in 0..30 {
-        log.append(&[1; 1000]).await.expect("appends");
+        log.append(log.next_offset(), &[1; 1000])
+            .await
+            .expect("appends");
     }
-    log.append(&[2; 40_000]).await.expect("appends");
+    log.append(log.next_offset(), &[2; 40_000])
+        .await
+        .expect("appends");
     drop(log);
     // Damage the large record: recovery reads the three chunks it spans
     // before dropping it, and keeps the last two.

@@ -289,7 +289,9 @@ async fn a_log_without_a_provider_records_nothing() {
         .open()
         .await
         .expect("opens");
-    log.append(b"entry").await.expect("appends");
+    log.append(log.next_offset(), b"entry")
+        .await
+        .expect("appends");
     read_all(&log, 0, 1).await;
     assert!(
         collect_all()
@@ -408,17 +410,20 @@ async fn failed_appends_are_counted_by_what_went_wrong() {
         .open()
         .await
         .expect("opens");
-    let too_large = log.append(&vec![0; 32 << 10]).await;
+    let too_large = log.append(log.next_offset(), &vec![0; 32 << 10]).await;
     assert!(
         matches!(too_large, Err(Error::EntryTooLarge { .. })),
         "{too_large:?}"
     );
     // A future dropped unpolled was counted when `append` refused it.
-    drop(log.append(&vec![0; 32 << 10]));
+    drop(log.append(log.next_offset(), &vec![0; 32 << 10]));
     let handle = log.clone();
     log.close().await.expect("closes");
     assert!(
-        matches!(handle.append(b"late").await, Err(Error::Closed)),
+        matches!(
+            handle.append(handle.next_offset(), b"late").await,
+            Err(Error::Closed)
+        ),
         "closed"
     );
 
@@ -440,12 +445,14 @@ async fn a_failed_append_is_counted_once_and_so_is_the_recovery() {
         libc::EIO,
         OpFilter::any().under(dir).kinds([DiskOp::Write]),
     );
-    let append = log.append(b"lost");
+    let append = log.append(log.next_offset(), b"lost");
     assert!(
         matches!(append.await, Err(Error::WriteFailed(_))),
         "the write failed"
     );
-    log.append(b"kept").await.expect("the log recovered");
+    log.append(log.next_offset(), b"kept")
+        .await
+        .expect("the log recovered");
     Disk::current().stop_failing();
 
     let points = run.collect(DIR);
@@ -808,7 +815,9 @@ async fn a_failed_before_trim_is_counted_and_skips_the_trim() {
     let points = counted(&run, "fanwal.trim.errors", &[("error.type", "before_trim")]).await;
     assert_eq!(get(&points, "fanwal.trims", &[]), 0, "nothing trimmed");
     assert_eq!(log.first_offset(), 0, "every segment kept");
-    log.append(&entry(2000)).await.expect("the log goes on");
+    log.append(log.next_offset(), &entry(2000))
+        .await
+        .expect("the log goes on");
     log.close().await.expect("closes");
 }
 
@@ -836,7 +845,7 @@ async fn a_failed_index_write_is_counted_and_the_log_goes_on() {
             .kinds([DiskOp::Write]),
     );
     append_all(&log, 0..2000).await;
-    log.append(&entry(2000))
+    log.append(log.next_offset(), &entry(2000))
         .await
         .expect("the log goes on after the failed index write");
     log.close().await.expect("closes");

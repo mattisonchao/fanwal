@@ -526,7 +526,7 @@ async fn a_v2_record_cut_short_is_damage() {
     // disk.
     let big = vec![7; 15 << 10];
     for _ in 0..3 {
-        log.append(&big).await.expect("appends");
+        log.append(log.next_offset(), &big).await.expect("appends");
     }
     drop(log);
     let path = Format::V2.segment_path(dir.path(), 0);

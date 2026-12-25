@@ -47,12 +47,12 @@ async fn backlog_and_appends_during_roll_overs(
     let mut appends = Vec::new();
     let mut bytes = 0;
     while bytes < segments * segment_size {
-        let offset = log.next_offset_for_tests();
+        let offset = log.next_offset();
         let entry = entry(offset);
         bytes += entry.len() as u64;
-        appends.push((offset, log.append(&entry)));
+        appends.push((offset, log.append(log.next_offset(), &entry)));
     }
-    let backlog_end = log.next_offset_for_tests();
+    let backlog_end = log.next_offset();
     let during = Rc::new(RefCell::new(Vec::new()));
     let appender = {
         let log = log.clone();
@@ -65,10 +65,10 @@ async fn backlog_and_appends_during_roll_overs(
                 if log.head() >= backlog_end {
                     after -= 1;
                 }
-                let offset = log.next_offset_for_tests();
+                let offset = log.next_offset();
                 during
                     .borrow_mut()
-                    .push((offset, log.append(&entry(offset))));
+                    .push((offset, log.append(offset, &entry(offset))));
                 pause(3).await;
             }
         })

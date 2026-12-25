@@ -67,6 +67,10 @@ fn a_duplicate_is_the_same_error() {
             file: PathBuf::from("/wal/0.txn"),
         },
         Error::Io(io::Error::new(io::ErrorKind::StorageFull, "full")),
+        Error::OutOfOrder {
+            offset: 3,
+            expected: 2,
+        },
     ];
     for error in &errors {
         let copy = error.duplicate();

@@ -55,7 +55,7 @@ fn entry(offset: u64) -> Vec<u8> {
 async fn append_all(log: &Log, offsets: Range<u64>) {
     let appends: Vec<_> = offsets
         .clone()
-        .map(|offset| log.append(&entry(offset)))
+        .map(|offset| log.append(offset, &entry(offset)))
         .collect();
     for (append, offset) in appends.into_iter().zip(offsets) {
         assert_eq!(append.await.expect("appends").offset, offset, "in order");
@@ -552,7 +552,9 @@ async fn v1_reads_the_go_golden_segment() {
         assert_eq!(read.meta().checksum, Some(previous), "Go's chain");
     }
     // The chain continues from Go's last record.
-    log.append(b"after go").await.expect("appends");
+    log.append(log.next_offset(), b"after go")
+        .await
+        .expect("appends");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
         read.meta().checksum,
@@ -592,7 +594,9 @@ async fn v1_migrates_to_v2_and_never_back() {
         "new segments are V2"
     );
     for offset in 300..600 {
-        log.append(&small(offset)).await.expect("appends");
+        log.append(log.next_offset(), &small(offset))
+            .await
+            .expect("appends");
     }
     read_chain(&log, 0, 300, 0).await;
     let mut cursor = log.cursor(298).expect("a cursor in V1");
@@ -634,7 +638,9 @@ async fn v1_migrates_to_v2_and_never_back() {
         .expect("moves to V2");
     log.truncate(250).await.expect("truncates");
     for offset in 250..260 {
-        log.append(&small(offset)).await.expect("appends");
+        log.append(log.next_offset(), &small(offset))
+            .await
+            .expect("appends");
     }
     read_chain(&log, 0, 250, 0).await;
     assert!(
@@ -669,8 +675,8 @@ async fn v1_options_are_checked() {
         .expect("opens");
     // The largest entry fills a segment by itself.
     let big = vec![7; segment - 12];
-    log.append(b"x").await.expect("appends");
-    log.append(&big).await.expect("appends");
+    log.append(log.next_offset(), b"x").await.expect("appends");
+    log.append(log.next_offset(), &big).await.expect("appends");
     assert_eq!(files(dir).await.0, vec![0, 1], "a segment of its own");
     let mut cursor = log.cursor(1).expect("a cursor at 1");
     let read = cursor.next().await.expect("reads").expect("an entry");
@@ -704,7 +710,7 @@ async fn v1_empty_segment_is_dropped_when_migrating() {
         "a V2 segment takes its place"
     );
     read_chain(&log, 0, last, 0).await;
-    log.append(b"v2").await.expect("appends");
+    log.append(log.next_offset(), b"v2").await.expect("appends");
     log.close().await.expect("closes");
 
     // A new, empty V1 log moves to V2 at offset 0.
@@ -721,7 +727,7 @@ async fn v1_empty_segment_is_dropped_when_migrating() {
         .await
         .expect("moves to V2");
     assert_eq!(files(dir).await, (vec![], vec![]), "no V1 file left");
-    log.append(b"v2").await.expect("appends");
+    log.append(log.next_offset(), b"v2").await.expect("appends");
 }
 
 #[compio_sim::test]

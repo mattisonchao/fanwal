@@ -82,7 +82,7 @@ async fn roll(log: &Log) {
     let active = bases(log).last().copied();
     while bases(log).last().copied() == active {
         let offset = log.head();
-        log.append(&entry(offset)).await.expect("appends");
+        log.append(offset, &entry(offset)).await.expect("appends");
     }
 }
 
@@ -203,9 +203,11 @@ async fn on_failed_gets_the_cause_once() {
         .open()
         .await
         .expect("opens");
-    log.append(b"entry").await.expect("appends");
+    log.append(log.next_offset(), b"entry")
+        .await
+        .expect("appends");
     log.inject_writer_panic();
-    let failed = log.append(b"late").await;
+    let failed = log.append(log.next_offset(), b"late").await;
     assert!(failed.is_err(), "the log stopped");
     let _ = log.truncate(0).await;
     until("told", || {

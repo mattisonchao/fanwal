@@ -80,7 +80,9 @@ pub(crate) fn trim_command(args: &Args) -> Result<(), String> {
 /// latency.
 async fn append_batch(log: &Log, entry: &[u8], batch: usize) -> Result<Duration, String> {
     let began = Instant::now();
-    let pending: Vec<_> = (0..batch).map(|_| log.append(entry)).collect();
+    let pending: Vec<_> = (0..batch)
+        .map(|_| log.append(log.next_offset(), entry))
+        .collect();
     for append in pending {
         append.await.map_err(|error| error.to_string())?;
     }

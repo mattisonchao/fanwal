@@ -380,12 +380,16 @@ async fn entries_truncated_away_stay_gone_when_the_same_bytes_follow() {
         } else {
             entry(offset)
         };
-        log.append(&bytes).await.expect("appends");
+        log.append(log.next_offset(), &bytes)
+            .await
+            .expect("appends");
     }
     log.truncate(3).await.expect("truncates");
     // The same entry again: its record is the one the truncate cut at,
     // byte for byte, so the old records after it would chain from it.
-    log.append(&large).await.expect("appends");
+    log.append(log.next_offset(), &large)
+        .await
+        .expect("appends");
     log.close().await.expect("closes");
     let log = builder(dir.path()).open().await.expect("reopens");
     assert_eq!(log.head(), 4, "the entries truncated away stay gone");
@@ -603,7 +607,9 @@ async fn v1_truncate_in_the_segment_being_written_keeps_its_index_in_step() {
 async fn close_writes_the_open_batch_first() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    let appends: Vec<_> = (0..20).map(|offset| log.append(&entry(offset))).collect();
+    let appends: Vec<_> = (0..20)
+        .map(|offset| log.append(offset, &entry(offset)))
+        .collect();
     let trim = {
         let log = log.clone();
         compio::runtime::spawn(async move { log.trim(0).await })
@@ -1043,7 +1049,7 @@ async fn a_roll_over_that_cant_make_its_segment_fails_its_batch_and_goes_on() {
     // Appends until one needs a new segment, which can't be made.
     let mut offset = 20;
     let failed = loop {
-        match log.append(&entry(offset)).await {
+        match log.append(offset, &entry(offset)).await {
             Ok(_) => offset += 1,
             Err(error) => break error,
         }
@@ -1060,7 +1066,10 @@ async fn a_roll_over_that_cant_make_its_segment_fails_its_batch_and_goes_on() {
     let head = log.head();
     assert_eq!(head, offset, "what was acknowledged, and no more");
     assert!(
-        matches!(log.append(&entry(offset)).await, Err(Error::WriteFailed(_))),
+        matches!(
+            log.append(offset, &entry(offset)).await,
+            Err(Error::WriteFailed(_))
+        ),
         "the roll-over fails again"
     );
     read_all(&log, 0, head).await;
@@ -1164,7 +1173,7 @@ async fn a_writer_panic_stops_the_log_with_its_cause() {
     append_all(&log, 0..3).await;
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     let shared = shared(&log);
-    let pending = log.append(b"not written");
+    let pending = log.append(log.next_offset(), b"not written");
     log.inject_writer_panic();
     // A command queued behind the panic, which no one will run.
     let queued = Rc::new(Reply::new());
@@ -1187,7 +1196,7 @@ async fn a_writer_panic_stops_the_log_with_its_cause() {
         "the command waiting for the writer fails: {queued:?}"
     );
     assert!(shared.state.borrow().writer_stopped, "the writer is gone");
-    let late = log.append(b"late").await;
+    let late = log.append(log.next_offset(), b"late").await;
     assert!(
         late.as_ref().is_err_and(panicked),
         "later appends: {late:?}"
@@ -1388,7 +1397,10 @@ async fn a_full_disk_ends_the_generation_of_the_appends_not_written() {
             "its appends were dropped for a full disk"
         );
     }
-    let next = log.append(b"next").await.expect("the log goes on");
+    let next = log
+        .append(log.next_offset(), b"next")
+        .await
+        .expect("the log goes on");
     assert_eq!(next.offset, 3, "at the head");
 }
 

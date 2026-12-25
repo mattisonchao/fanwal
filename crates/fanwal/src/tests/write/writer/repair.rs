@@ -37,7 +37,9 @@ impl Hooks for Failures {
 /// Appends `lost(offset)` for each offset, as one batch, and checks that
 /// every append fails with [`Error::WriteFailed`].
 async fn append_failing(log: &Log, offsets: std::ops::Range<u64>) {
-    let appends: Vec<_> = offsets.map(|offset| log.append(&lost(offset))).collect();
+    let appends: Vec<_> = offsets
+        .map(|offset| log.append(offset, &lost(offset)))
+        .collect();
     for append in appends {
         let result = append.await;
         assert!(
@@ -87,7 +89,10 @@ async fn write_then_sync_fail_then_recover(make: fn(&Path) -> LogBuilder) {
         .await
         .expect("opens");
     append_all(&log, 0..5).await;
-    let before: EntryMeta = log.append(&entry(5)).await.expect("appends");
+    let before: EntryMeta = log
+        .append(log.next_offset(), &entry(5))
+        .await
+        .expect("appends");
 
     inject(&[Fault::Write]);
     append_failing(&log, 6..9).await;
@@ -97,7 +102,7 @@ async fn write_then_sync_fail_then_recover(make: fn(&Path) -> LogBuilder) {
     assert_eq!(log.head(), 6, "the head never moves past durable data");
 
     let after = log
-        .append(&entry(6))
+        .append(log.next_offset(), &entry(6))
         .await
         .expect("the log took appends again");
     assert_eq!(after.offset, 6, "the offsets go on with no hole");
@@ -236,12 +241,15 @@ async fn a_failed_truncate_is_finished(make: fn(&Path) -> LogBuilder) {
     );
     compio::time::sleep(FIRST_BACKOFF + Duration::from_millis(5)).await;
     // Made while the truncate wasn't finished: the truncate drops it.
-    let dropped = log.append(&entry(40)).await;
+    let dropped = log.append(log.next_offset(), &entry(40)).await;
     assert!(
         matches!(dropped, Err(Error::OutOfRange { head: 25 })),
         "the recovery finished the truncate, which dropped the append: {dropped:?}"
     );
-    let next = log.append(&entry(25)).await.expect("appends again");
+    let next = log
+        .append(log.next_offset(), &entry(25))
+        .await
+        .expect("appends again");
     assert_eq!(next.offset, 25, "after the new head");
     assert_eq!(log.head(), 26, "the truncate is done");
     read_all(&log, 0, 26).await;
@@ -326,7 +334,7 @@ async fn a_close_after_a_recovery_succeeds() {
     let log = builder(dir.path()).open().await.expect("opens");
     append_all(&log, 0..10).await;
     inject(&[Fault::Write]);
-    let failing = log.append(&lost(10));
+    let failing = log.append(log.next_offset(), &lost(10));
     log.clone().close().await.expect("closes");
     assert!(
         matches!(failing.await, Err(Error::WriteFailed(_))),
@@ -404,7 +412,7 @@ async fn a_failed_roll_over_removes_its_file(make: fn(&Path) -> LogBuilder) {
     inject(&[Fault::RollOver, Fault::Cleanup, Fault::Repair]);
     let mut offset = 0;
     let failed = loop {
-        match log.append(&entry(offset)).await {
+        match log.append(offset, &entry(offset)).await {
             Ok(_) => offset += 1,
             Err(error) => break error,
         }

@@ -59,12 +59,12 @@ fn draw_format() -> Format {
 /// failed. `true` when the whole batch succeeded.
 async fn batch(log: &Log, model: &mut Model) -> bool {
     model.attempt += 1;
-    let first = log.next_offset_for_tests();
+    let first = log.next_offset();
     assert_eq!(first, model.head, "a batch starts at the head");
     let pending: Vec<_> = (first..first + compio_sim::rand::range(1..8))
         .map(|offset| {
             let bytes = entry_bytes(offset, model.attempt);
-            let append = log.append(&bytes);
+            let append = log.append(offset, &bytes);
             (bytes, append)
         })
         .collect();

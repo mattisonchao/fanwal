@@ -36,7 +36,7 @@ pub(crate) fn write_command(args: &Args) -> Result<(), String> {
                         .map_err(|_| format!("{op}: can't parse {arg:?}"))
                 };
                 match op {
-                    "append" => appends.push(log.append(&from_hex(arg)?)),
+                    "append" => appends.push(log.append(log.next_offset(), &from_hex(arg)?)),
                     "truncate" => log
                         .truncate(number()?)
                         .await

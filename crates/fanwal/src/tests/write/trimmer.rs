@@ -23,7 +23,7 @@ async fn roll(log: &Log) {
     while bases(log).last().copied() == active {
         let offset = log.head();
         let got = log
-            .append(&entry(offset))
+            .append(log.next_offset(), &entry(offset))
             .await
             .expect("the append succeeds")
             .offset;

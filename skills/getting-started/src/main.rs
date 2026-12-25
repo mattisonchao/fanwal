@@ -31,11 +31,12 @@ async fn main() -> Result<(), Error> {
         Ok::<_, Error>(())
     });
 
-    // Appends are copied at once and resolve when durable. Started together,
-    // they share one write.
-    let first = log.append(b"first");
-    let second = log.append(b"second");
-    let third = log.append(b"third");
+    // Each append carries its offset, the log's next one. Appends are
+    // copied at once and resolve when durable. Started together, they share
+    // one write.
+    let first = log.append(log.next_offset(), b"first");
+    let second = log.append(log.next_offset(), b"second");
+    let third = log.append(log.next_offset(), b"third");
     println!(
         "durable at {}, {}, {}",
         first.await?.offset,
@@ -85,7 +86,7 @@ async fn main() -> Result<(), Error> {
         .await?;
     let entry = [7; 1000];
     for _ in 0..300 {
-        let offset = log.append(&entry).await?.offset;
+        let offset = log.append(log.next_offset(), &entry).await?.offset;
         applied.set(offset);
     }
     // The trim runs beside the writer; give it a moment.

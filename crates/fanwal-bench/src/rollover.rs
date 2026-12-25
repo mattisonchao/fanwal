@@ -54,7 +54,7 @@ pub(crate) fn rollover_command(args: &Args) -> Result<(), String> {
             let deadline = start + Duration::from_secs(seconds);
             while Instant::now() < deadline {
                 let began = Instant::now();
-                let pending: Vec<_> = (0..batch).map(|_| log.append(&entry)).collect();
+                let pending: Vec<_> = (0..batch).map(|_| log.append(log.next_offset(), &entry)).collect();
                 for append in pending {
                     append.await.map_err(|error| error.to_string())?;
                 }

@@ -38,13 +38,24 @@ impl Log {
         LogBuilder::new(dir.into())
     }
 
-    /// Copies `entry` into the open batch at once and returns a future that
-    /// resolves, when the batch is durable, to the entry's
-    /// [`EntryMeta`](crate::EntryMeta): its offset and, in V1, its record's CRCs.
-    /// The future borrows nothing, and dropping it doesn't cancel the write.
-    /// Entries get offsets in the order `append` is called.
+    /// Appends `entry` at `offset`, which must be the log's
+    /// [next offset](Log::next_offset): copies it into the open batch at
+    /// once and returns a future that resolves, when the batch is durable,
+    /// to the entry's [`EntryMeta`](crate::EntryMeta): its offset (always
+    /// `offset`) and, in V1, its record's CRCs. The future borrows nothing,
+    /// and dropping it doesn't cancel the write.
     ///
-    /// The future fails with [`Error::Io`] of kind
+    /// The offset is checked at the call. When it isn't the next offset,
+    /// the future resolves at once to [`Error::OutOfOrder`]: nothing is
+    /// written, no offset is taken, and no other append, made before or
+    /// after, is affected. `log.append(log.next_offset(), entry)` with no
+    /// `.await` in between is never refused for its order. After a failed
+    /// write, a full disk or a truncate, the next offset goes back to the
+    /// head, so appends that still carry the offsets given before are
+    /// refused rather than written at offsets that aren't theirs.
+    ///
+    /// The future fails with [`Error::OutOfOrder`] (nothing written),
+    /// [`Error::Io`] of kind
     /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) for an empty entry
     /// (nothing written: a V1 record of size 0 reads as the end of a segment),
     /// [`Error::EntryTooLarge`] (nothing written),
@@ -54,7 +65,7 @@ impl Log {
     /// write or sync failed (never read; the log recovers, retry),
     /// [`Error::Failed`] once the log stopped for good, or
     /// [`Error::Closed`].
-    pub fn append(&self, entry: &[u8]) -> Append {
+    pub fn append(&self, offset: u64, entry: &[u8]) -> Append {
         if entry.is_empty() {
             return self.failed(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -85,7 +96,11 @@ impl Log {
             drop(state);
             return self.failed(Error::OutOfRange { head });
         }
-        let offset = state.next_offset;
+        let expected = state.next_offset;
+        if offset != expected {
+            drop(state);
+            return self.failed(Error::OutOfOrder { offset, expected });
+        }
         state.next_offset += 1;
         state
             .open_batch
@@ -200,13 +215,12 @@ impl Log {
         self.shared.state.borrow().head
     }
 
-    /// The offset the next [`append`](Log::append) will get: the head plus
-    /// the entries appended and not yet durable. Only under `--cfg
-    /// compio_sim`, for tests that tie an entry's bytes to its offset.
-    #[cfg(compio_sim)]
-    #[doc(hidden)]
+    /// The offset the next [`append`](Log::append) must carry: the head
+    /// plus the appends taken and not yet durable or dropped. After a
+    /// failed write ([`Error::WriteFailed`]), a full disk
+    /// ([`Error::DiskFull`]) or a truncate, it is the head again.
     #[must_use]
-    pub fn next_offset_for_tests(&self) -> u64 {
+    pub fn next_offset(&self) -> u64 {
         self.shared.state.borrow().next_offset
     }
 

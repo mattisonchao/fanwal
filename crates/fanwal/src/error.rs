@@ -35,6 +35,19 @@ pub enum Error {
         /// The largest entry the log takes.
         max: usize,
     },
+    /// An append carried an offset other than the log's
+    /// [next offset](crate::Log::next_offset); nothing was written, and no
+    /// other append is affected. After a failed write
+    /// ([`Error::WriteFailed`]), a full disk ([`Error::DiskFull`]) or a
+    /// truncate, the next offset goes back to the head: appends that carry
+    /// the offsets given before get this error.
+    #[error("an append at offset {offset}, but the next offset is {expected}")]
+    OutOfOrder {
+        /// The offset the append carried.
+        offset: u64,
+        /// The log's next offset.
+        expected: u64,
+    },
     /// The disk had no room for the next segment. The appends that needed
     /// it fail with this error, and so do the appends made before the
     /// failure and not yet durable; nothing of theirs was written. The log
@@ -133,6 +146,10 @@ impl Error {
             Error::EntryTooLarge { size, max } => Error::EntryTooLarge {
                 size: *size,
                 max: *max,
+            },
+            Error::OutOfOrder { offset, expected } => Error::OutOfOrder {
+                offset: *offset,
+                expected: *expected,
             },
             Error::DiskFull => Error::DiskFull,
             Error::WriteFailed(cause) => Error::WriteFailed(cause.clone()),

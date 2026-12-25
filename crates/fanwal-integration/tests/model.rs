@@ -475,7 +475,7 @@ async fn random_operations_match_a_model() {
                 let append = |model: &mut Model, appends: &mut Vec<_>| {
                     let bytes = model.next_entry();
                     let len = bytes.len() as u64;
-                    appends.push((model.head, log.append(&bytes)));
+                    appends.push((model.head, log.append(log.next_offset(), &bytes)));
                     model.push(bytes);
                     len
                 };
@@ -505,7 +505,7 @@ async fn random_operations_match_a_model() {
                 let mut appends = Vec::new();
                 for _ in 0..count {
                     let bytes = model.next_entry();
-                    appends.push((model.head, log.append(&bytes)));
+                    appends.push((model.head, log.append(log.next_offset(), &bytes)));
                     model.push(bytes);
                 }
                 for (offset, append) in appends {
@@ -644,7 +644,10 @@ async fn random_operations_match_a_model() {
                 }
                 held.cursors.clear();
                 assert!(
-                    matches!(before.append(b"late").await, Err(Error::Closed)),
+                    matches!(
+                        before.append(before.next_offset(), b"late").await,
+                        Err(Error::Closed)
+                    ),
                     "closed"
                 );
                 opening += 1;
@@ -929,7 +932,10 @@ async fn crash_life(
                         acked: 0,
                     },
                 );
-                let appends: Vec<_> = bytes.iter().map(|bytes| log.append(bytes)).collect();
+                let appends: Vec<_> = bytes
+                    .iter()
+                    .map(|bytes| log.append(log.next_offset(), bytes))
+                    .collect();
                 for (acked, append) in appends.into_iter().enumerate() {
                     let got = settle!(append.await);
                     assert_eq!(

@@ -79,7 +79,7 @@ async fn run(log: &Log, op: Op) -> Result<(), Error> {
         Op::Append(count) => {
             let head = log.head();
             let appends: Vec<_> = (head..head + count)
-                .map(|offset| log.append(&common::entry(offset)))
+                .map(|offset| log.append(offset, &common::entry(offset)))
                 .collect();
             for append in appends {
                 append.await?;

@@ -135,7 +135,7 @@ pub(crate) fn child_command(args: &Args) -> Result<(), String> {
                         let offset = {
                             let offset = next.get();
                             next.set(offset + 1);
-                            let append = log.append(&entry(offset, SIZE));
+                            let append = log.append(log.next_offset(), &entry(offset, SIZE));
                             append.await
                         };
                         let Ok(appended) = offset else { break };

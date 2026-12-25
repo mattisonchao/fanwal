@@ -136,7 +136,10 @@ async fn before_v1_the_go_golden_log_reads_and_goes_on() {
         log
     };
     let log = read(Format::V1, &expected).await;
-    let appended = log.append(b"fanwal").await.expect("appends");
+    let appended = log
+        .append(log.next_offset(), b"fanwal")
+        .await
+        .expect("appends");
     assert_eq!(
         appended.previous_checksum,
         Some(last.crc),
@@ -151,7 +154,7 @@ async fn before_v1_the_go_golden_log_reads_and_goes_on() {
         .expect("closes");
     // Then on to V2, the old segments still read.
     let log = read(Format::V2, &expected).await;
-    log.append(b"v2").await.expect("appends");
+    log.append(log.next_offset(), b"v2").await.expect("appends");
     expected.push(b"v2".to_vec());
     drop(log);
     read(Format::V2, &expected).await;

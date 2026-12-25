@@ -35,6 +35,13 @@ fn every_kind() -> Vec<(Error, &'static str)> {
             "unsupported_format",
         ),
         (Error::BelowCommit { commit: 1 }, "below_commit"),
+        (
+            Error::OutOfOrder {
+                offset: 2,
+                expected: 1,
+            },
+            "out_of_order",
+        ),
         (Error::DiskFull, "disk_full"),
         (
             Error::WriteFailed(Arc::new(io::Error::other("disk"))),

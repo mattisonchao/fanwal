@@ -93,7 +93,10 @@ async fn follower(link: Rc<Link>, settings: Settings, format: Format) {
             Some((to, _)) if to != boot => {}
             Some((_, Message::Entry(offset, bytes))) => {
                 assert_eq!(offset, next, "the leader sends in order, from the ack");
-                let appended = log.append(&bytes).await.expect("the follower appends");
+                let appended = log
+                    .append(log.next_offset(), &bytes)
+                    .await
+                    .expect("the follower appends");
                 assert_eq!(appended.offset, offset, "the follower's offsets follow");
                 next = offset + 1;
                 quorum.set(offset);

@@ -102,7 +102,7 @@ pub fn entry(offset: u64) -> Vec<u8> {
 }
 
 /// Appends with the entry bytes of the offset each append gets, which
-/// `Log::next_offset_for_tests` tells.
+/// `Log::next_offset` tells.
 #[derive(Clone)]
 pub struct Appender {
     log: Log,
@@ -115,7 +115,8 @@ impl Appender {
 
     /// Appends the next entry; the future resolves to its offset.
     pub fn append(&self) -> Append {
-        self.log.append(&entry(self.log.next_offset_for_tests()))
+        let offset = self.log.next_offset();
+        self.log.append(offset, &entry(offset))
     }
 }
 
@@ -171,7 +172,7 @@ impl Settings {
 pub async fn append_all(log: &Log, offsets: Range<u64>) {
     let appends: Vec<_> = offsets
         .clone()
-        .map(|offset| log.append(&entry(offset)))
+        .map(|offset| log.append(offset, &entry(offset)))
         .collect();
     for (append, offset) in appends.into_iter().zip(offsets) {
         let got = append.await.expect("the append succeeds").offset;

@@ -25,7 +25,7 @@ let log = Log::builder("/data/wal")
     .open()
     .await?;
 // In V1 an append resolves to its record's CRC too.
-let appended = log.append(b"entry").await?;
+let appended = log.append(log.next_offset(), b"entry").await?;
 let mut cursor = log.cursor(appended.offset)?;
 let entry = cursor.next().await?.expect("the entry");
 assert_eq!(entry.meta().checksum, appended.checksum);

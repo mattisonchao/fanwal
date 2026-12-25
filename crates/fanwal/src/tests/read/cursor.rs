@@ -51,7 +51,7 @@ fn payload(offset: u64, size: usize) -> Vec<u8> {
 async fn append_sizes(log: &Log, sizes: &[usize]) {
     for (offset, size) in (0..).zip(sizes) {
         let got = log
-            .append(&payload(offset, *size))
+            .append(log.next_offset(), &payload(offset, *size))
             .await
             .expect("appends")
             .offset;
@@ -119,7 +119,7 @@ async fn a_v1_header_straddling_a_chunk_is_joined_as_the_writer_fills_it() {
     // A cursor that waits at the head reads each record as it comes,
     // including the one whose header is cut by the end of a chunk.
     for (offset, size) in (0..).zip(&sizes) {
-        let appended = log.append(&payload(offset, *size));
+        let appended = log.append(log.next_offset(), &payload(offset, *size));
         let read = cursor
             .next()
             .await
@@ -220,7 +220,7 @@ async fn a_cursor_finds_its_place_again_after_a_truncate() {
         "a cursor past the new head is out of range"
     );
     for offset in 20..40 {
-        let appended = log.append(format!("new {offset}").as_bytes());
+        let appended = log.append(log.next_offset(), format!("new {offset}").as_bytes());
         assert_eq!(appended.await.expect("appends").offset, offset, "in order");
     }
     for offset in 10..20 {
@@ -431,7 +431,9 @@ async fn v1_entries_carry_the_crc_they_chain_from() {
         .await
         .expect("opens");
     for offset in 1000..1010 {
-        log.append(&payload(offset, 100)).await.expect("appends");
+        log.append(log.next_offset(), &payload(offset, 100))
+            .await
+            .expect("appends");
     }
     read_chain(&log, 1000, 1010, 0x1234_5678).await;
 }
@@ -440,7 +442,9 @@ async fn v1_entries_carry_the_crc_they_chain_from() {
 async fn v2_entries_have_no_crcs() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    log.append(b"entry").await.expect("appends");
+    log.append(log.next_offset(), b"entry")
+        .await
+        .expect("appends");
     let mut cursor = log.cursor(0).expect("a cursor at the start");
     let read = cursor.next().await.expect("reads").expect("an entry");
     assert_eq!(
@@ -453,7 +457,9 @@ async fn v2_entries_have_no_crcs() {
 /// Appends four entries of 10 000 bytes of `fill` in one batch: one record
 /// of more than a block, so a cursor joins it from fragments.
 async fn append_joined_record(log: &Log, fill: u8) {
-    let appends: Vec<_> = (0..4).map(|_| log.append(&[fill; 10_000])).collect();
+    let appends: Vec<_> = (0..4)
+        .map(|_| log.append(log.next_offset(), &[fill; 10_000]))
+        .collect();
     for append in appends {
         append.await.expect("appends");
     }
@@ -584,7 +590,11 @@ fn written(log: &Log, base: u64) -> u64 {
 /// the next.
 async fn append_each(log: &Log, payloads: &[Vec<u8>]) {
     for (offset, payload) in (log.head()..).zip(payloads) {
-        let got = log.append(payload).await.expect("appends").offset;
+        let got = log
+            .append(log.next_offset(), payload)
+            .await
+            .expect("appends")
+            .offset;
         assert_eq!(got, offset, "offsets in order");
     }
 }
@@ -667,7 +677,9 @@ async fn a_cursor_skips_the_padding_at_the_end_of_a_block() {
     append_each(&log, &payloads).await;
     assert_eq!(written(&log, 0), CHUNK as u64 - 5, "the plan");
     payloads.push(vec![7; 100]);
-    log.append(&payloads[3]).await.expect("appends");
+    log.append(log.next_offset(), &payloads[3])
+        .await
+        .expect("appends");
     read_payloads(&log, &payloads).await;
     shared(&log).cache.borrow_mut().clear();
     read_payloads(&log, &payloads).await;
@@ -824,7 +836,7 @@ async fn a_cursor_decodes_v1_records_in_runs() {
     let log = v1_builder(dir.path()).open().await.expect("opens");
     let count = V1_RUN + 44;
     let appends: Vec<_> = (0..count)
-        .map(|at| log.append(&payload(at as u64, 10)))
+        .map(|at| log.append(log.next_offset(), &payload(at as u64, 10)))
         .collect();
     for append in appends {
         append.await.expect("appends");
@@ -1164,7 +1176,7 @@ async fn a_rewind_after_a_truncate_reads_the_new_entries() {
     cursor.ack(9);
     log.truncate(20).await.expect("truncates");
     for offset in 20..40 {
-        let appended = log.append(format!("new {offset}").as_bytes());
+        let appended = log.append(log.next_offset(), format!("new {offset}").as_bytes());
         assert_eq!(appended.await.expect("appends").offset, offset, "in order");
     }
     cursor.rewind();
@@ -1195,7 +1207,7 @@ async fn a_truncate_below_the_ack_puts_the_rewind_out_of_range() {
         "the acked entries are gone"
     );
     for offset in 20..40 {
-        let appended = log.append(format!("new {offset}").as_bytes());
+        let appended = log.append(log.next_offset(), format!("new {offset}").as_bytes());
         assert_eq!(appended.await.expect("appends").offset, offset, "in order");
     }
     let read = cursor.next().await.expect("reads").expect("an entry");

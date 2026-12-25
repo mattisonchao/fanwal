@@ -37,7 +37,7 @@ use crate::log::recover::Barrier;
 ///     .quorum_commit_watch(&quorum)
 ///     .open()
 ///     .await?;
-/// let offset = log.append(b"entry").await?.offset;
+/// let offset = log.append(log.next_offset(), b"entry").await?.offset;
 /// // A quorum has the entry, then the state machine applies it.
 /// quorum.set(offset);
 /// applied.set(offset);

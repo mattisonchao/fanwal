@@ -25,7 +25,7 @@
 //! let log = Log::builder("/data/wal").open().await?;
 //!
 //! // Copied now; resolves once durable.
-//! let offset = log.append(encoded).await?.offset;
+//! let offset = log.append(log.next_offset(), encoded).await?.offset;
 //!
 //! let mut cursor = log.cursor(from)?;
 //! while let Some(entry) = cursor.next().await? {

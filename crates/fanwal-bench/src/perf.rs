@@ -45,7 +45,7 @@ pub(crate) fn perf_command(args: &Args) -> Result<(), String> {
             let deadline = start + Duration::from_secs(seconds);
             while Instant::now() < deadline {
                 let began = Instant::now();
-                let pending: Vec<_> = (0..batch).map(|_| log.append(&entry)).collect();
+                let pending: Vec<_> = (0..batch).map(|_| log.append(log.next_offset(), &entry)).collect();
                 for append in pending {
                     append.await.map_err(|error| error.to_string())?;
                 }
@@ -119,7 +119,9 @@ pub(crate) fn fill_command(args: &Args) -> Result<(), String> {
             let log = open_log(&dir, mode, format, segment_size, entry_bytes).await?;
             let mut written = 0u64;
             while written < total {
-                let pending: Vec<_> = (0..256).map(|_| log.append(&entry)).collect();
+                let pending: Vec<_> = (0..256)
+                    .map(|_| log.append(log.next_offset(), &entry))
+                    .collect();
                 for append in pending {
                     append.await.map_err(|error| error.to_string())?;
                 }
@@ -229,7 +231,7 @@ pub(crate) fn tail_command(args: &Args) -> Result<(), String> {
                 let nanos = u64::try_from(start.elapsed().as_nanos()).expect("short run");
                 entry[..8].copy_from_slice(&nanos.to_le_bytes());
                 for _ in 0..batch {
-                    pending.push(log.append(&entry));
+                    pending.push(log.append(log.next_offset(), &entry));
                 }
                 for append in pending {
                     append.await.map_err(|error| error.to_string())?;
@@ -297,7 +299,7 @@ pub(crate) fn stream_command(args: &Args) -> Result<(), String> {
                     latencies.push(began.elapsed());
                 }
                 // Appending doesn't wait; dropping the future doesn't cancel.
-                let append = log.append(&entry);
+                let append = log.append(log.next_offset(), &entry);
                 if next.is_multiple_of(SAMPLE_EVERY) {
                     sampled.push_back((next, Instant::now(), append));
                 }

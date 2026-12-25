@@ -146,7 +146,10 @@ async fn a_record_split_across_blocks_is_assembled() {
     let log = builder(dir.path()).open().await.expect("opens");
     let direct = shared(&log).direct;
     let big: Vec<Vec<u8>> = (0..5u8).map(|byte| vec![byte; 14_000]).collect();
-    let appends: Vec<_> = big.iter().map(|bytes| log.append(bytes)).collect();
+    let appends: Vec<_> = big
+        .iter()
+        .map(|bytes| log.append(log.next_offset(), bytes))
+        .collect();
     for append in appends {
         append.await.expect("the append succeeds");
     }

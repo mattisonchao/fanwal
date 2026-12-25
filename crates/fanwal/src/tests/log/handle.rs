@@ -9,8 +9,8 @@ use crate::testing::{WakeCount, append_all, builder, fail, is_test_failure, shar
 async fn append_hands_out_offsets_in_call_order_into_one_batch() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    let first = log.append(b"a");
-    let second = log.append(b"bb");
+    let first = log.append(log.next_offset(), b"a");
+    let second = log.append(log.next_offset(), b"bb");
     {
         let shared = shared(&log);
         let state = shared.state.borrow();
@@ -40,13 +40,13 @@ async fn an_entry_too_large_is_refused_without_an_offset() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
     let max = shared(&log).max_entry;
-    let refused = log.append(&vec![1; max + 1]).await;
+    let refused = log.append(log.next_offset(), &vec![1; max + 1]).await;
     assert!(
         matches!(refused, Err(Error::EntryTooLarge { size, max: limit }) if size == max + 1 && limit == max),
         "the size and the limit: {refused:?}"
     );
     assert_eq!(
-        log.append(&vec![1; max])
+        log.append(log.next_offset(), &vec![1; max])
             .await
             .expect("the largest entry fits")
             .offset,
@@ -59,7 +59,7 @@ async fn an_entry_too_large_is_refused_without_an_offset() {
 async fn an_empty_entry_is_refused_without_an_offset() {
     let dir = temp_dir();
     let log = builder(dir.path()).open().await.expect("opens");
-    let refused = log.append(&[]).await;
+    let refused = log.append(log.next_offset(), &[]).await;
     assert!(
         matches!(&refused, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
         "an empty entry is invalid input: {refused:?}"
@@ -69,7 +69,10 @@ async fn an_empty_entry_is_refused_without_an_offset() {
         "the empty entry went into no batch"
     );
     assert_eq!(
-        log.append(b"a").await.expect("appends").offset,
+        log.append(log.next_offset(), b"a")
+            .await
+            .expect("appends")
+            .offset,
         0,
         "the refused entry took no offset"
     );
@@ -81,14 +84,17 @@ async fn appends_after_a_failure_or_close_are_refused() {
     let log = builder(dir.path()).open().await.expect("opens");
     fail(&shared(&log));
     assert!(
-        log.append(b"x")
+        log.append(log.next_offset(), b"x")
             .await
             .is_err_and(|error| is_test_failure(&error)),
         "a failed log takes no appends"
     );
     shared(&log).state.borrow_mut().status = Status::Closed;
     assert!(
-        matches!(log.append(b"x").await, Err(Error::Closed)),
+        matches!(
+            log.append(log.next_offset(), b"x").await,
+            Err(Error::Closed)
+        ),
         "nor does a closed one"
     );
     assert_eq!(
@@ -181,13 +187,16 @@ async fn an_append_after_a_truncate_is_called_fails_until_it_is_done() {
             std::task::Poll::Ready(())
         })
         .await;
-        let late = log.append(b"late").await;
+        let late = log.append(log.next_offset(), b"late").await;
         assert!(
             matches!(late, Err(Error::OutOfRange { .. })),
             "to {to}: the truncate would drop it: {late:?}"
         );
         rewind.await.expect("truncates");
-        let next = log.append(b"next").await.expect("appends again");
+        let next = log
+            .append(log.next_offset(), b"next")
+            .await
+            .expect("appends again");
         assert_eq!(next.offset, to, "from the new head");
     }
 }
@@ -243,7 +252,10 @@ async fn a_truncate_never_drops_a_committed_entry() {
         matches!(truncate.await, Err(Error::BelowCommit { commit: 6 })),
         "the writer checks again"
     );
-    let next = log.append(b"next").await.expect("the log goes on");
+    let next = log
+        .append(log.next_offset(), b"next")
+        .await
+        .expect("the log goes on");
     assert_eq!(next.offset, 6, "at the head it kept");
 }
 
@@ -266,7 +278,7 @@ async fn entries_of_about_a_segment(format: Format) {
     } else {
         assert!(max > 63 << 10, "about the segment: {max}");
     }
-    let refused = log.append(&vec![9; max + 1]).await;
+    let refused = log.append(log.next_offset(), &vec![9; max + 1]).await;
     assert!(
         matches!(refused, Err(Error::EntryTooLarge { size, max: limit }) if size == max + 1 && limit == max),
         "{format:?}: one byte more: {refused:?}"
@@ -279,7 +291,7 @@ async fn entries_of_about_a_segment(format: Format) {
     ];
     for (offset, entry) in entries.iter().enumerate() {
         let meta = log
-            .append(entry)
+            .append(log.next_offset(), entry)
             .await
             .expect("an entry of about a segment");
         assert_eq!(meta.offset, offset as u64);

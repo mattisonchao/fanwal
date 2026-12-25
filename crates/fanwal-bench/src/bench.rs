@@ -135,7 +135,7 @@ async fn append_run(
             let mut local = Vec::new();
             while Instant::now() < deadline {
                 let sent = Instant::now();
-                if log.append(&bytes).await.is_err() {
+                if log.append(log.next_offset(), &bytes).await.is_err() {
                     break;
                 }
                 local.push(u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -185,7 +185,7 @@ async fn fanout_run(
             let bytes = vec![7u8; size];
             let mut appended = 0u64;
             while Instant::now() < deadline {
-                if log.append(&bytes).await.is_err() {
+                if log.append(log.next_offset(), &bytes).await.is_err() {
                     break;
                 }
                 appended += 1;

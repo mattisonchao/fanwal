@@ -65,7 +65,7 @@ pub(crate) fn shared_command(args: &Args) -> Result<(), String> {
                     while Instant::now() < deadline {
                         let nanos = u64::try_from(start.elapsed().as_nanos()).expect("short run");
                         entry[..8].copy_from_slice(&nanos.to_le_bytes());
-                        let pending: Vec<_> = (0..batch).map(|_| log.append(&entry)).collect();
+                        let pending: Vec<_> = (0..batch).map(|_| log.append(log.next_offset(), &entry)).collect();
                         for append in pending {
                             append.await.map_err(|error| error.to_string())?;
                         }

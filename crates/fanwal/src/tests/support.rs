@@ -81,7 +81,7 @@ pub(crate) fn entry(offset: u64) -> Vec<u8> {
 pub(crate) async fn append_all(log: &Log, offsets: Range<u64>) {
     let appends: Vec<_> = offsets
         .clone()
-        .map(|offset| log.append(&entry(offset)))
+        .map(|offset| log.append(offset, &entry(offset)))
         .collect();
     for (append, offset) in appends.into_iter().zip(offsets) {
         let got = append.await.expect("the append succeeds").offset;

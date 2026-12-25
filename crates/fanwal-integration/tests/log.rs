@@ -203,7 +203,10 @@ async fn a_waiting_cursor_wakes_on_append_and_ends_on_close() {
     });
     compio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(
-        log.append(b"hello").await.expect("appends").offset,
+        log.append(log.next_offset(), b"hello")
+            .await
+            .expect("appends")
+            .offset,
         0,
         "offset 0"
     );
@@ -216,7 +219,10 @@ async fn a_waiting_cursor_wakes_on_append_and_ends_on_close() {
         "the cursor read the append, then the close"
     );
     assert!(
-        matches!(log.append(b"late").await, Err(Error::Closed)),
+        matches!(
+            log.append(log.next_offset(), b"late").await,
+            Err(Error::Closed)
+        ),
         "a closed log takes no appends"
     );
     assert!(
@@ -297,7 +303,10 @@ async fn entries_larger_than_a_block_are_read_whole() {
     let big: Vec<Vec<u8>> = (0..20u8)
         .map(|i| vec![i; 15_000 + usize::from(i) * 50])
         .collect();
-    let appends: Vec<_> = big.iter().map(|entry| log.append(entry)).collect();
+    let appends: Vec<_> = big
+        .iter()
+        .map(|entry| log.append(log.next_offset(), entry))
+        .collect();
     for (offset, append) in (0..).zip(appends) {
         assert_eq!(append.await.expect("appends").offset, offset, "in order");
     }
@@ -323,7 +332,7 @@ async fn bad_input_is_refused() {
         .expect("opens");
     assert!(
         matches!(
-            log.append(&vec![0; MAX_ENTRY + 1]).await,
+            log.append(log.next_offset(), &vec![0; MAX_ENTRY + 1]).await,
             Err(Error::EntryTooLarge { max, .. }) if max == MAX_ENTRY
         ),
         "an entry past the limit"
@@ -333,7 +342,10 @@ async fn bad_input_is_refused() {
         "a cursor past the head"
     );
     assert_eq!(
-        log.append(b"still fine").await.expect("appends").offset,
+        log.append(log.next_offset(), b"still fine")
+            .await
+            .expect("appends")
+            .offset,
         0,
         "the log goes on"
     );
