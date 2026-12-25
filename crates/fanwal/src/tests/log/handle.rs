@@ -3,7 +3,10 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::Context;
 
-use crate::testing::{WakeCount, append_all, builder, fail, is_test_failure, shared, temp_dir};
+use crate::testing::{
+    WakeCount, append_all, builder, entry, fail, is_test_failure, read_all, shared, temp_dir,
+    v1_builder,
+};
 
 #[compio::test]
 async fn append_hands_out_offsets_in_call_order_into_one_batch() {
@@ -321,4 +324,125 @@ async fn a_v1_entry_may_take_a_whole_segment() {
 #[compio::test]
 async fn a_v2_entry_may_take_about_a_whole_segment() {
     entries_of_about_a_segment(Format::V2).await;
+}
+
+/// Appends must carry the next offset: in order they are taken; an offset
+/// too low or too high is refused at once, writes nothing, takes no offset
+/// and changes nothing for the appends before and after it.
+async fn appends_must_carry_the_next_offset(make: fn(&std::path::Path) -> LogBuilder) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    assert_eq!(log.next_offset(), 0, "a new log starts at 0");
+    let first = log.append(0, &entry(0));
+    let second = log.append(1, &entry(1));
+    assert_eq!(log.next_offset(), 2, "two appends taken, not yet durable");
+    for wrong in [0, 1, 3, 100, u64::MAX] {
+        let mut refused = pin!(log.append(wrong, &entry(wrong % 1000)));
+        let polled = refused
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+        assert!(
+            matches!(
+                polled,
+                std::task::Poll::Ready(Err(Error::OutOfOrder {
+                    offset,
+                    expected: 2
+                })) if offset == wrong
+            ),
+            "{wrong} is refused at once: {polled:?}"
+        );
+        assert_eq!(log.next_offset(), 2, "a refusal takes no offset");
+    }
+    let third = log.append(2, &entry(2));
+    for (append, offset) in [first, second, third].into_iter().zip(0..) {
+        let meta = append.await.expect("an append in order succeeds");
+        assert_eq!(meta.offset, offset, "the offset it carried");
+    }
+    assert_eq!(log.head(), 3, "nothing of the refused appends was written");
+    log.close().await.expect("closes");
+    let log = make(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), 3, "nothing of the refused appends is on disk");
+    assert_eq!(log.next_offset(), 3, "the next offset is the head");
+    read_all(&log, 0, 3).await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn v2_appends_must_carry_the_next_offset() {
+    appends_must_carry_the_next_offset(builder).await;
+}
+
+#[compio::test]
+async fn v1_appends_must_carry_the_next_offset() {
+    appends_must_carry_the_next_offset(v1_builder).await;
+}
+
+/// `log.append(log.next_offset(), entry)` with no await in between is never
+/// refused for its order, however appends and awaits interleave.
+async fn the_next_offset_is_always_taken(make: fn(&std::path::Path) -> LogBuilder) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    let mut pending = Vec::new();
+    for round in 0..40u64 {
+        for _ in 0..round % 7 {
+            let offset = log.next_offset();
+            pending.push((offset, log.append(log.next_offset(), &entry(offset))));
+        }
+        if round % 3 == 0 {
+            for (offset, append) in pending.drain(..) {
+                let meta = append.await.expect("never refused for its order");
+                assert_eq!(meta.offset, offset, "the offset it carried");
+            }
+            assert_eq!(log.next_offset(), log.head(), "all durable");
+        }
+    }
+    for (offset, append) in pending {
+        assert_eq!(append.await.expect("appends").offset, offset);
+    }
+    read_all(&log, 0, log.head()).await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn v2_the_next_offset_is_always_taken() {
+    the_next_offset_is_always_taken(builder).await;
+}
+
+#[compio::test]
+async fn v1_the_next_offset_is_always_taken() {
+    the_next_offset_is_always_taken(v1_builder).await;
+}
+
+/// After a truncate the next offset is the new head: appends that carry
+/// the offsets given before it are refused, not written past the cut.
+async fn a_truncate_refuses_stale_offsets(make: fn(&std::path::Path) -> LogBuilder) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..10).await;
+    for (to, stale) in [(5, 10), (0, 5)] {
+        log.truncate(to).await.expect("truncates");
+        assert_eq!(log.next_offset(), to, "the next offset is the new head");
+        for wrong in [stale, to + 1] {
+            let refused = log.append(wrong, &entry(wrong)).await;
+            assert!(
+                matches!(refused, Err(Error::OutOfOrder { offset, expected })
+                    if offset == wrong && expected == to),
+                "{wrong} after a truncate to {to}: {refused:?}"
+            );
+        }
+        assert_eq!(log.head(), to, "nothing written");
+        append_all(&log, to..to + 5).await;
+    }
+    read_all(&log, 0, 5).await;
+    log.close().await.expect("closes");
+}
+
+#[compio::test]
+async fn v2_a_truncate_refuses_stale_offsets() {
+    a_truncate_refuses_stale_offsets(builder).await;
+}
+
+#[compio::test]
+async fn v1_a_truncate_refuses_stale_offsets() {
+    a_truncate_refuses_stale_offsets(v1_builder).await;
 }

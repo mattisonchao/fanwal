@@ -450,3 +450,92 @@ async fn v2_a_failed_roll_over_removes_its_file() {
 async fn v1_a_failed_roll_over_removes_its_file() {
     a_failed_roll_over_removes_its_file(v1_builder).await;
 }
+
+/// Appends batches of three, each made before the last one is heard of,
+/// until a batch fails with an error `failed` accepts. Returns the offsets
+/// the next batch would have carried.
+async fn append_until_a_batch_fails(log: &Log, failed: fn(&Error) -> bool) -> u64 {
+    let mut next = log.next_offset();
+    loop {
+        let batch: Vec<_> = (next..next + 3)
+            .map(|offset| log.append(offset, &entry(offset)))
+            .collect();
+        next += 3;
+        let mut failures = 0;
+        for append in batch {
+            match append.await {
+                Ok(_) => {}
+                Err(error) => {
+                    assert!(failed(&error), "the batch failed as injected: {error:?}");
+                    failures += 1;
+                }
+            }
+        }
+        if failures > 0 {
+            return next;
+        }
+        assert!(next < 10_000, "a failure came");
+    }
+}
+
+/// After a batch fails with `failed`, the next offset goes back to the
+/// head: appends that carry the offsets given before are refused, and none
+/// of them is written at an offset other than its own.
+async fn stale_offsets_are_refused_after(
+    make: fn(&Path) -> LogBuilder,
+    fault: Fault,
+    failed: fn(&Error) -> bool,
+) {
+    let dir = temp_dir();
+    let log = make(dir.path()).open().await.expect("opens");
+    append_all(&log, 0..3).await;
+    inject(&[fault]);
+    let stale = append_until_a_batch_fails(&log, failed).await;
+    let head = log.head();
+    assert!(head < stale, "the failed batch isn't durable");
+    assert_eq!(log.next_offset(), head, "the next offset is the head again");
+    for wrong in [stale, head + 1] {
+        let refused = log.append(wrong, &entry(wrong)).await;
+        assert!(
+            matches!(refused, Err(Error::OutOfOrder { offset, expected })
+                if offset == wrong && expected == head),
+            "{wrong} carries an offset given before the failure: {refused:?}"
+        );
+        assert_eq!(log.next_offset(), head, "a refusal takes no offset");
+    }
+    append_all(&log, head..head + 10).await;
+    read_all(&log, 0, head + 10).await;
+    log.close().await.expect("closes");
+    let log = make(dir.path()).open().await.expect("reopens");
+    assert_eq!(log.head(), head + 10, "every acknowledged entry, no other");
+    read_all(&log, 0, head + 10).await;
+    log.close().await.expect("closes");
+}
+
+fn is_write_failed(error: &Error) -> bool {
+    matches!(error, Error::WriteFailed(_))
+}
+
+fn is_disk_full(error: &Error) -> bool {
+    matches!(error, Error::DiskFull)
+}
+
+#[compio::test]
+async fn v2_a_failed_write_refuses_stale_offsets() {
+    stale_offsets_are_refused_after(builder, Fault::Write, is_write_failed).await;
+}
+
+#[compio::test]
+async fn v1_a_failed_write_refuses_stale_offsets() {
+    stale_offsets_are_refused_after(v1_builder, Fault::Write, is_write_failed).await;
+}
+
+#[compio::test]
+async fn v2_a_full_disk_refuses_stale_offsets() {
+    stale_offsets_are_refused_after(builder, Fault::DiskFull, is_disk_full).await;
+}
+
+#[compio::test]
+async fn v1_a_full_disk_refuses_stale_offsets() {
+    stale_offsets_are_refused_after(v1_builder, Fault::DiskFull, is_disk_full).await;
+}

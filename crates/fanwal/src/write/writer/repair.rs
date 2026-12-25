@@ -283,6 +283,8 @@ pub(crate) enum Fault {
     Truncate,
     /// A roll-over fails once its new file is made.
     RollOver,
+    /// A roll-over finds no room for its new file, once it is made.
+    DiskFull,
     /// Removing the file of a roll-over that failed fails.
     Cleanup,
 }

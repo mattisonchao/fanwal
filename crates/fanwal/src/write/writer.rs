@@ -931,7 +931,11 @@ impl Writer {
             None => self.create_segment(shared, base, &path).await,
         };
         #[cfg(test)]
-        let segment = match repair::meet(&[repair::Fault::RollOver]) {
+        let segment = match repair::meet(&[repair::Fault::RollOver, repair::Fault::DiskFull]) {
+            Some(repair::Fault::DiskFull) => segment.and(Err(Error::Io(io::Error::new(
+                io::ErrorKind::StorageFull,
+                repair::injected(),
+            )))),
             Some(_) => segment.and(Err(Error::Io(repair::injected()))),
             None => segment,
         };
