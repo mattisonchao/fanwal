@@ -1,11 +1,13 @@
 //! The power goes out, or the disk fails (EIO, ENOSPC), at every disk
 //! operation of one log operation in turn:
 //! truncates (inside a segment, at a segment's start, below the first
-//! offset, which empties the log), a trim (with and without spare files to recycle), a
-//! close, and appends that roll segments over (V1 writing its index). Each
-//! time the log must reopen to the state before the operation, the state
-//! after it, or one in between that loses no entry the operation keeps:
-//! a truncate cut short may leave a shorter log, never a hole.
+//! offset, which empties the log), resets in place (below, at and past the
+//! head: the old log or the new empty one, never a mix), a trim (with and
+//! without spare files to recycle), a close, and appends that roll segments
+//! over (V1 writing its index). Each time the log must reopen to the state
+//! before the operation, the state after it, or one in between that loses
+//! no entry the operation keeps: a truncate cut short may leave a shorter
+//! log, never a hole.
 #![cfg(all(compio_sim, target_os = "linux"))]
 
 mod common;
@@ -23,6 +25,8 @@ use common::{Settings, append_all, check_range};
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Truncate(u64),
+    /// A reset in place to this offset, with this V1 chain seed.
+    Reset(u64, u32),
     Trim(u64),
     Close,
     /// Appends this many entries more.
@@ -74,6 +78,7 @@ async fn prepare(
 async fn run(log: &Log, op: Op) -> Result<(), Error> {
     match op {
         Op::Truncate(head) => log.truncate(head).await,
+        Op::Reset(offset, crc) => log.reset(offset, crc).await,
         Op::Trim(before) => log.trim(before).await,
         Op::Close => log.clone().close().await,
         Op::Append(count) => {
@@ -110,6 +115,13 @@ async fn check(log: &Log, first: u64, head: u64, op: Op, done: bool, seen: Seen,
     // the same first offset or a later one.
     let old_part = !done && now_first >= first && now_head <= head && now_first <= now_head;
     let ok = match op {
+        // The old log or the new empty one, never a mix; still running
+        // after a failure, it may show fewer old entries until it recovers.
+        Op::Reset(at, _) => {
+            (now_first == at && now_head == at)
+                || (!done && now_first == first && now_head == head)
+                || (seen == Seen::Running && old_part)
+        }
         Op::Truncate(at) if at <= first => (now_first == at && now_head == at) || old_part,
         Op::Truncate(_) if seen == Seen::Running && old_part => now_first == first,
         Op::Truncate(at) => {
@@ -240,6 +252,10 @@ async fn sweep(
                 // The appends the run saw acknowledged: at least none.
                 acked.0.set(head.checked_sub(1));
             }
+            if let Op::Reset(at, _) = op {
+                // A reset never drops committed entries either.
+                acked.0.set(acked.0.get().min(at.checked_sub(1)));
+            }
             if let Op::Truncate(at) = op {
                 // A truncate never cuts committed entries: the quorum is
                 // below its new head.
@@ -285,6 +301,25 @@ async fn power_cut_during_truncate_below_the_first_offset() {
             log.first_offset()
                 .checked_sub(1)
                 .map_or(Op::Truncate(0), Op::Truncate)
+        })
+        .await;
+    }
+}
+
+#[compio_sim::test]
+async fn power_cut_during_reset() {
+    for format in [Format::V2, Format::V1] {
+        sweep(format, true, ENTRIES, &FAULTS, |log, draw| {
+            let (first, head) = (log.first_offset(), log.head());
+            let crc = u32::try_from(draw >> 32).expect("32 bits");
+            // Below the first offset, inside the log, at the head, past it.
+            let offset = match draw % 4 {
+                0 => first.saturating_sub(1 + draw % 50),
+                1 => first + draw % (head - first),
+                2 => head,
+                _ => head + 1 + draw % 1000,
+            };
+            Op::Reset(offset, crc)
         })
         .await;
     }

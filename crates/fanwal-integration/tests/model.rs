@@ -2,7 +2,7 @@
 //! against a simple model: a first offset, a head, and the bytes of every
 //! entry between them. Appends (some at a wrong offset, refused), reads,
 //! cursors and entries held across steps (acked and rewound, too), trims
-//! (by hand and automatic, from a commit offset), truncates,
+//! (by hand and automatic, from a commit offset), truncates, resets in place,
 //! deleting the log and making it again at an offset, and closing and
 //! reopening, in V1, V2, or V1 then V2.
 #![cfg(all(compio_sim, target_os = "linux"))]
@@ -644,9 +644,48 @@ async fn random_operations_match_a_model() {
                 sync_first(&log, &mut model, committed.get());
                 check_cursors(&mut held, &model).await;
             }
+            // Reset in place, below, at or past the head (a snapshot
+            // installed); in V1 the next entry chains from the seed.
+            84..86 => {
+                let head = compio_sim::rand::range(model.first.saturating_sub(50)..model.head + 50);
+                let checksum = u32::try_from(compio_sim::rand::below(1 << 32)).expect("32 bits");
+                let barrier = commits.barrier().filter(|&quorum| head <= quorum);
+                match log.reset(head, checksum).await {
+                    Err(Error::BelowCommit { commit }) => {
+                        assert_eq!(Some(commit), barrier, "reset({head}) refused");
+                    }
+                    Ok(()) => {
+                        assert_eq!(barrier, None, "reset({head}) dropped committed entries");
+                        model.reset(head);
+                        assert_eq!(
+                            (log.first_offset(), log.head()),
+                            (head, head),
+                            "reset to {head}"
+                        );
+                        let bytes = model.next_entry();
+                        assert_eq!(log.next_offset(), head, "the next append goes at {head}");
+                        let got = log
+                            .append(head, &bytes)
+                            .await
+                            .unwrap_or_else(|error| panic!("append after reset: {error:?}"));
+                        model.push(bytes);
+                        assert_eq!(got.offset, head, "the first entry after reset({head})");
+                        let v1 = formats.at(opening) == Format::V1;
+                        assert_eq!(
+                            got.previous_checksum,
+                            v1.then_some(checksum),
+                            "the first entry after reset({head}) chains from the seed"
+                        );
+                    }
+                    Err(other) => panic!("reset({head}): {other:?}"),
+                }
+                commits.truncated(model.head);
+                sync_first(&log, &mut model, committed.get());
+                check_cursors(&mut held, &model).await;
+            }
             // Deleted and made again, before or after the head (a snapshot
             // installed).
-            84..88 => {
+            86..88 => {
                 let head = compio_sim::rand::range(model.head.saturating_sub(50)..model.head + 50);
                 let checksum = u32::try_from(compio_sim::rand::below(1 << 32)).expect("32 bits");
                 log.delete().await.expect("deletes");
@@ -761,6 +800,8 @@ enum Pending {
     },
     Trim(u64),
     Truncate(u64),
+    /// Resetting the log in place at this offset.
+    Reset(u64),
     /// Deleting the log and making it again at this offset.
     Recreate(u64),
     Close,
@@ -834,6 +875,14 @@ fn reconcile(
                 head >= *at && head <= model.head,
                 "{what}: a truncate cuts at most to its head"
             );
+        }
+        Pending::Reset(at) if emptied(*at) => {
+            expected.clear();
+            first_limit = *at;
+        }
+        Pending::Reset(_) => {
+            // Not reset: the old log, whole; never a mix.
+            assert_eq!(head, model.head, "{what}: the old log, whole");
         }
         Pending::Recreate(at) if emptied(*at) => {
             expected.clear();
@@ -1028,7 +1077,19 @@ async fn crash_life(
                 log = settle!(open(head).await);
                 model.reset(head);
             }
-            82..90 => {
+            82..84 => {
+                // Never at or below the quorum offset, which it refuses.
+                let low = commits
+                    .barrier()
+                    .map_or(model.first.saturating_sub(50), |quorum| quorum + 1);
+                let head = compio_sim::rand::range(low..model.head.max(low) + 50);
+                let checksum = u32::try_from(compio_sim::rand::below(1 << 32)).expect("32 bits");
+                set(&model, Pending::Reset(head));
+                settle!(log.reset(head, checksum).await);
+                model.reset(head);
+                commits.truncated(model.head);
+            }
+            84..90 => {
                 let from = compio_sim::rand::range(model.first..model.head + 1);
                 let mut cursor = log.cursor(from).expect("a cursor inside the log");
                 for _ in 0..compio_sim::rand::range(1..100) {
