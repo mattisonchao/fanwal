@@ -1,13 +1,42 @@
 ---
 name: migrating
-description: Move code from fanwal 0.8 to 0.9 (additive: CommitWatch::subscribe and CommitSubscription), from 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6, 0.7 or 0.8.
+description: Move code from fanwal 0.8 to 0.9 (Log::append takes the offset; Log::next_offset; Error::OutOfOrder; additive: CommitWatch::subscribe and CommitSubscription), from 0.7 to 0.8 (LogBuilder::retain_size removed; flush in Hooks::before_trim), from 0.6 to 0.7 (a failed write is retryable, Error::WriteFailed) and from 0.5 to 0.6 - every removed API and what replaces it, commit watches and hooks instead of Commit, Permits and Buffer instead of Cache, snapshot install with delete and initial_offset, and the behaviour that changed. Use when upgrading from 0.5, 0.6, 0.7 or 0.8.
 ---
 
 # Migrating from 0.8 to 0.9
 
+## `append` takes the offset
+
+`Log::append(entry)` is now `Log::append(offset, entry)`: each append carries the offset it must be written at, which is `log.next_offset()` (public again: the head plus the appends taken and not yet durable). Code that let the log number its entries passes the next offset:
+
+```rust
+let meta = log.append(log.next_offset(), &entry).await?;   // was log.append(&entry)
+```
+
+With no `.await` between reading `next_offset()` and calling `append`, an append is never refused for its order. Code that writes an entry's offset into its bytes (a replicated log's `LogEntry.offset`, say) passes that offset, and `EntryMeta.offset` is always the offset passed.
+
+## `Error::OutOfOrder`
+
+An append whose offset isn't the next offset resolves at once to `Err(OutOfOrder { offset, expected })`: nothing is written, no offset is taken, and the appends before and after it are unaffected (like the refusal of an empty entry).
+
+It shows up after a generation ends. A failed write (`WriteFailed`), a full disk (`DiskFull`) or a `truncate` moves `next_offset()` back to the head: in 0.8, appends made after the failure, before the caller heard of it, were written at the head, at offsets lower than the ones the caller had given them, and could survive a crash there. In 0.9 they are refused with `OutOfOrder`. When an append fails, wait for the appends still in flight (they fail too), then number on from `log.next_offset()`:
+
+```rust
+match log.append(next, &encode(next, &value)).await {
+    Ok(meta) => { /* durable at meta.offset == next */ }
+    Err(Error::WriteFailed(_) | Error::DiskFull | Error::OutOfOrder { .. }) => {
+        // drain the appends in flight, then:
+        next = log.next_offset();
+    }
+    Err(other) => { /* ... */ }
+}
+```
+
+`fanwal.append.errors` has the new `error.type` `out_of_order`.
+
 ## `CommitWatch::subscribe` (additive)
 
-Nothing to change. `CommitWatch::subscribe()` is new: it returns a `CommitSubscription`, which reads the watch and waits for it (`wait(offset)` resolves once the watch is at `offset` or past it) but can't set it. Any number of subscriptions may wait at once. If you kept a second copy of a commit offset only to wait on it, subscribe to the watch instead:
+Nothing to change for it. `CommitWatch::subscribe()` is new: it returns a `CommitSubscription`, which reads the watch and waits for it (`wait(offset)` resolves once the watch is at `offset` or past it) but can't set it. Any number of subscriptions may wait at once. If you kept a second copy of a commit offset only to wait on it, subscribe to the watch instead:
 
 ```rust
 // 0.8: your own offset and notifier beside the watch.

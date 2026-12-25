@@ -40,17 +40,17 @@ The buffer holds every chunk of its thread's logs. It takes memory from the perm
 ## Append
 
 ```rust
-let appended = log.append(&encoded).await?;
+let appended = log.append(log.next_offset(), &encoded).await?;
 let offset = appended.offset;   // appended.checksum: the record's CRC in V1
 ```
 
-`append` copies the bytes into the open batch at once; the future resolves to an `EntryMeta` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores and the `previous_checksum` it chains from (`None` in V2). A cursor's `entry.meta()` gives the same `EntryMeta` back. Offsets are entry numbers in call order; `log.head()` is the next one to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
+`append` copies the bytes into the open batch at once; the future resolves to an `EntryMeta` when the entry is durable: its `offset` and, in V1, the `checksum` its record stores and the `previous_checksum` it chains from (`None` in V2). A cursor's `entry.meta()` gives the same `EntryMeta` back. Offsets are entry numbers; each append carries the one it must get, the log's `log.next_offset()` (the head plus the appends not yet durable), and an append with any other offset resolves at once to `Err(OutOfOrder { offset, expected })`, writing nothing and changing nothing for the other appends. `log.append(log.next_offset(), entry)` with no `.await` in between is never refused for its order. `log.head()` is the next offset to become durable. The log batches by itself: everything appended while a write is in flight goes into the next write. Dropping the future doesn't cancel the write.
 
 Appends resolve in offset order: when one resolves `Ok`, every append made before it is durable too. To know a batch is durable, await its last append; track the last offset you appended from what it resolves to.
 
 ## Errors
 
-A failed write or sync of the log's files doesn't stop it. The batch it was writing fails, and so does every append after it not yet durable: `Err(WriteFailed(cause))`, with the `io::Error` as the cause. None of their entries is ever read, and their offsets go to the next appends: offsets, and the V1 CRC chain, go on from the last durable entry. The log then recovers on its own, and takes appends again:
+A failed write or sync of the log's files doesn't stop it. The batch it was writing fails, and so does every append after it not yet durable: `Err(WriteFailed(cause))`, with the `io::Error` as the cause. None of their entries is ever read, and their offsets are given again: `next_offset()` goes back to the head, and offsets, and the V1 CRC chain, go on from the last durable entry. Appends made with offsets given before the failure get `Err(OutOfOrder)`, so none lands at an offset that isn't its own; take the next offset again once you hear of the failure. A full disk (`DiskFull`) and a `truncate` move `next_offset()` back the same way. The log then recovers on its own, and takes appends again:
 
 ```mermaid
 flowchart LR
